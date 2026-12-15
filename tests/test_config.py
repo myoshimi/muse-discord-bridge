@@ -347,3 +347,53 @@ def test_instance_name_does_not_change_the_default_paths():
     settings = load_settings({**REQUIRED, "BRIDGE_INSTANCE_NAME": "b"})
     assert settings.db_path == DEFAULT_DB_PATH
     assert settings.musegadget_socket == DEFAULT_MUSEGADGET_SOCKET
+
+
+def test_the_bot_profile_settings_default_to_off():
+    settings = load_settings(REQUIRED)
+    assert settings.bot_avatar is None  # the avatar is left as it is
+    assert settings.bot_name_from_muse is False
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["/path/to/avatar.png", "avatar.webp", "https://images.example.com/bot.png?size=512"],
+)
+def test_the_bot_avatar_is_a_file_path_or_an_https_url(raw):
+    settings = load_settings({**REQUIRED, "BRIDGE_BOT_AVATAR": f"  {raw} "})
+    assert settings.bot_avatar == raw
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "http://images.example.com/bot.png",
+        "ftp://images.example.com/bot.png",
+        "file:///path/to/avatar.png",
+        "https:///bot.png",
+        "https://",
+    ],
+)
+def test_a_bot_avatar_that_is_neither_a_path_nor_an_https_url_is_reported(raw):
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_BOT_AVATAR": raw})
+    assert caught.value.problems == ["BRIDGE_BOT_AVATAR must be a file path or an https:// URL"]
+
+
+def test_the_bot_name_from_muse_flag_is_read():
+    settings = load_settings({**REQUIRED, "BRIDGE_BOT_NAME_FROM_MUSE": "true"})
+    assert settings.bot_name_from_muse is True
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_BOT_NAME_FROM_MUSE": "maybe"})
+    assert caught.value.problems == ["BRIDGE_BOT_NAME_FROM_MUSE must be true or false"]
+
+
+def test_repr_keeps_the_avatar_urls_query_and_credentials_out():
+    url = "https://user:secret-pass@images.example.com/bot.png?sig=secret-sig#frag"
+    settings = load_settings(
+        {**REQUIRED, "BRIDGE_BOT_AVATAR": url, "BRIDGE_BOT_NAME_FROM_MUSE": "yes"}
+    )
+    text = repr(settings)
+    assert "bot_avatar='https://images.example.com/bot.png'" in text
+    assert "secret" not in text
+    assert "bot_name_from_muse=True" in text

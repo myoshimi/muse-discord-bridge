@@ -146,6 +146,26 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
   編集できなくなります
 - Webhook の投稿は Muse へ転送しません (Bot の投稿と同じく、往復を防ぐため)
 
+### Bot のアイコンと名前を設定から反映する (任意)
+
+Developer Portal で手で替える代わりに、設定から Bot のアイコンを反映できます。
+musegadget は Muse の名前しか返さず、Muse のアイコンは取り寄せられないので、画像は自分で用意します。
+
+- `BRIDGE_BOT_AVATAR` に画像のファイルのパスか `https://` の URL を書きます。PNG・JPEG・GIF・WebP で、
+  10 MiB までです (形式は拡張子ではなく中身で見ます)
+- 起動して Discord につながった後、裏で反映します。転送の開始は待たせません。Discord はアイコンの変更を
+  厳しく制限するので、前回反映した画像と同じなら何もしません (画像のハッシュを DB に残します)
+- `BRIDGE_POST_VIA_WEBHOOK=true` のときは、Webhook (`muse-bridge`) のアイコンにも同じ画像を使います
+- `BRIDGE_BOT_NAME_FROM_MUSE=true` にすると、Bot のユーザー名を Muse の名前に合わせます。違うときだけ
+  変えます。ユーザー名の変更は 1 時間に 2 回ほどまでです。Discord が使わせない文字 (`@`・`#`・`:` など) は除き、
+  32 文字で切ります。使えない名前なら `Muse` にします
+- レート制限・画像の不備・ダウンロードの失敗は、ログに WARNING を出して、その変更だけをあきらめます。
+  転送は止めず、次の起動でやり直します。ログに URL のクエリ (`?` から後) は出しません
+- systemd のユニットは `ProtectHome=yes` なので、ホームの下の画像は読めません。
+  `/var/lib/muse-discord-bridge/` などの `muse-bridge` が読める場所に置きます
+- 画像を Developer Portal で手で替えた後に、同じ画像のまま起動し直しても、元には戻しません。
+  戻したいときは画像を替えます
+
 ## 設定
 
 設定は環境変数で渡します。常駐させるときは `/etc/muse-discord-bridge/env` に書き、systemd が
@@ -170,6 +190,8 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
 | `BRIDGE_BACKFILL_TIMEOUT_S` | | `90` | 起動時の読み直しにかける時間の上限 (秒)。読み終えるまで転送を始めないので、超えたら残りを読まずに始める |
 | `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` にすると、Muse が転送済みの返答を後から直したときに、Discord のメッセージを編集して合わせる。`BRIDGE_POST_VIA_WEBHOOK=true` なら Webhook から編集する (Webhook を使う前に Bot が投稿した返答は Bot から)。実機での確認が済むまでは `false` のままにする |
 | `BRIDGE_RELAY_MUSE_USER_MESSAGES` | | `false` | `true` にすると、Muse アプリのサイドチャットで人が打ったメッセージを、引用の形で「Muse アプリのユーザーが送ったメッセージ」と示してスレッドへ投稿する。Bot 自身が送った分の戻り (エコー) と区別できないときは投稿しない。実機での確認が済むまでは `false` のままにする |
+| `BRIDGE_BOT_AVATAR` | | (無し) | Bot のアイコンにする画像のファイルのパスか `https://` の URL (「Bot のアイコンと名前を設定から反映する」)。無ければアイコンに触れない |
+| `BRIDGE_BOT_NAME_FROM_MUSE` | | `false` | `true` にすると、Bot のユーザー名を Muse の名前に合わせる |
 | `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` (7 日) | 投稿も返答もこの時間ないスレッドの、Muse の購読を閉じる。次の投稿で購読し直すが、閉じている間に Muse が自分から送った返答はそれまで届かない。`0` なら閉じない。上限は `8760` (365 日) |
 
 - △ の 3 つは、少なくとも 1 つを設定します。Muse はこのホストでシェルを実行できるので、
@@ -178,7 +200,7 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
   ID は、開発者モードでユーザーやロールを右クリックしてコピーします
 - 許可されていない投稿は転送しません。ログには投稿者の ID と理由 (`author_not_allowed`) だけを出し、
   本文は出しません
-- `BRIDGE_ALLOW_EVERYONE` と `BRIDGE_POST_VIA_WEBHOOK` に書けるのは `true`・`false`・`1`・`0`・`yes`・`no` (大文字小文字は問いません)
+- `BRIDGE_ALLOW_EVERYONE`・`BRIDGE_POST_VIA_WEBHOOK`・`BRIDGE_BOT_NAME_FROM_MUSE` に書けるのは `true`・`false`・`1`・`0`・`yes`・`no` (大文字小文字は問いません)
 - Muse の資格情報は要りません。ペアリングと SDK トークンは musegadget が持っています
 - 起動したとき、Bot が止まっていた間にフォーラムへ来た投稿を、スレッドの履歴から読み直して転送します。
   読むのは、動いているスレッドと、`BRIDGE_BACKFILL_MAX_AGE_HOURS` の間にアーカイブされたスレッドです。
@@ -511,6 +533,12 @@ Bot はホストのソケットにつなぎます。
    sudo docker compose up -d --build
    sudo docker compose logs -f --no-log-prefix bridge | jq -R 'fromjson? // .'
    ```
+
+`BRIDGE_BOT_AVATAR` を使うときは、画像をイメージに入れません (利用者ごとの設定なので)。
+`https://` の URL を書くか、画像のファイルを読み取り専用でマウントし、コンテナの中のパスを書きます。
+`compose.yaml` の `volumes:` のコメントにある例を有効にし、env ファイルに
+`BRIDGE_BOT_AVATAR=/config/avatar.png` と書きます。コンテナは UID 10001 で動くので、
+画像は誰でも読めるモード (`0644`) にします。
 
 SELinux が有効なホスト (Fedora・RHEL など) では、コンテナからホストのソケットにつなぐことを
 ポリシーが止めることがあります (この構成では確かめていません)。`/run/musegadget` に `:z`・`:Z` を

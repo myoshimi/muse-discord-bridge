@@ -226,6 +226,8 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
 │   │   ├── access.py         # 転送してよい投稿者の許可リスト
 │   │   ├── models.py         # ForumMessage, Attachment
 │   │   ├── images.py         # Muse へ送る画像を添付から選び、読み込んで確かめる
+│   │   ├── avatar.py         # Bot のアイコンの画像を、ファイルか URL から読んで確かめる (#65)
+│   │   ├── profile.py        # Bot のアイコンと表示名を設定から反映する (#65)
 │   │   └── formatting.py     # Muse 向けの本文、Discord 向けの分割
 │   └── muse/
 │       ├── __init__.py
@@ -315,6 +317,13 @@ CREATE TABLE backfill_unread (
     after_message_id    INTEGER NOT NULL,      -- この ID より後の投稿を読む。0 は「その時間内のすべて」
     recorded_at         TEXT    NOT NULL       -- 最後に読み残した時刻
 );
+
+-- 版 5 で追加。実行をまたいで持つ小さな値 (反映したアバターのハッシュなど、#65)
+CREATE TABLE bridge_state (
+    key                 TEXT    PRIMARY KEY,
+    value               TEXT    NOT NULL,
+    updated_at          TEXT    NOT NULL
+);
 ```
 
 版 2 は `ALTER TABLE outbound_messages ADD COLUMN text_sha256 TEXT` だけを行う。
@@ -332,6 +341,13 @@ heartbeat を遅らせる。3 つとも、それぞれの問い合わせを索�
 `record_backfill_unread` は、すでにある行は小さい方のカーソルを残して時刻だけ新しくする。
 `backfill_cursors(max_age)` は `recorded_at` が `BRIDGE_BACKFILL_MAX_AGE_HOURS` より古い行を消してから、
 `last_inbound_ids()` に行のカーソルを重ねて返す。
+
+版 5 は表を 1 つ足す文だけで、行は変えない。キーと値の表にしたのは、反映済みの印のような小さな値を
+足すたびに版を上げずに済むようにするため。今のキーは `bot_avatar_sha256` (値は
+`<Bot のユーザー ID>:<画像の SHA-256>`) と `webhook_avatar_sha256` (`<Webhook の ID>:<画像の SHA-256>`)。
+状態のファイルを別に置かなかったのは、DB がすでに Bot の書ける場所 (`StateDirectory`、Docker のボリューム) に
+あり、書き込みの原子性とバックアップを DB と共にできるから。他の変更が先に版 5 を使ったら、この版を繰り下げる
+(文が 1 つなので、番号を変えるだけで済む)。
 
 Discord → Muse の本文はデータベースに保存しない。再送が要るときは Discord から読み直せる。
 Muse → Discord の本文は、Muse から読み直す手段がソケットに無いので、投稿し終えるまでだけ `body` に持つ。
@@ -704,6 +720,29 @@ Bot が止まっていた間の投稿の取り込み (#13) を足した (`discor
   上限を掛ける。超えたら残りのスレッド数を WARNING に出して進む。それまでに渡した投稿は保留されたまま
   2 で積まれる。1 つのスレッドの投稿はまとめて渡すので、途中で切れても一部だけにはならない
 
+Bot のアイコンと表示名の反映 (#65、`discord_io/profile.py` の `ProfileSync`) は、同じ最初の `on_ready` の
+はじめに裏のタスクとして始め、上の処理を待たせない。`BRIDGE_BOT_AVATAR` も
+`BRIDGE_BOT_NAME_FROM_MUSE` も無ければ始めない。停止では、ブリッジを止める前に取り消す。
+
+- 画像 (`BRIDGE_BOT_AVATAR`) は、ファイルのパスか `https://` の URL。musegadget のソケットは Muse の名前しか
+  返さず、Muse のアイコンを取り寄せる手段が無いので、画像は利用者が用意する。マジックナンバーで
+  PNG・JPEG・GIF・WebP を確かめ、10 MiB (Discord が受け付ける上限) までに限る。URL は自前の短命な
+  aiohttp のセッションで読む (discord.py のセッションは外から使えない)。30 秒で区切る
+- 画像の SHA-256 を、前回反映した値 (`bridge_state`、8 章) と比べ、違うときだけ `client.user.edit(avatar=...)` を
+  呼ぶ。Discord はアバターの変更に厳しいレート制限をかけるので、起動のたびには呼ばない。値に Bot の
+  ユーザー ID を含めるので、トークンを別の Bot に替えたときも反映する。Developer Portal で手で替えた
+  アイコンは知らないので、戻したいときは画像を替える
+- `BRIDGE_POST_VIA_WEBHOOK=true` なら、Webhook 自体のアバターにも同じ画像を、同じように違うときだけ設定する
+  (値は Webhook の ID を含む)。投稿ごとに `avatar_url` を付ける方式は採らない。ファイルの画像には URL が無く、
+  Bot のアバターの URL を借りると、Bot の変更がレート制限で遅れたときに Webhook も古いままになる。
+  消された Webhook を作り直すときは、作るときに同じ画像を付ける
+- `BRIDGE_BOT_NAME_FROM_MUSE=true` なら、Muse の名前 (`{"op": "muse_name"}`、5 秒で区切る) を
+  `bot_username` で Discord が受け付ける形にし (Webhook の名前の規則に加え、`@`・`#`・`:`・```` ``` ```` を除き、
+  2〜32 文字。外れたら `Muse`)、今のユーザー名と違うときだけ変える。ユーザー名の変更は 1 時間に 2 回ほどまで
+- discord.py は 429 を自分で待つので、1 回の変更を 30 秒で区切る。時間切れ、429、その他の拒否、画像の不備、
+  ダウンロードの失敗は WARNING を出してその変更だけをあきらめ、次の起動でやり直す。ログには URL の
+  認証情報・クエリ・フラグメントも、トークンも、画像も出さない。転送は止めない
+
 起動の処理が例外で失敗したら、終了コード 1 で止める (discord.py は `on_ready` の例外をログに出して
 動き続けるので、そのままだと何も中継しないまま動いて見える)。停止を始めた後の起動の処理は何もしない。
 
@@ -774,6 +813,8 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 | `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` なら、確定後に直された返答を Discord の編集で反映する (9.2 の 7)。`BRIDGE_POST_VIA_WEBHOOK=true` なら Webhook から編集する (9.2 の 5)。13 章の 9 を実機で確かめるまで既定は `false` |
 | `BRIDGE_RELAY_MUSE_USER_MESSAGES` | | `false` | `true` なら、Muse アプリで人が打ったメッセージを引用の形でスレッドへ投稿する (9.2 の 9)。エコーと区別できないときは投稿しない。13 章の 11 を実機で確かめるまで既定は `false` |
 | `BRIDGE_INSTANCE_NAME` | | (無し) | 複数のブリッジを並べるときの名前 (#54)。すべてのログの行に `instance` として付く。小文字・数字・`-`・`_` の 1〜32 文字。パスは変えない |
+| `BRIDGE_BOT_AVATAR` | | (無し) | Bot のアイコンにする画像。ファイルのパスか `https://` の URL (PNG・JPEG・GIF・WebP、10 MiB まで)。前回反映した画像と違うときだけ反映する (10 章、#65)。Webhook モードでは Webhook のアイコンにもする。無ければアイコンに触れない |
+| `BRIDGE_BOT_NAME_FROM_MUSE` | | `false` | `true` なら、Bot のユーザー名を Muse の名前に合わせる (違うときだけ。10 章、#65) |
 
 △ の 3 つは少なくとも 1 つが要る。2 つのリストがどちらも空で、`BRIDGE_ALLOW_EVERYONE` も
 `true` でなければ、設定の誤りとして起動しない (終了コード 2)。誰でも通すことは明示したときだけ許す。
