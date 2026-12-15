@@ -3,7 +3,8 @@
 Exit status: 0 after SIGTERM / SIGINT; 2 when Discord refuses the settings (the token,
 or the Message Content Intent is not enabled, or, when replies go through a webhook, the
 forum channel cannot be seen or Manage Webhooks is missing), which restarting cannot fix;
-1 for any other failure, including a bridge startup that failed.
+also 2, before Discord is reached, when the database belongs to another forum or instance
+name (#68); 1 for any other failure, including a bridge startup that failed.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from muse_discord_bridge.discord_io.bot import BridgeBot, DiscordClientPort
 from muse_discord_bridge.discord_io.profile import ProfileSync
 from muse_discord_bridge.discord_io.webhook_poster import WebhookPort, WebhookSetupError
 from muse_discord_bridge.muse.client import MuseClient
-from muse_discord_bridge.store import Store, StoreError
+from muse_discord_bridge.store import Binding, BindingMismatchError, Store, StoreError
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +43,9 @@ async def run(settings: Settings, *, bot_factory: Callable[..., Any] = BridgeBot
         log.error("could not open the database", extra={"error": repr(exc)})
         return EXIT_FAILURE
     try:
+        code = _bind_database(settings, store)
+        if code is not None:
+            return code
         return await _run(settings, store, bot_factory)
     finally:
         store.close()
@@ -201,6 +205,50 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         await asyncio.gather(discord_task, return_exceptions=True)
     log.info("stopped", extra={"exit_status": code})
     return code
+
+
+def _bind_database(settings: Settings, store: Store) -> int | None:
+    """Tie the database to the forum and instance name of ``settings`` (#68).
+
+    Returns the exit status to stop with, after logging why, or None to go on. A database
+    of others (two bridges sharing one, or a forum changed with the old mapping still in
+    it) stops with 2, which restarting cannot fix.
+    """
+    current = Binding(settings.discord_forum_channel_id, settings.instance_name)
+    bound = {"forum_channel_id": current.forum_channel_id, "instance_name": current.instance_name}
+    try:
+        first = store.binding() is None
+        replaced = store.bind(current, rebind=settings.rebind_forum)
+    except BindingMismatchError as exc:
+        log.error(
+            "the database belongs to another forum or instance",
+            extra={
+                "recorded_forum_channel_id": exc.recorded.forum_channel_id,
+                "recorded_instance_name": exc.recorded.instance_name,
+                **bound,
+                "hint": "give each bridge its own BRIDGE_DB_PATH; if the change is intended, "
+                "start once with BRIDGE_REBIND_FORUM=true",
+            },
+        )
+        return EXIT_BAD_SETTINGS
+    except StoreError as exc:
+        log.error("could not open the database", extra={"error": repr(exc)})
+        return EXIT_FAILURE
+    if replaced is not None:
+        log.warning(
+            "the database was bound to this forum again",
+            extra={
+                "recorded_forum_channel_id": replaced.forum_channel_id,
+                "recorded_instance_name": replaced.instance_name,
+                **bound,
+                "hint": "remove BRIDGE_REBIND_FORUM before the next start",
+            },
+        )
+    elif settings.rebind_forum:
+        log.warning("BRIDGE_REBIND_FORUM is set; remove it", extra={"hint": "it is for one start"})
+    if first:
+        log.info("the database is now bound to this forum", extra=bound)
+    return None
 
 
 def _discord_outcome(task: asyncio.Task[Any]) -> int:

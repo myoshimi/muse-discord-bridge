@@ -86,6 +86,9 @@ class Settings:
     bot_avatar: str | None = None
     # Set the bot's username to the Muse's name (#65).
     bot_name_from_muse: bool = False
+    # Bind the database to this forum and instance name even if it belongs to others (#68).
+    # For one start: remove it again afterwards.
+    rebind_forum: bool = False
 
     def __repr__(self) -> str:
         # Keep the token out of reprs, tracebacks and debug logs.
@@ -109,7 +112,8 @@ class Settings:
             f"relay_muse_user_messages={self.relay_muse_user_messages}, "
             f"instance_name={self.instance_name!r}, "
             f"bot_avatar={self.bot_avatar and avatar_source_for_logs(self.bot_avatar)!r}, "
-            f"bot_name_from_muse={self.bot_name_from_muse})"
+            f"bot_name_from_muse={self.bot_name_from_muse}, "
+            f"rebind_forum={self.rebind_forum})"
         )
 
 
@@ -204,6 +208,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     bot_name_from_muse = _flag(
         text("BRIDGE_BOT_NAME_FROM_MUSE"), "BRIDGE_BOT_NAME_FROM_MUSE", problems
     )
+    rebind_forum = _flag(text("BRIDGE_REBIND_FORUM"), "BRIDGE_REBIND_FORUM", problems)
 
     if problems:
         raise ConfigError(problems)
@@ -212,6 +217,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     assert allow_everyone is not None
     assert post_via_webhook is not None and edit_corrections is not None
     assert relay_muse_user_messages is not None and bot_name_from_muse is not None
+    assert rebind_forum is not None
     return Settings(
         discord_bot_token=token,
         discord_forum_channel_id=forum_channel_id,
@@ -235,6 +241,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         instance_name=instance_name,
         bot_avatar=bot_avatar,
         bot_name_from_muse=bot_name_from_muse,
+        rebind_forum=rebind_forum,
     )
 
 

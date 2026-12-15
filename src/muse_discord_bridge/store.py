@@ -119,6 +119,9 @@ USER_MESSAGE_KEY_PREFIX = "user:"
 """Prefix of the ``outbound_messages`` key of a message typed in the Muse app (#17): such a
 row is not a reply of the Muse."""
 
+# The ``bridge_state`` key of the database's :class:`Binding` (#68).
+_BINDING_KEY = "binding"
+
 # Errors are kept for diagnosis only; cap them so one huge traceback cannot bloat the database.
 MAX_ERROR_LENGTH = 500
 
@@ -137,6 +140,26 @@ _OUTBOUND_COLUMNS = (
 
 class StoreError(Exception):
     """Base of the store's errors. Raised as is when the database's schema is newer than ours."""
+
+
+@dataclass(frozen=True)
+class Binding:
+    """What a database belongs to: the forum and the bridge's instance name (#68).
+
+    Recorded in ``bridge_state`` when the database is first opened by a version that knows
+    it, so that a database is not used, by mistake, for another forum or another Muse."""
+
+    forum_channel_id: int
+    instance_name: str | None
+
+
+class BindingMismatchError(StoreError):
+    """The database is bound to another forum or instance name than the current settings."""
+
+    def __init__(self, recorded: Binding, current: Binding) -> None:
+        self.recorded = recorded
+        self.current = current
+        super().__init__("the database is bound to another forum or instance name")
 
 
 class InvalidTransitionError(StoreError):
@@ -699,6 +722,50 @@ class Store:
             "updated_at = excluded.updated_at",
             (key, value, self._timestamp()),
         )
+
+    # --- binding (#68) -----------------------------------------------------
+
+    def binding(self) -> Binding | None:
+        """The forum and instance name the database is bound to, or None if not recorded."""
+        raw = self.get_state(_BINDING_KEY)
+        if raw is None:
+            return None
+        try:
+            value = json.loads(raw)
+            return Binding(
+                forum_channel_id=int(value["forum_channel_id"]),
+                instance_name=value["instance_name"],
+            )
+        except (ValueError, TypeError, KeyError) as exc:
+            raise StoreError(f"the {_BINDING_KEY!r} record cannot be read") from exc
+
+    def bind(self, current: Binding, *, rebind: bool = False) -> Binding | None:
+        """Tie the database to ``current``.
+
+        With no record yet (a new database, or one made before #68), records ``current``.
+        A different record raises :class:`BindingMismatchError` and is kept, unless
+        ``rebind``: then ``current`` replaces it, and the replaced record is returned.
+        Returns None when nothing was replaced.
+        """
+        # One transaction, so that two bridges started at once on a new database cannot
+        # both find no record and both go on.
+        with self._transaction():
+            recorded = self.binding()
+            if recorded == current:
+                return None
+            if recorded is not None and not rebind:
+                raise BindingMismatchError(recorded, current)
+            self.set_state(
+                _BINDING_KEY,
+                json.dumps(
+                    {
+                        "forum_channel_id": current.forum_channel_id,
+                        "instance_name": current.instance_name,
+                    },
+                    sort_keys=True,
+                ),
+            )
+            return recorded
 
     # --- internals ----------------------------------------------------------
 

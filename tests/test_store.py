@@ -11,6 +11,8 @@ from muse_discord_bridge.store import (
     _MIGRATIONS,
     MAX_ERROR_LENGTH,
     SCHEMA_VERSION,
+    Binding,
+    BindingMismatchError,
     InboundRecord,
     InvalidTransitionError,
     OutboundRecord,
@@ -1166,3 +1168,90 @@ def test_each_thread_is_claimed_on_its_own(store, clock):
         clock.advance()
 
     assert claimed(store) == [2, 3]
+
+
+# --- binding (#68) ------------------------------------------------------------
+
+HERE = Binding(forum_channel_id=100, instance_name=None)
+
+
+def test_a_new_database_is_bound_to_the_first_settings_it_is_opened_with(store):
+    assert store.binding() is None
+    assert store.bind(HERE) is None
+    assert store.binding() == HERE
+    assert store.bind(HERE) is None  # the same settings again: nothing to do
+
+
+def test_a_binding_outlives_the_process(db_path, clock):
+    with Store(db_path, now=clock) as s:
+        s.bind(Binding(forum_channel_id=100, instance_name="muse-a"))
+    with Store(db_path, now=clock) as s:
+        assert s.binding() == Binding(forum_channel_id=100, instance_name="muse-a")
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        Binding(forum_channel_id=200, instance_name=None),
+        Binding(forum_channel_id=100, instance_name="muse-b"),
+    ],
+)
+def test_another_forum_or_instance_name_is_refused_and_the_record_kept(store, other):
+    store.bind(HERE)
+    with pytest.raises(BindingMismatchError) as caught:
+        store.bind(other)
+    assert caught.value.recorded == HERE
+    assert caught.value.current == other
+    assert isinstance(caught.value, StoreError)
+    assert store.binding() == HERE
+
+
+def test_naming_an_unnamed_bridge_later_is_a_mismatch_too(store):
+    store.bind(HERE)
+    with pytest.raises(BindingMismatchError):
+        store.bind(Binding(forum_channel_id=100, instance_name="muse-a"))
+
+
+def test_a_rebind_replaces_the_record_and_returns_the_old_one(store):
+    store.bind(HERE)
+    other = Binding(forum_channel_id=200, instance_name="muse-b")
+    assert store.bind(other, rebind=True) == HERE
+    assert store.binding() == other
+    assert store.bind(other) is None
+    with pytest.raises(BindingMismatchError):
+        store.bind(HERE)
+
+
+def test_a_rebind_with_nothing_to_change_returns_none(store):
+    assert store.bind(HERE, rebind=True) is None  # nothing recorded yet: just recorded
+    assert store.bind(HERE, rebind=True) is None  # the same: nothing replaced
+    assert store.binding() == HERE
+
+
+def test_an_existing_database_without_a_record_takes_the_current_settings(db_path, clock):
+    """The first start after the upgrade must not fail (#68): rows of a version 6 database
+    are kept, and the settings it is opened with are recorded."""
+    with raw(db_path) as conn:
+        for version in range(6):
+            for statement in _MIGRATIONS[version]:
+                conn.execute(statement)
+        conn.execute("PRAGMA user_version = 6")
+        conn.execute(
+            "INSERT INTO thread_map VALUES (1, 200, 3, 't', 'session', 'active', 'x', 'x')"
+        )
+        conn.execute("INSERT INTO bridge_state VALUES ('bot_avatar', '900:aaaa', 'x')")
+    with Store(db_path, now=clock) as s:
+        # Not compared with thread_map: a forum changed before the upgrade must not fail it.
+        assert s.bind(HERE) is None
+        assert s.binding() == HERE
+        assert s.get_thread(1) is not None
+        assert s.get_state("bot_avatar") == "900:aaaa"
+    with raw(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+
+
+def test_a_record_that_cannot_be_read_is_a_store_error(store):
+    store.set_state("binding", "not json")
+    with pytest.raises(StoreError) as caught:
+        store.bind(HERE)
+    assert not isinstance(caught.value, BindingMismatchError)

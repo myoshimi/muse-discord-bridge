@@ -194,6 +194,7 @@ musegadget は Muse の名前しか返さず、Muse のアイコンは取り寄�
 | `BRIDGE_RELAY_MUSE_USER_MESSAGES` | | `false` | `true` にすると、Muse アプリのサイドチャットで人が打ったメッセージを、引用の形で「Muse アプリのユーザーが送ったメッセージ」と示してスレッドへ投稿する。Bot 自身が送った分の戻り (エコー) と区別できないときは投稿しない。実機での確認が済むまでは `false` のままにする |
 | `BRIDGE_BOT_AVATAR` | | (無し) | Bot のアイコンにする画像のファイルのパスか `https://` の URL (「Bot のアイコンと名前を設定から反映する」)。無ければアイコンに触れない |
 | `BRIDGE_BOT_NAME_FROM_MUSE` | | `false` | `true` にすると、Bot のユーザー名を Muse の名前に合わせる |
+| `BRIDGE_REBIND_FORUM` | | `false` | `true` にすると、データベースが別のフォーラムか別の `BRIDGE_INSTANCE_NAME` のものでも、今の設定のものとして起動する。1 回だけ使い、起動したら外す (「データベースを別のフォーラムで開いたとき」) |
 | `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `0` (閉じない) | 投稿も返答もこの時間ないスレッドの、Muse の購読を閉じる。次の投稿で購読し直すが、閉じている間に Muse が自分から送った返答は失われる (musegadget は購読し直しても過去の返答を送ってこない)。上限は `8760` (365 日) |
 | `BRIDGE_STOP_REPLY_WAIT_S` | | `60` | 止めるとき、返答を待っているスレッドがあれば、購読を閉じる前に最大この秒数だけ返答を待つ。`0` なら待たない。上限は `300`。待つのは 10 分以内に Muse へ届けた投稿の返答だけ。待っている間にもう一度 SIGTERM か Ctrl-C を送ると、待つのをやめて止まる。ユニットと `compose.yaml` は止めるのに 90 秒まで待つので、延ばすときはそちらも延ばす |
 
@@ -223,6 +224,9 @@ musegadget は Muse の名前しか返さず、Muse のアイコンは取り寄�
   起動のたびに判定し直すためです。送りたくなければ、足す前に `BRIDGE_BACKFILL_MAX_MESSAGES=0` で
   一度起動します
 - `BRIDGE_DB_PATH` はユニットが設定するので、env ファイルには書きません
+- データベースは、最初に起動したときのフォーラム (`DISCORD_FORUM_CHANNEL_ID`) と `BRIDGE_INSTANCE_NAME` を
+  覚えます。違う設定で開くと起動しません (「データベースを別のフォーラムで開いたとき」)。
+  前の版で作ったデータベースは、更新した後の最初の起動で、そのときの設定を覚えます
 - サービスが書き込めるのは `/var/lib/muse-discord-bridge/` の下だけです。
   `BRIDGE_RECORD_EVENTS_PATH` を使うときはその下を指定します。会話の中身が入るので、調べ終えたら消します
 - `.env` は、起動したときの作業ディレクトリとその上のディレクトリにあるものだけを読みます
@@ -472,11 +476,29 @@ Bot は同じ投稿を自動では送り直さないので、必要なら投稿�
   Webhook を使えません。`hint` が `Manage Webhooks` なら、Bot がフォーラムでその権限を持っていません。
   権限を足すか、設定を `false` に戻します。`hint` が `DISCORD_FORUM_CHANNEL_ID` なら、Bot がフォーラムを
   見られないか、ID が違います
+- 終了コード 2 で止まり、ログに `the database belongs to another forum or instance` と出る:
+  「データベースを別のフォーラムで開いたとき」を見ます
 - `203/EXEC`: `/opt/muse-discord-bridge/.venv` が無いか、その Python がサービスから見えない場所にあります。
   `readlink -f /opt/muse-discord-bridge/.venv/bin/python` が `/opt` か `/usr` の下を指しているか確かめます。
   違えば `.venv` を消してから (`sudo rm -r /opt/muse-discord-bridge/.venv`)、`UV_PYTHON_INSTALL_DIR` を付けて
   `uv sync` をやり直します
 - `216/GROUP`: `SupplementaryGroups=` に書いたグループがありません (「ソケットのグループを変える」)
+
+### データベースを別のフォーラムで開いたとき
+
+データベースは、最初に起動したときのフォーラムの ID と `BRIDGE_INSTANCE_NAME` (無ければ無し) を覚えます。
+どちらかが今の設定と違うと、Discord につなぐ前に、ログに `the database belongs to another forum or instance`
+と出して終了コード 2 で止まります。`recorded_forum_channel_id`・`recorded_instance_name` が覚えている値、
+`forum_channel_id`・`instance_name` が今の設定です。
+
+- 2 つのブリッジが 1 つのデータベースを使っていた: ブリッジごとに `BRIDGE_DB_PATH` を分けます。
+  既定の `data/bridge.sqlite3` は作業ディレクトリからの相対パスなので、手で動かすときは必ず指定します
+- 意図して設定を変えた (動いているブリッジに `BRIDGE_INSTANCE_NAME` を付けた、フォーラムを作り直した):
+  env ファイルに `BRIDGE_REBIND_FORUM=true` を足して 1 回起動します。データベースは今の設定を覚え直し、
+  ログに WARNING の `the database was bound to this forum again` が出ます。起動したら
+  `BRIDGE_REBIND_FORUM` を外します (残すと、起動のたびに WARNING が出て、取り違えを検出しません)
+- 前のフォーラムのスレッドとサイドチャットの対応は、覚え直しても消えません。別のフォーラムに移って
+  前の対応を持ち越したくなければ、新しい `BRIDGE_DB_PATH` で始めます
 
 ## Docker で動かす
 
@@ -624,7 +646,8 @@ Muse ごとに、musegadget・Bot・フォーラム・データベースを 1 �
 1 つずつ動かします。**同じフォーラムを 2 つのブリッジに見せてはいけません** (人の投稿が両方の Muse に
 送られます)。systemd ではテンプレートユニット `deploy/systemd/muse-discord-bridge@.service` を、
 Docker では `compose.yaml` をプロジェクト名を変えて使います。`BRIDGE_INSTANCE_NAME` を設定すると、
-ログの全行に `instance` が付きます。2 つ目の Muse では確かめていません。手順と未確認の点は
+ログの全行に `instance` が付きます。データベースを取り違えると、起動せずに止まります
+(「データベースを別のフォーラムで開いたとき」)。2 つ目の Muse では確かめていません。手順と未確認の点は
 `docs/research/2026-12-16-multi-muse.md` にあります。
 
 ## 開発
