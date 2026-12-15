@@ -1,0 +1,80 @@
+# systemd template unit: one muse-discord-bridge per Muse, side by side (#54).
+#
+# For a single Muse, use muse-discord-bridge.service instead. Each instance
+# (muse-discord-bridge@<name>) needs its own musegadget service (one paired
+# Muse), Discord bot and forum channel; docs/research/2026-12-16-multi-muse.md
+# describes the layout. <name> is BRIDGE_INSTANCE_NAME: 1 to 32 lowercase
+# letters, digits, '-' or '_'. Per instance, this unit expects:
+#   /etc/muse-discord-bridge/<name>.env        the settings and the bot token (root, 0600)
+#   /var/lib/muse-discord-bridge-<name>        the SQLite database (StateDirectory below)
+#   musegadget-<name>.service                   that Muse's musegadget, with
+#   /run/musegadget-<name>/musegadget.sock      its socket (RuntimeDirectory=musegadget-<name>)
+#   group muse-<name>                           the socket's group (musegadget's --run-as account)
+# The code and its .venv are shared, as in muse-discord-bridge.service.
+#
+# Install it as /etc/systemd/system/muse-discord-bridge@.service, then
+# `systemctl enable --now muse-discord-bridge@<name>`. Where an instance
+# differs (another socket, group or musegadget unit), put the change in a
+# drop-in from `systemctl edit muse-discord-bridge@<name>`.
+
+[Unit]
+Description=Discord forum <-> Muse side chat bridge (%i)
+# A missing musegadget-%i.service is not an error here; the bridge then keeps
+# retrying the socket, as it does whenever musegadget is down.
+Wants=network-online.target musegadget-%i.service
+After=network-online.target musegadget-%i.service
+
+[Service]
+Type=exec
+ExecStart=/opt/muse-discord-bridge/.venv/bin/muse-discord-bridge
+
+# Every instance runs as the same account, so one instance could read
+# another's database. Give an instance its own account with User= in its
+# drop-in if that matters; never the account its Muse's commands run as.
+User=muse-bridge
+SupplementaryGroups=muse-%i
+
+# The env file's settings override the Environment= lines below.
+EnvironmentFile=/etc/muse-discord-bridge/%i.env
+Environment=PYTHONUNBUFFERED=1
+Environment=BRIDGE_INSTANCE_NAME=%i
+Environment=MUSEGADGET_SOCKET=/run/musegadget-%i/musegadget.sock
+Environment=BRIDGE_DB_PATH=/var/lib/muse-discord-bridge-%i/bridge.sqlite3
+
+StateDirectory=muse-discord-bridge-%i
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/muse-discord-bridge-%i
+UMask=0077
+
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+
+# The same hardening as muse-discord-bridge.service; keep the two in step.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
