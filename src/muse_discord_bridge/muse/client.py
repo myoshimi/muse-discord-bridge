@@ -1,6 +1,14 @@
 """Client for the musegadget service's local Unix socket (design doc 3.2).
 
-One request per connection; a request is one JSON line.
+One request per connection; a request is one JSON line. A failed send is
+classified as in the design doc's retry table (section 10):
+
+- :class:`MuseNotSent`: could not connect or write, the service says it was not
+  sent / not connected, or Muse answered 5xx (or 429): retry with backoff
+- :class:`MuseRejected`: Muse answered 4xx, or the request failed the service's
+  checks: don't retry
+- :class:`MuseSendUnknown`: anything after the request was written that is not a
+  clear answer (timeout, EOF, unreadable or unknown reply): don't resend
 """
 
 from __future__ import annotations
@@ -56,6 +64,14 @@ class MuseSendUnknown(MuseError):
     """The message may have reached Muse; sending it again could post it twice."""
 
 
+class MuseSubscriptionError(MuseError):
+    """A chat subscription could not open, or it ended; subscribe again to go on."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class ImagePayload:
     """One picture to send with a message (the service takes JPEG, PNG, GIF, WebP up to 2 MiB)."""
@@ -85,10 +101,44 @@ class MuseClient:
         *,
         ack_timeout_s: float = 30.0,
         connect_timeout_s: float = 5.0,
+        ready_timeout_s: float = 30.0,
     ) -> None:
         self.socket_path = Path(socket_path)
         self.ack_timeout_s = ack_timeout_s
         self.connect_timeout_s = connect_timeout_s
+        self.ready_timeout_s = ready_timeout_s
+
+    def subscribe(self, session_id: str | None = None) -> Subscription:
+        """Follow the side chat ``session_id`` (or the main chat); see :class:`Subscription`."""
+        return Subscription(self, session_id)
+
+    async def muse_name(self) -> str | None:
+        """The name the user gave their Muse, or None while the service does not know it.
+
+        Raises :class:`MuseError` when the service cannot be asked.
+        """
+        try:
+            reader, writer = await self._connect()
+        except (OSError, TimeoutError) as exc:
+            raise MuseError(f"could not connect to the musegadget service: {exc!r}") from exc
+        try:
+            writer.write(b'{"op": "muse_name"}\n')
+            await writer.drain()
+            reply = await self._read_reply(reader)
+        except (OSError, MuseSendUnknown) as exc:
+            raise MuseError(f"asking for the Muse's name failed: {exc}") from exc
+        finally:
+            await _close(writer)
+        if reply.get("ok") is not True:
+            raise MuseError(f"asking for the Muse's name failed: {reply.get('error')}")
+        name = reply.get("muse_name")
+        return name if isinstance(name, str) and name.strip() else None
+
+    async def _connect(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        return await asyncio.wait_for(
+            asyncio.open_unix_connection(str(self.socket_path), limit=STREAM_LIMIT),
+            self.connect_timeout_s,
+        )
 
     async def send(
         self, message: str, session_id: str | None = None, *, image: ImagePayload | None = None
@@ -126,10 +176,7 @@ class MuseClient:
 
     async def _send(self, request: dict[str, Any], fields: dict[str, Any]) -> SendAck:
         try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_unix_connection(str(self.socket_path), limit=STREAM_LIMIT),
-                self.connect_timeout_s,
-            )
+            reader, writer = await self._connect()
         except (OSError, TimeoutError) as exc:
             raise MuseNotSent(f"could not connect to the musegadget service: {exc!r}") from exc
         try:
@@ -162,6 +209,127 @@ class MuseClient:
         if not isinstance(reply, dict):
             raise MuseSendUnknown("the reply is not a JSON object")
         return reply
+
+
+class Subscription:
+    """One ``subscribe_chat`` stream: an async context manager and an async iterator.
+
+    ::
+
+        async with client.subscribe(session_id) as events:  # returns once "ready" came
+            async for event in events:                     # each chat_event's ``event``
+                ...
+
+    Entering raises :class:`MuseSubscriptionError` when the service answers with
+    an error, closes the connection, or sends nothing within ``ready_timeout_s``.
+    Iteration ends by raising :class:`MuseSubscriptionError` when the service
+    ends the stream (an error record, or EOF), e.g. because it reconnected to
+    Muse; subscribe again then. Leaving the context closes the connection, and an
+    iteration still waiting then just stops. Opening may replay earlier events,
+    so the caller must drop duplicates by ID.
+    """
+
+    def __init__(self, client: MuseClient, session_id: str | None) -> None:
+        self._client = client
+        self.session_id = session_id
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self._ended: MuseSubscriptionError | None = None
+        self._closed = False
+
+    async def __aenter__(self) -> Subscription:
+        _check_session_id(self.session_id, MuseSubscriptionError)
+        request: dict[str, Any] = {"op": "subscribe_chat"}
+        if self.session_id is not None:
+            request["session_id"] = self.session_id
+        try:
+            self._reader, self._writer = await self._client._connect()
+        except (OSError, TimeoutError) as exc:
+            raise self._fail(f"could not connect to the musegadget service: {exc!r}") from exc
+        try:
+            self._writer.write(json.dumps(request).encode() + b"\n")
+            await self._writer.drain()
+            await asyncio.wait_for(self._until_ready(), self._client.ready_timeout_s)
+        except BaseException as exc:
+            await self.aclose()
+            if isinstance(exc, TimeoutError):
+                raise self._fail(f"no ready within {self._client.ready_timeout_s:g} s") from exc
+            if isinstance(exc, OSError):
+                raise self._fail(f"the subscription request failed: {exc!r}") from exc
+            raise
+        log.info("subscribed to muse chat", extra={"session_id": self.session_id})
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Close the connection; an iteration waiting on it stops."""
+        self._closed = True
+        if self._writer is not None:
+            await _close(self._writer)
+
+    def __aiter__(self) -> Subscription:
+        return self
+
+    async def __anext__(self) -> dict[str, Any]:
+        if self._reader is None:
+            raise RuntimeError("enter the subscription with 'async with' before iterating")
+        while True:
+            record = await self._next_record()
+            if record.get("type") == "chat_event" and isinstance(record.get("event"), dict):
+                return record["event"]
+            if record.get("type") == "error":
+                raise self._end(str(record.get("error") or "the subscription failed"))
+            # ready again, or a record type this client does not know: skip it
+
+    async def _until_ready(self) -> None:
+        record = await self._next_record()
+        if record.get("type") == "error":
+            raise self._fail(str(record.get("error") or "the subscription failed"))
+        if record.get("type") != "ready":
+            raise self._fail(f"expected ready, got {str(record.get('type'))[:40]!r}")
+
+    async def _next_record(self) -> dict[str, Any]:
+        """The next JSON object on the stream; malformed lines are dropped."""
+        assert self._reader is not None
+        while True:
+            if self._ended is not None:
+                raise self._ended
+            try:
+                line = await self._reader.readline()
+            except (OSError, ValueError) as exc:
+                if self._closed:
+                    raise StopAsyncIteration from None
+                raise self._end(f"reading the subscription failed: {exc!r}") from exc
+            if self._closed:
+                raise StopAsyncIteration
+            if not line:
+                raise self._end("the service closed the subscription")
+            try:
+                record = json.loads(line)
+            except ValueError:
+                log.warning(
+                    "dropping a malformed record from muse",
+                    extra={"session_id": self.session_id, "length": len(line)},
+                )
+                continue
+            if isinstance(record, dict):
+                return record
+
+    def _fail(self, reason: str) -> MuseSubscriptionError:
+        log.warning(
+            "muse subscription did not open",
+            extra={"session_id": self.session_id, "reason": reason},
+        )
+        return MuseSubscriptionError(reason)
+
+    def _end(self, reason: str) -> MuseSubscriptionError:
+        self._ended = MuseSubscriptionError(reason)
+        log.warning(
+            "muse subscription ended", extra={"session_id": self.session_id, "reason": reason}
+        )
+        return self._ended
 
 
 async def _close(writer: asyncio.StreamWriter) -> None:

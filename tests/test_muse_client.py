@@ -18,9 +18,19 @@ from muse_discord_bridge.muse.client import (
     MuseNotSent,
     MuseRejected,
     MuseSendUnknown,
+    MuseSubscriptionError,
     SendAck,
 )
-from tests.fakes.fake_musegadget import FakeMusegadget, Hangup, NoReply, Raw, Reply, ack, fail
+from tests.fakes.fake_musegadget import (
+    FakeMusegadget,
+    Hangup,
+    NoReply,
+    Raw,
+    Reply,
+    SubscribeScript,
+    ack,
+    fail,
+)
 
 
 @pytest.fixture
@@ -348,3 +358,272 @@ async def test_message_body_is_not_logged_at_info_or_above(fake, client, caplog)
     sent = next(r for r in loud if getattr(r, "muse_message_id", None) == "fake-msg-1")
     assert sent.session_id == "chat-1"
     assert sent.length == len(secret)
+
+
+# --- subscribe ----------------------------------------------------------------------------
+
+
+def event(n: int, session_id: str = "chat-1", **extra) -> dict:
+    return {
+        "type": "event",
+        "event": "message.assistant",
+        "seq": n,
+        "session_id": session_id,
+        "payload": {"message_id": f"m-{n}", "display_text": f"reply {n}", **extra},
+    }
+
+
+async def test_subscribe_sends_the_request_and_yields_pushed_events(fake, client):
+    async with client.subscribe("chat-1") as events:
+        assert fake.requests[-1] == {"op": "subscribe_chat", "session_id": "chat-1"}
+        await fake.wait_subscribed("chat-1")
+        assert await fake.push_event("chat-1", event(1)) == 1
+        await fake.push_event("chat-1", event(2))
+
+        assert await anext(events) == event(1)
+        assert await anext(events) == event(2)
+
+
+async def test_subscribe_without_session_id_follows_the_main_chat(fake, client):
+    async with client.subscribe() as events:
+        assert fake.requests[-1] == {"op": "subscribe_chat"}
+        await fake.wait_subscribed(None)
+        await fake.push_event(None, event(1, session_id="main"))
+
+        assert (await anext(events))["seq"] == 1
+
+
+async def test_enter_returns_only_after_ready(fake, client):
+    async with client.subscribe("chat-1"):
+        # the fake marks a subscription open right after writing ready
+        assert fake.subscriptions("chat-1")
+
+
+async def test_replayed_events_come_first(fake, client):
+    fake.script_subscribe("chat-1", SubscribeScript(replay=(event(1), event(2))))
+
+    async with client.subscribe("chat-1") as events:
+        await fake.wait_subscribed("chat-1")
+        await fake.push_event("chat-1", event(3))
+        seqs = [(await anext(events))["seq"] for _ in range(3)]
+
+    assert seqs == [1, 2, 3]
+
+
+async def test_records_that_are_not_chat_events_are_skipped(fake, client):
+    async with client.subscribe("chat-1") as events:
+        sub = await fake.wait_subscribed("chat-1")
+        for record in (
+            {"type": "ready"},
+            {"type": "something_new", "x": 1},
+            {"type": "chat_event", "event": "not a dict"},
+            [1, 2],
+        ):
+            await sub._write(record)  # noqa: SLF001 - raw records for this test
+        sub._writer.write(b"not json\n")  # noqa: SLF001
+        await sub.push(event(7))
+
+        assert (await anext(events))["seq"] == 7
+
+
+async def test_event_of_the_largest_size_is_read(fake, client):
+    big = event(1, display_text="x" * (256 * 1024 - 200))
+
+    async with client.subscribe("chat-1") as events:
+        await fake.wait_subscribed("chat-1")
+        await fake.push_event("chat-1", big)
+
+        assert await anext(events) == big
+
+
+# --- subscribe: could not open ------------------------------------------------------------
+
+
+async def test_error_before_ready_fails_the_enter_with_its_reason(fake, client):
+    fake.script_subscribe("chat-1", SubscribeScript(fail="Muse chat subscription failed"))
+
+    with pytest.raises(MuseSubscriptionError) as caught:
+        async with client.subscribe("chat-1"):
+            pytest.fail("entered a subscription that failed")
+
+    assert caught.value.reason == "Muse chat subscription failed"
+
+
+async def test_unknown_side_chat_cannot_be_subscribed_until_sent_to():
+    async with FakeMusegadget(require_existing_chat=True) as fake:
+        client = MuseClient(fake.path, ack_timeout_s=0.2)
+        with pytest.raises(MuseSubscriptionError):
+            async with client.subscribe("chat-new"):
+                pass
+
+        await client.send("first message", "chat-new")
+        async with client.subscribe("chat-new"):
+            pass
+
+
+async def test_eof_before_ready_fails_the_enter(fake, client):
+    fake.reset_next_connection()
+
+    with pytest.raises(MuseSubscriptionError):
+        async with client.subscribe("chat-1"):
+            pass
+
+
+async def test_no_ready_within_the_timeout_fails_the_enter(fake):
+    fake.script_subscribe("chat-1", SubscribeScript(never_ready=True))
+    client = MuseClient(fake.path, ready_timeout_s=0.05)
+
+    with pytest.raises(MuseSubscriptionError, match="ready"):
+        async with client.subscribe("chat-1"):
+            pass
+
+
+async def test_missing_socket_fails_the_enter(short_dir):
+    client = MuseClient(short_dir / "absent.sock", connect_timeout_s=0.2)
+
+    with pytest.raises(MuseSubscriptionError):
+        async with client.subscribe("chat-1"):
+            pass
+
+
+async def test_bad_session_id_fails_the_enter_without_connecting(fake, client):
+    with pytest.raises(MuseSubscriptionError):
+        async with client.subscribe("not ok"):
+            pass
+
+    assert fake.connections == 0
+
+
+async def test_subscription_errors_are_muse_errors():
+    assert issubclass(MuseSubscriptionError, MuseError)
+
+
+# --- subscribe: ending --------------------------------------------------------------------
+
+
+async def test_error_record_ends_iteration_with_its_reason(fake, client):
+    async with client.subscribe("chat-1") as events:
+        await fake.wait_subscribed("chat-1")
+        await fake.push_event("chat-1", event(1))
+        await fake.end_subscriptions("chat-1", error="Muse connection ended")
+
+        assert (await anext(events))["seq"] == 1
+        with pytest.raises(MuseSubscriptionError) as caught:
+            await anext(events)
+        assert caught.value.reason == "Muse connection ended"
+        with pytest.raises(MuseSubscriptionError):  # stays ended
+            await anext(events)
+
+
+async def test_eof_ends_iteration_with_an_error(fake, client):
+    fake.script_subscribe("chat-1", SubscribeScript(replay=(event(1),), then_eof=True))
+
+    async with client.subscribe("chat-1") as events:
+        got = []
+        with pytest.raises(MuseSubscriptionError):
+            async for item in events:
+                got.append(item)
+
+    assert [e["seq"] for e in got] == [1]
+
+
+async def test_scripted_error_after_replay_ends_iteration(fake, client):
+    fake.script_subscribe("chat-1", SubscribeScript(replay=(event(1),), then_error="gone"))
+
+    async with client.subscribe("chat-1") as events:
+        assert (await anext(events))["seq"] == 1
+        with pytest.raises(MuseSubscriptionError, match="gone"):
+            await anext(events)
+
+
+async def test_leaving_the_context_closes_the_connection(fake, client):
+    async with client.subscribe("chat-1"):
+        sub = await fake.wait_subscribed("chat-1")
+
+    await sub.wait_closed(within_s=0.5)
+    assert fake.subscriptions("chat-1") == []
+
+
+async def test_leaving_the_context_ends_a_waiting_iteration_quietly(fake, client):
+    async with client.subscribe("chat-1") as events:
+        await fake.wait_subscribed("chat-1")
+        waiting = asyncio.ensure_future(anext(events))
+        await asyncio.sleep(0.01)
+        assert not waiting.done()
+
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(waiting, 0.5)
+
+
+async def test_iterating_outside_the_context_is_an_error(client):
+    subscription = client.subscribe("chat-1")
+
+    with pytest.raises(RuntimeError):
+        await anext(subscription)
+
+
+async def test_slow_consumer_gets_every_event_in_order(fake, client):
+    count, padding = 40, "x" * (100 * 1024)  # ~4 MiB in all: more than the stream buffers
+
+    async with client.subscribe("chat-1") as events:
+        await fake.wait_subscribed("chat-1")
+        pusher = asyncio.ensure_future(
+            asyncio.gather(
+                *[fake.push_event("chat-1", event(n, pad=padding)) for n in range(count)]
+            )
+        )
+        seqs = []
+        async for item in events:
+            seqs.append(item["seq"])
+            await asyncio.sleep(0)  # a consumer slower than the pusher
+            if len(seqs) == count:
+                break
+        assert await asyncio.wait_for(pusher, 2) == [1] * count
+
+    assert seqs == list(range(count))
+
+
+async def test_leaving_while_the_service_is_still_writing_does_not_hang(fake, client):
+    padding = "x" * (200 * 1024)
+
+    async with client.subscribe("chat-1"):
+        await fake.wait_subscribed("chat-1")
+        pusher = asyncio.ensure_future(
+            asyncio.gather(*[fake.push_event("chat-1", event(n, pad=padding)) for n in range(200)])
+        )
+        await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(pusher, 2)  # returns: pushes after the close just fail
+
+
+# --- muse_name ----------------------------------------------------------------------------
+
+
+async def test_muse_name_is_returned(fake, client):
+    fake.muse_name = "Aiko"
+
+    assert await client.muse_name() == "Aiko"
+    assert fake.requests == [{"op": "muse_name"}]
+
+
+@pytest.mark.parametrize("name", [None, "", "   ", 7])
+async def test_muse_name_not_known_yet_is_none(fake, client, name):
+    fake.script_muse_name(Reply({"ok": True, "muse_name": name}))
+
+    assert await client.muse_name() is None
+
+
+@pytest.mark.parametrize(
+    "behaviour",
+    [fail("not connected to the Muse"), Reply({"ok": "?"}), Raw(b"nope\n"), Hangup(), NoReply()],
+)
+async def test_muse_name_failure_raises_muse_error(fake, client, behaviour):
+    fake.script_muse_name(behaviour)
+
+    with pytest.raises(MuseError):
+        await client.muse_name()
+
+
+async def test_muse_name_without_the_service_raises_muse_error(short_dir):
+    with pytest.raises(MuseError):
+        await MuseClient(short_dir / "absent.sock").muse_name()
