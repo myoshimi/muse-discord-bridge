@@ -8,6 +8,7 @@ import logging
 import os
 import signal
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,9 @@ from muse_discord_bridge.config import Settings
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.logging_setup import JsonFormatter
 from muse_discord_bridge.store import Store
+from tests.fakes.fake_discord import BOT_USER_ID, FakeMember
 from tests.fakes.fake_musegadget import FakeMusegadget
+from tests.fakes.fake_webhook import WEBHOOK_TOKEN, FakeForum, http_error
 
 TOKEN = "token-that-must-never-be-logged"
 
@@ -156,3 +159,98 @@ async def test_a_failed_startup_stops_the_app_with_exit_1(settings, monkeypatch)
 
     assert await asyncio.wait_for(app.run(settings, bot_factory=FakeBot), 5) == 1
     assert FakeBot.instances[0].closed.is_set()
+
+
+# --- replies through a webhook (#19) -----------------------------------------------------
+
+
+class WebhookBot(FakeBot):
+    """A FakeBot whose forum channel (100) has the fake webhook API."""
+
+    forum = FakeForum()
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.user = FakeMember(id=BOT_USER_ID, bot=True)
+
+    def get_channel(self, channel_id: int) -> Any:
+        return WebhookBot.forum if channel_id == 100 else None
+
+
+@pytest.fixture
+def webhook_settings(settings: Settings) -> Settings:
+    WebhookBot.forum = FakeForum()
+    return replace(settings, post_via_webhook=True)
+
+
+def reply_event(session_id: str) -> dict[str, Any]:
+    return {
+        "type": "event",
+        "event": "message.assistant",
+        "seq": 1,
+        "session_id": session_id,
+        "message_id": "m-reply",
+        "payload": {
+            "session_id": session_id,
+            "message_id": "m-reply",
+            "role": "assistant",
+            "display_text": "返答",
+        },
+    }
+
+
+async def test_with_webhooks_on_replies_are_posted_under_the_muse_name(webhook_settings, fake):
+    fake.muse_name = "Mira"
+    FakeBot.post_on_ready = forum_post()
+    running = asyncio.create_task(app.run(webhook_settings, bot_factory=WebhookBot))
+    [sent] = await fake.wait_sent(1)
+    session_id = sent["session_id"]
+    await fake.wait_subscribed(session_id)
+
+    await fake.push_event(session_id, reply_event(session_id))
+    await asyncio.wait_for(_until(lambda: bool(WebhookBot.forum.created[0].sent)), 2)
+
+    [(content, kwargs)] = WebhookBot.forum.created[0].sent
+    assert (content, kwargs["username"], kwargs["thread"].id) == ("返答", "Mira", 1000)
+    os.kill(os.getpid(), signal.SIGTERM)
+    assert await asyncio.wait_for(running, 5) == 0
+
+
+async def test_with_webhooks_off_no_webhook_is_touched(settings):
+    WebhookBot.forum = FakeForum()
+    running = asyncio.create_task(app.run(settings, bot_factory=WebhookBot))
+    await asyncio.wait_for(_until(lambda: bool(FakeBot.instances)), 2)
+    await asyncio.wait_for(FakeBot.instances[0].ready.wait(), 2)
+
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert await asyncio.wait_for(running, 5) == 0
+    assert WebhookBot.forum.listed == 0
+
+
+async def test_without_manage_webhooks_the_app_exits_2_with_a_hint(webhook_settings, json_logs):
+    WebhookBot.forum.list_errors.append(http_error(discord.Forbidden, 403, 50013))
+
+    code = await asyncio.wait_for(app.run(webhook_settings, bot_factory=WebhookBot), 5)
+
+    assert code == 2
+    assert FakeBot.instances[0].closed.is_set()
+    hints = [getattr(r, "hint", "") for r in json_logs.records]
+    assert any("Manage Webhooks" in hint for hint in hints)
+    assert WEBHOOK_TOKEN not in json_logs.text
+
+
+def forum_post() -> ForumMessage:
+    return ForumMessage(
+        guild_id=10,
+        forum_channel_id=100,
+        thread_id=1000,
+        thread_title="質問",
+        message_id=5001,
+        author_id=500,
+        author_name="Alice",
+        content="こんにちは",
+        attachments=(),
+        is_starter=True,
+        created_at=datetime(2026, 1, 2, tzinfo=UTC),
+    )
