@@ -17,7 +17,13 @@ from urllib.parse import urlsplit
 
 DEFAULT_MUSEGADGET_SOCKET = Path("/run/musegadget/musegadget.sock")
 DEFAULT_DB_PATH = Path("data/bridge.sqlite3")
-DEFAULT_SUBSCRIPTION_IDLE_HOURS = 168.0  # 7 days
+# Never close idle subscriptions: the service does not replay what a side chat got while its
+# subscription was closed, so a reply the Muse writes on its own then is lost (#64).
+DEFAULT_SUBSCRIPTION_IDLE_HOURS = 0.0
+DEFAULT_STOP_REPLY_WAIT_S = 60.0
+# The deploy examples give the stop 90 s before SIGKILL: this wait, the 10 s grace for sends
+# and posts in flight, and closing Discord. A longer wait needs those raised too.
+STOP_REPLY_WAIT_LIMIT_S = 300.0
 BACKFILL_MAX_AGE_LIMIT_HOURS = 720.0  # 30 days; far more would overflow a timedelta
 SUBSCRIPTION_IDLE_LIMIT_HOURS = 8760.0  # 365 days; far more would overflow a timedelta
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
@@ -55,6 +61,8 @@ class Settings:
     record_events_path: Path | None = None
     # Close the subscription of a thread with no posts or replies for this long; 0: never.
     subscription_idle_hours: float = DEFAULT_SUBSCRIPTION_IDLE_HOURS
+    # On stop, wait this long at most for the replies still expected (#64); 0: do not wait.
+    stop_reply_wait_s: float = DEFAULT_STOP_REPLY_WAIT_S
     # Who may reach Muse (design 11). The defaults allow nobody; load_settings
     # refuses to start unless at least one of them is set.
     allowed_user_ids: frozenset[int] = frozenset()
@@ -89,6 +97,7 @@ class Settings:
             f"muse_ack_timeout_s={self.muse_ack_timeout_s}, log_level={self.log_level!r}, "
             f"record_events_path={self.record_events_path and str(self.record_events_path)!r}, "
             f"subscription_idle_hours={self.subscription_idle_hours}, "
+            f"stop_reply_wait_s={self.stop_reply_wait_s}, "
             f"allowed_user_ids={sorted(self.allowed_user_ids)}, "
             f"allowed_role_ids={sorted(self.allowed_role_ids)}, "
             f"allow_everyone={self.allow_everyone}, "
@@ -140,6 +149,15 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         problems.append(
             f"BRIDGE_SUBSCRIPTION_IDLE_HOURS must be at most {SUBSCRIPTION_IDLE_LIMIT_HOURS:g}"
         )
+
+    stop_reply_wait_s = _non_negative_float(
+        text("BRIDGE_STOP_REPLY_WAIT_S"),
+        "BRIDGE_STOP_REPLY_WAIT_S",
+        problems,
+        default=DEFAULT_STOP_REPLY_WAIT_S,
+    )
+    if stop_reply_wait_s > STOP_REPLY_WAIT_LIMIT_S:
+        problems.append(f"BRIDGE_STOP_REPLY_WAIT_S must be at most {STOP_REPLY_WAIT_LIMIT_S:g}")
 
     log_level = (text("LOG_LEVEL") or "INFO").upper()
     if log_level not in LOG_LEVELS:
@@ -204,6 +222,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         log_level=log_level,
         record_events_path=Path(record_events_path) if record_events_path else None,
         subscription_idle_hours=idle_hours,
+        stop_reply_wait_s=stop_reply_wait_s,
         allowed_user_ids=allowed_user_ids,
         allowed_role_ids=allowed_role_ids,
         allow_everyone=allow_everyone,

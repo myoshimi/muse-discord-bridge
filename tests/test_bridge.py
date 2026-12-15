@@ -49,6 +49,7 @@ FAST = Timing(
     shutdown_grace_s=0.5,
     idle_check_s=0.002,
     subscribe_give_up_min_s=0.0,
+    reply_wait_on_stop_s=0.0,  # the tests that wait for replies on stop set their own
 )
 
 _message_ids = itertools.count(5001)
@@ -1035,6 +1036,260 @@ async def test_stop_closes_the_subscriptions_and_takes_no_new_posts(fake, store,
     msg = forum_message()
     assert bridge.handle_message(msg) is False
     assert store.get_inbound(msg.message_id) is None
+
+
+# --- waiting for replies on stop, and telling about lost ones (#64) ------------------------
+# The service never replays past replies, so one written while no subscription is open is
+# lost: stop waits for the replies still expected, and startup marks the posts whose reply
+# may have been lost meanwhile.
+
+WAIT_FOR_REPLIES = replace(FAST, reply_wait_on_stop_s=2.0)
+
+
+async def test_stop_waits_for_an_awaited_reply_and_posts_it(fake, store, port):
+    bridge = make_bridge(fake, store, port, timing=WAIT_FOR_REPLIES)
+    await bridge.start()
+    sub, session = await subscribed(fake, store, bridge)
+
+    stopping = asyncio.create_task(bridge.stop())
+    await asyncio.sleep(0.05)
+    assert not stopping.done()
+    late = forum_message(content="止まる途中の投稿")
+    assert bridge.handle_message(late) is False  # no new posts while waiting
+    assert store.get_inbound(late.message_id) is None
+
+    await sub.push(reply_event(session, "a-1", "間に合った返答"))
+
+    await asyncio.wait_for(stopping, 1.0)
+    assert [p.content for p in port.posts] == ["間に合った返答"]
+    assert outbound_state(store, "a-1") == "posted"
+    await sub.wait_closed()
+
+
+async def test_stop_does_not_wait_once_every_reply_came(fake, store, port):
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, reply_wait_on_stop_s=30.0))
+    await bridge.start()
+    sub, session = await subscribed(fake, store, bridge)
+    await sub.push(reply_event(session, "a-1", "返答"))
+    await port.wait_posts(1)
+
+    began = time.monotonic()
+    await bridge.stop()
+
+    assert time.monotonic() - began < 1.0
+
+
+async def test_stop_waits_no_longer_than_reply_wait_on_stop_s(fake, store, port):
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, reply_wait_on_stop_s=0.2))
+    await bridge.start()
+    await subscribed(fake, store, bridge)
+
+    began = time.monotonic()
+    await bridge.stop()
+
+    assert 0.2 <= time.monotonic() - began < 1.0
+
+
+async def test_a_zero_reply_wait_turns_the_wait_off(fake, store, port):
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, reply_wait_on_stop_s=0.0))
+    await bridge.start()
+    await subscribed(fake, store, bridge)
+
+    began = time.monotonic()
+    await bridge.stop()
+
+    assert time.monotonic() - began < 0.15
+
+
+async def test_a_send_in_flight_is_waited_for_but_queued_posts_are_not_sent(fake, store, port):
+    bridge = make_bridge(fake, store, port, timing=WAIT_FOR_REPLIES)
+    await bridge.start()
+    fake.script_send(Reply(ack("m-1").body, delay=0.1))
+    first, second = forum_message(), forum_message()
+    bridge.handle_message(first)
+    bridge.handle_message(second)
+    await fake.wait_sent(1)
+
+    stopping = asyncio.create_task(bridge.stop())
+    sub = await fake.wait_subscribed(session_of(store))
+    await asyncio.sleep(0.05)
+    assert not stopping.done()  # the send in flight went through: its reply is awaited
+    await sub.push(reply_event(session_of(store), "a-1", "返答"))
+
+    await asyncio.wait_for(stopping, 1.0)
+    assert store.get_inbound(first.message_id).state == "sent"
+    assert store.get_inbound(second.message_id).state == "pending"  # sent after the restart
+    assert len(fake.sent) == 1
+    assert [p.content for p in port.posts] == ["返答"]
+
+
+async def test_a_thread_archived_before_the_stop_is_not_waited_for(fake, store, port):
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, reply_wait_on_stop_s=30.0))
+    await bridge.start()
+    sub, _ = await subscribed(fake, store, bridge)
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    await sub.wait_closed()
+
+    began = time.monotonic()
+    await bridge.stop()
+
+    assert time.monotonic() - began < 1.0
+
+
+async def test_a_send_acknowledged_after_its_thread_closed_is_not_waited_for(fake, store, port):
+    # No subscription opens for an archived thread, so its reply could never come.
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, reply_wait_on_stop_s=30.0))
+    await bridge.start()
+    fake.script_send(Reply(ack("m-1").body, delay=0.1))
+    msg = forum_message()
+    bridge.handle_message(msg)
+    await fake.wait_sent(1)
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+
+    began = time.monotonic()
+    await bridge.stop()
+
+    assert time.monotonic() - began < 1.0
+
+
+async def test_a_send_acknowledged_longer_ago_than_the_window_is_not_waited_for(fake, store, port):
+    # Muse may never answer, or its reply may have come before the acknowledgement: the
+    # stops later in the process must not each wait the full time for it.
+    timing = replace(FAST, reply_wait_on_stop_s=30.0, reply_wait_window_s=0.05)
+    bridge = make_bridge(fake, store, port, timing=timing)
+    await bridge.start()
+    await subscribed(fake, store, bridge)
+    await asyncio.sleep(0.1)
+
+    began = time.monotonic()
+    await bridge.stop()
+
+    assert time.monotonic() - began < 1.0
+
+
+async def test_two_sends_wait_for_two_replies(fake, store, port):
+    bridge = make_bridge(fake, store, port, timing=WAIT_FOR_REPLIES)
+    await bridge.start()
+    sub, session = await subscribed(fake, store, bridge)  # the first send went through
+    second = forum_message()
+    bridge.handle_message(second)
+    await wait_until(lambda: store.get_inbound(second.message_id).state == "sent")
+
+    stopping = asyncio.create_task(bridge.stop())
+    await sub.push(reply_event(session, "a-1", "一つ目"))
+    await port.wait_posts(1)
+    await asyncio.sleep(0.05)
+    assert not stopping.done()  # one reply for each send
+    await sub.push(reply_event(session, "a-2", "二つ目"))
+
+    await asyncio.wait_for(stopping, 1.0)
+    assert [p.content for p in port.posts] == ["一つ目", "二つ目"]
+
+
+@pytest.mark.parametrize("event", ["archived", "deleted"])
+async def test_closing_the_thread_during_the_wait_ends_it(fake, store, port, event):
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, reply_wait_on_stop_s=30.0))
+    await bridge.start()
+    await subscribed(fake, store, bridge)
+    stopping = asyncio.create_task(bridge.stop())
+    await asyncio.sleep(0.05)
+    assert not stopping.done()
+
+    if event == "archived":
+        bridge.handle_thread_update(THREAD_ID, closed=True)
+    else:
+        bridge.handle_thread_delete(THREAD_ID)
+
+    await asyncio.wait_for(stopping, 1.0)
+
+
+async def test_the_wait_can_be_cut_short(fake, store, port):
+    # A second SIGTERM / Ctrl-C does this (app.py).
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, reply_wait_on_stop_s=30.0))
+    await bridge.start()
+    await subscribed(fake, store, bridge)
+    stopping = asyncio.create_task(bridge.stop())
+    await asyncio.sleep(0.05)
+    assert not stopping.done()
+
+    bridge.cut_reply_wait_short()
+
+    await asyncio.wait_for(stopping, 1.0)
+
+
+async def test_stop_can_be_told_not_to_wait(fake, store, port):
+    # When the Discord client has ended, no reply could be posted anyway.
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, reply_wait_on_stop_s=30.0))
+    await bridge.start()
+    await subscribed(fake, store, bridge)
+
+    began = time.monotonic()
+    await bridge.stop(wait_for_replies=False)
+
+    assert time.monotonic() - began < 1.0
+
+
+async def test_posts_left_from_the_last_run_are_not_read_again_while_waiting(fake, store, port):
+    seed_thread(store)
+    first, second = forum_message(content="一つ目"), forum_message(content="二つ目")
+    for msg in (first, second):
+        store.accept_inbound(msg.message_id, THREAD_ID)
+        port.messages[msg.message_id] = msg
+    fake.script_send(Reply(ack("m-1").body, delay=0.1))
+    bridge = make_bridge(fake, store, port, timing=WAIT_FOR_REPLIES)
+    await bridge.start()
+    await fake.wait_sent(1)
+
+    stopping = asyncio.create_task(bridge.stop())
+    sub = await fake.wait_subscribed(session_of(store))
+    await asyncio.sleep(0.05)
+    assert port.fetches == [first.message_id]  # the second is not read while draining
+    await sub.push(reply_event(session_of(store), "a-1", "返答"))
+
+    await asyncio.wait_for(stopping, 1.0)
+    assert store.get_inbound(second.message_id).state == "pending"
+
+
+def sent_before(store: Store, thread_id: int = THREAD_ID) -> ForumMessage:
+    """Record a post of the thread as acknowledged by the Muse, as a last run would have."""
+    msg = forum_message(thread_id)
+    store.accept_inbound(msg.message_id, thread_id)
+    store.mark_inbound_sending(msg.message_id)
+    store.mark_inbound_sent(msg.message_id, "m-1")
+    return msg
+
+
+async def test_startup_warns_once_on_a_post_whose_reply_may_have_been_lost(fake, store, port):
+    seed_thread(store)
+    msg = sent_before(store)
+
+    bridge = make_bridge(fake, store, port)
+    await bridge.start()
+    try:
+        assert await port.wait_reactions(1) == [(THREAD_ID, msg.message_id, "⚠️")]
+    finally:
+        await bridge.stop()
+
+    again = make_bridge(fake, store, port)
+    await again.start()
+    await asyncio.sleep(0.05)
+    await again.stop()
+    assert len(port.reactions) == 1  # a later start does not mark it again
+
+
+async def test_startup_does_not_warn_when_the_reply_came(fake, store, port):
+    session = seed_thread(store)
+    sent_before(store)
+    store.accept_outbound("a-1", session, "返答")
+    store.mark_outbound_posted("a-1", [70001])
+
+    bridge = make_bridge(fake, store, port)
+    await bridge.start()
+    await asyncio.sleep(0.05)
+    await bridge.stop()
+
+    assert port.reactions == []
 
 
 async def test_a_subscription_that_fails_to_open_is_tried_again(fake, store, port, bridge):

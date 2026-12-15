@@ -574,6 +574,7 @@ async def real_bridge(store) -> AsyncIterator[tuple[Bridge, FakeMusegadget, Fake
             send_retry=Backoff(0.001, 0.002),
             resubscribe=Backoff(0.001, 0.002),
             shutdown_grace_s=0.5,
+            reply_wait_on_stop_s=0.0,  # the fake Muse never replies
         )
         bridge = Bridge(store, muse, port, send_max_attempts=3, timing=fast)
         try:

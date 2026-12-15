@@ -42,6 +42,13 @@ UMask=0077
 
 Restart=on-failure
 RestartSec=5
+# On stop the bot first waits up to BRIDGE_STOP_REPLY_WAIT_S (60 s by default)
+# for the Muse replies still expected: musegadget never replays a reply written
+# while the bot is down, so one cut off here is lost. Then it waits up to 10 s
+# for the send or post in flight, and closes Discord and the database. 90 s
+# covers 60 + 10 with room to spare; SIGKILL before that loses those replies.
+# Raise this along with BRIDGE_STOP_REPLY_WAIT_S.
+TimeoutStopSec=90
 # Exit status 2 means invalid settings ("invalid configuration" in the log).
 # Restarting can't fix those: correct the env file, then start it again.
 RestartPreventExitStatus=2

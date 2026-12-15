@@ -27,7 +27,9 @@ def test_required_only_uses_defaults():
     assert settings.muse_ack_timeout_s == 65.0
     assert settings.log_level == "INFO"
     assert settings.record_events_path is None
-    assert settings.subscription_idle_hours == 168.0  # 7 days
+    # Never closed: the service does not replay what an idle side chat got meanwhile (#64).
+    assert settings.subscription_idle_hours == 0.0
+    assert settings.stop_reply_wait_s == 60.0
     assert settings.edit_corrections is False  # opt-in until checked on a real device
     assert settings.relay_muse_user_messages is False  # opt-in too (#17)
 
@@ -43,6 +45,7 @@ def test_optional_values_are_read():
             "LOG_LEVEL": "debug",
             "BRIDGE_RECORD_EVENTS_PATH": "/tmp/events.jsonl",
             "BRIDGE_SUBSCRIPTION_IDLE_HOURS": "1.5",
+            "BRIDGE_STOP_REPLY_WAIT_S": "12.5",
             "BRIDGE_EDIT_CORRECTIONS": "true",
             "BRIDGE_RELAY_MUSE_USER_MESSAGES": "true",
         }
@@ -54,6 +57,7 @@ def test_optional_values_are_read():
     assert settings.log_level == "DEBUG"
     assert settings.record_events_path == Path("/tmp/events.jsonl")
     assert settings.subscription_idle_hours == 1.5
+    assert settings.stop_reply_wait_s == 12.5
     assert settings.edit_corrections is True
     assert settings.relay_muse_user_messages is True
 
@@ -317,6 +321,35 @@ def test_invalid_relay_muse_user_messages_is_reported():
     with pytest.raises(ConfigError) as caught:
         load_settings({**REQUIRED, "BRIDGE_RELAY_MUSE_USER_MESSAGES": "maybe"})
     assert caught.value.problems == ["BRIDGE_RELAY_MUSE_USER_MESSAGES must be true or false"]
+
+
+def test_stop_reply_wait_zero_turns_the_wait_off():
+    settings = load_settings({**REQUIRED, "BRIDGE_STOP_REPLY_WAIT_S": "0"})
+    assert settings.stop_reply_wait_s == 0.0
+
+
+@pytest.mark.parametrize("raw", ["-1", "soon", "inf", "nan"])
+def test_invalid_stop_reply_wait_is_reported(raw):
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_STOP_REPLY_WAIT_S": raw})
+    assert caught.value.problems == ["BRIDGE_STOP_REPLY_WAIT_S must be a finite number, 0 or more"]
+
+
+def test_stop_reply_wait_can_be_five_minutes():
+    settings = load_settings({**REQUIRED, "BRIDGE_STOP_REPLY_WAIT_S": "300"})
+    assert settings.stop_reply_wait_s == 300.0
+
+
+def test_stop_reply_wait_over_five_minutes_is_reported():
+    # The service manager kills a stop that takes longer than its own limit.
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_STOP_REPLY_WAIT_S": "300.5"})
+    assert caught.value.problems == ["BRIDGE_STOP_REPLY_WAIT_S must be at most 300"]
+
+
+def test_repr_shows_the_stop_reply_wait():
+    settings = load_settings({**REQUIRED, "BRIDGE_STOP_REPLY_WAIT_S": "5"})
+    assert "stop_reply_wait_s=5.0" in repr(settings)
 
 
 def test_instance_name_is_unset_by_default():
