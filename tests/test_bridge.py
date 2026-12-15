@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from muse_discord_bridge.bridge import Backoff, Bridge, Timing
+from muse_discord_bridge.bridge import Backoff, Bridge, DiscordError, Timing
 from muse_discord_bridge.discord_io.formatting import format_for_muse
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import MuseClient
@@ -123,6 +123,11 @@ async def bridge(fake, store, port) -> AsyncIterator[Bridge]:
     await b.stop()
 
 
+def outbound_state(store: Store, muse_message_id: str) -> str | None:
+    record = store.get_outbound(muse_message_id)
+    return None if record is None else record.state
+
+
 def session_of(store: Store, thread_id: int = THREAD_ID) -> str:
     mapping = store.get_thread(thread_id)
     assert mapping is not None
@@ -165,7 +170,7 @@ async def test_a_new_thread_is_sent_then_subscribed_and_the_reply_posted_back(
 
     posts = await port.wait_posts(1)
     assert posts == [Post(THREAD_ID, "お返事です", posts[0].message_id)]
-    await wait_until(lambda: store.get_outbound("a-1").state == "posted")
+    await wait_until(lambda: outbound_state(store, "a-1") == "posted")
     assert store.get_outbound("a-1").discord_message_ids == [posts[0].message_id]
 
 
@@ -344,3 +349,79 @@ async def test_posts_keep_their_order_within_a_thread_while_threads_run_in_paral
     await wait_until(lambda: store.get_inbound(a2.message_id).state == "sent")
     contents = [r["message"].rsplit("\n", 1)[-1] for r in fake.sent]
     assert contents == ["A1", "B1", "A2"]
+
+
+# --- posting to Discord -------------------------------------------------------------------
+
+
+async def subscribed(fake, store, bridge, thread_id: int = THREAD_ID):
+    """Send one post so the thread has a live subscription; return it and the session."""
+    bridge.handle_message(forum_message(thread_id))
+    await wait_until(lambda: store.get_thread(thread_id) is not None)
+    session = session_of(store, thread_id)
+    return await fake.wait_subscribed(session), session
+
+
+async def test_a_long_reply_is_posted_in_chunks_with_each_recorded(fake, store, port, bridge):
+    sub, session = await subscribed(fake, store, bridge)
+    text = "\n\n".join(["あ" * 1500, "い" * 1500, "う" * 1500])
+
+    await sub.push(reply_event(session, "a-1", text))
+
+    posts = await port.wait_posts(3)
+    assert [p.content for p in posts] == ["あ" * 1500, "い" * 1500, "う" * 1500]
+    await wait_until(lambda: outbound_state(store, "a-1") == "posted")
+    assert store.get_outbound("a-1").discord_message_ids == [p.message_id for p in posts]
+
+
+async def test_a_transient_discord_error_is_retried(fake, store, port, bridge):
+    sub, session = await subscribed(fake, store, bridge)
+    port.script_post(DiscordError("503 Service Unavailable", permanent=False))
+
+    await sub.push(reply_event(session, "a-1", "返答"))
+
+    await port.wait_posts(1)
+    await wait_until(lambda: outbound_state(store, "a-1") == "posted")
+    assert store.get_outbound("a-1").attempts == 1
+
+
+async def test_transient_discord_errors_give_up_at_the_limit(fake, store, port, bridge):
+    sub, session = await subscribed(fake, store, bridge)
+    port.script_post(*[DiscordError("503", permanent=False)] * FAST.post_max_attempts)
+
+    await sub.push(reply_event(session, "a-1", "返答"))
+
+    await wait_until(lambda: outbound_state(store, "a-1") == "failed")
+    assert port.posts == []
+
+
+async def test_a_permanent_discord_error_fails_the_reply_at_once(fake, store, port, bridge):
+    sub, session = await subscribed(fake, store, bridge)
+    port.script_post(DiscordError("403 Forbidden", permanent=True))
+
+    await sub.push(reply_event(session, "a-1", "返答"))
+    await sub.push(reply_event(session, "a-2", "次の返答"))
+
+    await port.wait_posts(1)
+    assert [p.content for p in port.posts] == ["次の返答"]
+    assert outbound_state(store, "a-1") == "failed"
+    assert store.get_outbound("a-1").attempts == 0
+
+
+async def test_slow_discord_posting_does_not_stall_the_subscription(fake, store, port, bridge):
+    # The service drops a subscriber that does not read for a while; posting must not block
+    # reading.
+    sub, session = await subscribed(fake, store, bridge)
+    port.hold_posts()
+
+    await sub.push(reply_event(session, "a-1", "一つ目"))
+    await port.wait_posting(1)
+    for n in range(2, 6):
+        await sub.push(reply_event(session, f"a-{n}", f"{n} 番目"))
+
+    # Every reply was read and recorded while the first post is still stuck.
+    await wait_until(lambda: store.get_outbound("a-5") is not None)
+    assert sub.open
+    port.release_posts()
+    posts = await port.wait_posts(5)
+    assert [p.content for p in posts] == ["一つ目", "2 番目", "3 番目", "4 番目", "5 番目"]

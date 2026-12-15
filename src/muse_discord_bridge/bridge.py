@@ -30,14 +30,27 @@ log = logging.getLogger(__name__)
 WARNING_EMOJI = "\N{WARNING SIGN}\N{VARIATION SELECTOR-16}"
 
 
+class DiscordError(Exception):
+    """A Discord request failed. ``permanent``: trying again would fail the same way
+    (403, 404 and other 4xx); otherwise (5xx, network) it may work later."""
+
+    def __init__(self, reason: str, *, permanent: bool) -> None:
+        super().__init__(reason)
+        self.permanent = permanent
+
+
 class DiscordPort(Protocol):
     """What the bridge needs from Discord."""
 
     async def fetch_message(self, thread_id: int, message_id: int) -> ForumMessage | None:
-        """Read a message again; None when it (or its thread) no longer exists."""
+        """Read a message again; None when it (or its thread) no longer exists.
+
+        Raises :class:`DiscordError` when Discord cannot be asked."""
 
     async def post(self, thread_id: int, content: str) -> int:
-        """Post ``content`` to the thread with every mention disabled; the new message's ID."""
+        """Post ``content`` to the thread with every mention disabled; the new message's ID.
+
+        Raises :class:`DiscordError` when the post failed."""
 
     async def add_reaction(self, thread_id: int, message_id: int, emoji: str) -> None:
         """React to a message in the thread."""
@@ -289,9 +302,40 @@ class Bridge:
         self._outbound.submit(reply.session_id, lambda: self._post(thread_id, record))
 
     async def _post(self, thread_id: int, record: OutboundRecord) -> None:
+        """Post a reply, chunk by chunk, resuming after the chunks already recorded."""
         assert record.body is not None
+        key = record.muse_message_id
         chunks = split_for_discord(record.body)
-        for chunk in chunks[len(record.discord_message_ids) :]:
-            message_id = await self._discord.post(thread_id, chunk)
-            self._store.record_outbound_chunk(record.muse_message_id, message_id)
-        self._store.mark_outbound_posted(record.muse_message_id)
+        posted = len(record.discord_message_ids)
+        fields = {"thread_id": thread_id, "session_id": record.session_id, "muse_message_id": key}
+        while posted < len(chunks):
+            try:
+                message_id = await self._discord.post(thread_id, chunks[posted])
+            except DiscordError as exc:
+                if exc.permanent:
+                    self._store.mark_outbound_failed(key, str(exc))
+                    log.warning("discord refused the reply", extra={**fields, "state": "failed"})
+                    return
+                failures = self._store.mark_outbound_retry(key, str(exc))
+                if failures >= self._timing.post_max_attempts:
+                    self._store.mark_outbound_failed(key, str(exc))
+                    log.warning(
+                        "giving up posting the reply",
+                        extra={**fields, "attempt": failures, "state": "failed"},
+                    )
+                    return
+                delay = self._timing.post_retry.delay(failures)
+                log.info(
+                    "will post the reply again",
+                    extra={**fields, "attempt": failures, "delay_s": round(delay, 3)},
+                )
+                if not await self._pause(delay):
+                    return  # stopping: still pending, posted after the restart
+                continue
+            self._store.record_outbound_chunk(key, message_id)
+            posted += 1
+        self._store.mark_outbound_posted(key)
+        log.info(
+            "relayed to discord",
+            extra={**fields, "state": "posted", "chunks": len(chunks), "length": len(record.body)},
+        )
