@@ -303,11 +303,22 @@ CREATE TABLE outbound_messages (
     text_sha256         TEXT           -- 版 2 で追加。いま Discord に出ている本文の SHA-256
 );
 CREATE INDEX outbound_messages_state ON outbound_messages(state);
+
+-- 版 3 で追加。使われない購読の見回り (9.4) と has_sent_inbound が、スレッドごとに引く列
+CREATE INDEX inbound_messages_thread_updated ON inbound_messages(discord_thread_id, updated_at);
+CREATE INDEX inbound_messages_thread_state ON inbound_messages(discord_thread_id, state);
+CREATE INDEX outbound_messages_session_updated ON outbound_messages(muse_session_id, updated_at);
 ```
 
 版 2 は `ALTER TABLE outbound_messages ADD COLUMN text_sha256 TEXT` だけを行う。
 `posted` にするときに本文のハッシュを残し、訂正 (9.2 の 7) を当てたら新しい本文のハッシュに
 置き換える。本文そのものは残さない。版 1 から上げた行は `NULL` のまま。
+
+版 3 は上の 3 つの索引を `CREATE INDEX IF NOT EXISTS` で足すだけで、行は変えない。見回りは 10 分おきに
+イベントループの中で同期的に走り、スレッドごとに「最後の動き」(`MAX(updated_at)`) と「`sent` か
+`unknown` が 1 件でもあるか」を引く。索引が無いと表を全件なめるので、行が増えるほど Gateway の
+heartbeat を遅らせる。3 つとも、それぞれの問い合わせを索引だけで答えられる (`EXPLAIN QUERY PLAN` が
+`USING COVERING INDEX` になることをテストで確かめている)。他の変更が先に版 3 を使ったら、この版を繰り下げる。
 
 Discord → Muse の本文はデータベースに保存しない。再送が要るときは Discord から読み直せる。
 Muse → Discord の本文は、Muse から読み直す手段がソケットに無いので、投稿し終えるまでだけ `body` に持つ。
