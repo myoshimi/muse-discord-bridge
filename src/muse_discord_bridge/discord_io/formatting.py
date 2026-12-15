@@ -18,9 +18,37 @@ SENT_PREFIX = "[Discord] スレッド「"
 echo of such a send comes back as a ``message.user`` row that starts the same way."""
 
 
+_IDS_FORMAT = "(thread_id: {thread_id}, message_id: {message_id})"
+"""The ids marker in the first line of every send; also the source of :data:`_IDS_MARKER`."""
+
+_IDS_MARKER = re.compile(
+    re.escape(_IDS_FORMAT).replace(r"\{thread_id\}", r"\d+").replace(r"\{message_id\}", r"\d+")
+)
+_INVISIBLE = re.compile("[\u200b-\u200f\u2060\ufeff\u00ad]")
+_MARKDOWN_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
+
+
+def _normalised(text: str) -> str:
+    """``text`` with the rewrites a Muse may apply undone (only for recognising an echo).
+
+    Zero-width characters and a BOM go, every Unicode space (NBSP, full-width, ...) becomes
+    a plain space, and Markdown backslash escapes are removed.
+    """
+    text = _INVISIBLE.sub("", text)
+    text = "".join(" " if c != "\n" and c.isspace() else c for c in text)
+    return comparable_text(_MARKDOWN_ESCAPE.sub(r"\1", text))
+
+
 def is_bridge_send(text: str) -> bool:
-    """Whether ``text`` begins like a message this bridge sent to Muse (its own echo)."""
-    return comparable_text(text).startswith(SENT_PREFIX)
+    """Whether ``text`` is the echo of a message this bridge sent to Muse.
+
+    True when, after undoing the rewrites above, it begins with :data:`SENT_PREFIX` or its
+    first line holds the ids marker, wherever in the line it sits. A person's text that
+    merely looks like this is dropped too: the safe side.
+    """
+    normalised = _normalised(text)
+    first_line = normalised.split("\n", 1)[0]
+    return normalised.startswith(SENT_PREFIX) or _IDS_MARKER.search(first_line) is not None
 
 
 def format_for_muse(msg: ForumMessage) -> str:
@@ -32,7 +60,7 @@ def format_for_muse(msg: ForumMessage) -> str:
     """
     lines = [
         f"{SENT_PREFIX}{msg.thread_title}」 "
-        f"(thread_id: {msg.thread_id}, message_id: {msg.message_id})"
+        + _IDS_FORMAT.format(thread_id=msg.thread_id, message_id=msg.message_id)
     ]
     if msg.is_starter:
         lines.append(STARTER_NOTE)
