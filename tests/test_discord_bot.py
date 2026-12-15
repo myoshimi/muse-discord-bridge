@@ -378,6 +378,42 @@ async def test_add_reaction_reacts_to_the_message(bot, monkeypatch):
     assert original.reactions == ["⚠️"]
 
 
+async def test_read_attachment_downloads_from_discords_cdn(bot, monkeypatch):
+    asked: list[str] = []
+
+    async def get_from_cdn(url: str) -> bytes:
+        asked.append(url)
+        return b"\x89PNG\r\n\x1a\n"
+
+    # What discord.Attachment.read() does: the client's HTTP session fetches the URL.
+    monkeypatch.setattr(bot.http, "get_from_cdn", get_from_cdn)
+
+    data = await DiscordClientPort(bot).read_attachment("https://cdn.example.com/a.png")
+
+    assert data == b"\x89PNG\r\n\x1a\n"
+    assert asked == ["https://cdn.example.com/a.png"]
+
+
+@pytest.mark.parametrize(
+    ("error", "permanent"),
+    [
+        (http_error(discord.Forbidden, 403), True),
+        (http_error(discord.NotFound, 404), True),
+        (http_error(discord.DiscordServerError, 503), False),
+        (OSError("connection reset"), False),
+    ],
+)
+async def test_read_attachment_failures_are_classified(bot, monkeypatch, error, permanent):
+    async def get_from_cdn(url: str) -> bytes:
+        raise error
+
+    monkeypatch.setattr(bot.http, "get_from_cdn", get_from_cdn)
+
+    with pytest.raises(DiscordError) as caught:
+        await DiscordClientPort(bot).read_attachment("https://cdn.example.com/a.png")
+    assert caught.value.permanent is permanent
+
+
 # --- thread lifecycle (issue #18) ---------------------------------------------------------
 
 
