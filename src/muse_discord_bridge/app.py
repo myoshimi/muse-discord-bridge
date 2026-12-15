@@ -66,6 +66,10 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         policy=AccessPolicy.from_settings(settings),
         on_forum_message=lambda msg: bridge.handle_message(msg),
         on_first_ready=on_first_ready,
+        on_thread_update=lambda thread_id, *, closed: bridge.handle_thread_update(
+            thread_id, closed=closed
+        ),
+        on_thread_delete=lambda thread_id: bridge.handle_thread_delete(thread_id),
     )
     bridge = Bridge(
         store,

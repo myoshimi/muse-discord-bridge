@@ -111,8 +111,8 @@ async def test_an_unexpected_discord_failure_exits_1(settings):
     assert await app.run(settings, bot_factory=FakeBot) == 1
 
 
-async def test_sigterm_stops_cleanly_with_exit_0(settings, fake):
-    msg = ForumMessage(
+def forum_post() -> ForumMessage:
+    return ForumMessage(
         guild_id=10,
         forum_channel_id=100,
         thread_id=1000,
@@ -125,7 +125,10 @@ async def test_sigterm_stops_cleanly_with_exit_0(settings, fake):
         is_starter=True,
         created_at=datetime(2026, 1, 2, tzinfo=UTC),
     )
-    FakeBot.post_on_ready = msg
+
+
+async def test_sigterm_stops_cleanly_with_exit_0(settings, fake):
+    FakeBot.post_on_ready = forum_post()
     running = asyncio.create_task(app.run(settings, bot_factory=FakeBot))
     await fake.wait_sent(1)  # the post went through the wiring to the Muse side
     await asyncio.wait_for(_until(lambda: bool(FakeBot.instances)), 2)
@@ -139,6 +142,29 @@ async def test_sigterm_stops_cleanly_with_exit_0(settings, fake):
         assert store.get_inbound(5000).state == "sent"
     # The handlers are removed again.
     assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+
+
+@pytest.mark.parametrize(
+    ("event", "status"),
+    [
+        (lambda kwargs: kwargs["on_thread_update"](1000, closed=True), "archived"),
+        (lambda kwargs: kwargs["on_thread_delete"](1000), "archived"),
+    ],
+    ids=["archived", "deleted"],
+)
+async def test_thread_events_reach_the_bridge(settings, fake, event, status):
+    FakeBot.post_on_ready = forum_post()
+    running = asyncio.create_task(app.run(settings, bot_factory=FakeBot))
+    await fake.wait_sent(1)
+    await asyncio.wait_for(_until(lambda: bool(FakeBot.instances)), 2)
+    await asyncio.wait_for(FakeBot.instances[0].ready.wait(), 2)
+
+    event(FakeBot.instances[0].kwargs)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert await asyncio.wait_for(running, 5) == 0
+    with Store(settings.db_path) as store:
+        assert store.get_thread(1000).status == status
 
 
 async def _until(predicate: Any) -> None:
