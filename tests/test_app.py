@@ -31,6 +31,7 @@ class FakeBot:
     instances: list[FakeBot] = []
     start_error: BaseException | None = None
     post_on_ready: ForumMessage | None = None
+    post_before_ready: ForumMessage | None = None
 
     def __init__(self, **kwargs: Any) -> None:
         self.kwargs = kwargs
@@ -42,6 +43,9 @@ class FakeBot:
         assert token == TOKEN
         if FakeBot.start_error is not None:
             raise FakeBot.start_error
+        # discord.py delivers messages before on_ready too.
+        if FakeBot.post_before_ready is not None:
+            self.kwargs["on_forum_message"](FakeBot.post_before_ready)
         # discord.py hands an event handler's exception to on_error and goes on.
         with contextlib.suppress(Exception):
             await self.kwargs["on_first_ready"]()
@@ -63,6 +67,7 @@ def reset_fake_bot() -> None:
     FakeBot.instances = []
     FakeBot.start_error = None
     FakeBot.post_on_ready = None
+    FakeBot.post_before_ready = None
 
 
 @pytest.fixture
@@ -156,3 +161,57 @@ async def test_a_failed_startup_stops_the_app_with_exit_1(settings, monkeypatch)
 
     assert await asyncio.wait_for(app.run(settings, bot_factory=FakeBot), 5) == 1
     assert FakeBot.instances[0].closed.is_set()
+
+
+def forum_message(message_id: int) -> ForumMessage:
+    return ForumMessage(
+        guild_id=10,
+        forum_channel_id=100,
+        thread_id=1000,
+        thread_title="質問",
+        message_id=message_id,
+        author_id=500,
+        author_name="Alice",
+        content="こんにちは",
+        attachments=(),
+        is_starter=False,
+        created_at=datetime(2026, 1, 2, tzinfo=UTC),
+    )
+
+
+async def test_posts_missed_while_down_are_read_back_before_the_bridge_starts(
+    settings, monkeypatch
+):
+    # Issue #13. The cursors are taken before Discord starts: a live post that arrives
+    # before on_ready must not hide the posts missed while the bot was down.
+    with Store(settings.db_path) as store:
+        store.ensure_thread(thread_id=1000, forum_channel_id=100, guild_id=10, title="質問")
+        store.accept_inbound(4000, 1000)
+        store.mark_inbound_failed(4000, "e")
+    FakeBot.post_before_ready = forum_message(4500)
+    order: list[str] = []
+    seen: dict[str, Any] = {}
+
+    async def backfill_run(self) -> None:
+        order.append("backfill")
+        seen["cursors"] = self._cursors
+        seen["max_messages"] = self._max_messages
+        seen["handed"] = self._on_forum_message(forum_message(4200))
+
+    real_start = app.Bridge.start
+
+    async def start(self) -> None:
+        order.append("start")
+        await real_start(self)
+
+    monkeypatch.setattr(app.Backfill, "run", backfill_run)
+    monkeypatch.setattr(app.Bridge, "start", start)
+    running = asyncio.create_task(app.run(settings, bot_factory=FakeBot))
+    await asyncio.wait_for(_until(lambda: bool(FakeBot.instances)), 2)
+    await asyncio.wait_for(FakeBot.instances[0].ready.wait(), 2)
+
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert await asyncio.wait_for(running, 5) == 0
+    assert order == ["backfill", "start"]
+    assert seen == {"cursors": {1000: 4000}, "max_messages": 50, "handed": True}

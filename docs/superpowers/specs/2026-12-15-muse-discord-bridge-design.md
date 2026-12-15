@@ -431,6 +431,26 @@ Discord へは Muse の返答本文をそのまま投稿する。2000 字を超�
 3. `Store.subscribable_threads` の全件を購読する
 4. `outbound_messages` の `pending` の行を、記録済みの分割の次から投稿し直す
 
+MVP の後、Bot が止まっていた間の投稿の取り込み (#13) を足した (`discord_io/backfill.py`)。
+上の 1〜4 より前に、同じ `on_ready` で行う。
+
+- 読むスレッドは、フォーラムの動いているスレッド (discord.py のキャッシュ) と、
+  `BRIDGE_BACKFILL_MAX_AGE_HOURS` の間にアーカイブされたスレッド (`archived_threads` は
+  アーカイブの新しい順に返るので、古いものが出たところで止める)。投稿があるとアーカイブは解けるので、
+  それより前にアーカイブされたスレッドに新しい投稿は無い
+- スレッドごとに、`Store.last_inbound_ids` が返す最後に記録した投稿より後の履歴を、
+  新しい方から `BRIDGE_BACKFILL_MAX_MESSAGES` 件まで読む。`BRIDGE_BACKFILL_MAX_AGE_HOURS` より古い投稿は
+  渡さず、件数だけをログに出す。記録の無いスレッドは、最初の投稿 (スレッドの ID) がその時間内のものだけを
+  読む。導入前からあるスレッドの途中だけを Muse に流さないため
+- この「最後に記録した投稿」は Discord につなぐ前に読んでおく。`on_ready` より前に届いた投稿で
+  先へ進んでしまうと、止まっていた間の投稿を読み飛ばす
+- 読んだ投稿は `BridgeBot.refusal` に通し (9.1 の 1。許可リストを含み、作者はメンバーとして引き直す)、
+  通ったものを `Bridge.handle_message` に渡す。主キーで重複は落ち、起動の処理の前なので記録するだけで
+  保留され、2 で前回の残りと一緒に message_id の古い順に積まれる
+- 403・404 はそのスレッドを WARNING で飛ばす。5xx とネットワークの失敗は送信と同じバックオフで
+  `BRIDGE_SEND_MAX_ATTEMPTS` 回まで再試行し、超えたら残りのスレッドもあきらめる。停止を始めたら
+  待ちを切り上げる。想定外の例外はログに出し、起動の処理は続ける
+
 起動の処理が例外で失敗したら、終了コード 1 で止める (discord.py は `on_ready` の例外をログに出して
 動き続けるので、そのままだと何も中継しないまま動いて見える)。停止を始めた後の起動の処理は何もしない。
 
@@ -479,6 +499,8 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 | `MUSE_ACK_TIMEOUT_S` | | `65` | 送信してから受理の確認を待つ時間。サービス側が Muse の応答を待つ上限 (60 秒) より長くする |
 | `LOG_LEVEL` | | `INFO` | ログの水準 |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 設定すると、受けた生イベントをこのファイルに JSONL で追記する (13 章の調査用) |
+| `BRIDGE_BACKFILL_MAX_MESSAGES` | | `50` | 起動時に読み直す投稿の、スレッドごとの上限 (新しい方から)。`0` で読み直さない (10 章、#13) |
+| `BRIDGE_BACKFILL_MAX_AGE_HOURS` | | `24` | 起動時に読み直す投稿の古さの上限 (時間) |
 
 △ の 3 つは少なくとも 1 つが要る。2 つのリストがどちらも空で、`BRIDGE_ALLOW_EVERYONE` も
 `true` でなければ、設定の誤りとして起動しない (終了コード 2)。誰でも通すことは明示したときだけ許す。
@@ -542,7 +564,6 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。
 
 ## 15. 後回しにするもの
 
-- Bot が止まっていた間の Discord の投稿の取り込み (起動時にスレッドの履歴を読む)
 - 画像の添付を `image` で送る
 - Muse が考えている間、Discord に「入力中」を出す (`agent.status`)
 - 確定後に本文が直されたときの、Discord のメッセージの編集
