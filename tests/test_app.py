@@ -300,3 +300,20 @@ async def test_a_forum_the_bot_cannot_see_exits_2_with_its_own_hint(
     hints = [getattr(r, "hint", "") for r in json_logs.records]
     assert any("DISCORD_FORUM_CHANNEL_ID" in hint for hint in hints)
     assert not any("Manage Webhooks" in hint for hint in hints)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_the_edit_corrections_setting_reaches_the_bridge(settings, monkeypatch, enabled):
+    seen: dict[str, Any] = {}
+    real_bridge = app.Bridge
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs)
+        return real_bridge(*args, **kwargs)
+
+    monkeypatch.setattr(app, "Bridge", spy)
+    FakeBot.start_error = RuntimeError("stop right after the wiring")
+
+    await app.run(replace(settings, edit_corrections=enabled), bot_factory=FakeBot)
+
+    assert seen["edit_corrections"] is enabled

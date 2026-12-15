@@ -17,11 +17,18 @@ from typing import Any
 
 import pytest
 
-from muse_discord_bridge.bridge import Backoff, Bridge, DiscordError, Refused, Timing
+from muse_discord_bridge.bridge import (
+    Backoff,
+    Bridge,
+    DiscordError,
+    Refused,
+    Timing,
+    chunk_nonce,
+)
 from muse_discord_bridge.discord_io.formatting import format_for_muse
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import MuseClient
-from muse_discord_bridge.store import Store
+from muse_discord_bridge.store import Store, text_sha256
 from tests.fakes.fake_musegadget import FakeMusegadget, NoReply, Reply, ack, fail
 from tests.fakes.fake_musegadget import SubscribeScript as FakeSubscribeScript
 from tests.fakes.fake_port import FakeDiscordPort, Post
@@ -463,6 +470,235 @@ async def test_slow_discord_posting_does_not_stall_the_subscription(fake, store,
     port.release_posts()
     posts = await port.wait_posts(5)
     assert [p.content for p in posts] == ["一つ目", "2 番目", "3 番目", "4 番目", "5 番目"]
+
+
+# --- corrections (#16) --------------------------------------------------------------------
+
+
+@pytest.fixture
+async def editing(fake, store, port) -> AsyncIterator[Bridge]:
+    """A bridge with BRIDGE_EDIT_CORRECTIONS on."""
+    b = make_bridge(fake, store, port, edit_corrections=True)
+    await b.start()
+    yield b
+    await b.stop()
+
+
+async def test_corrections_are_not_edited_unless_turned_on(fake, store, port, bridge, caplog):
+    caplog.set_level(logging.DEBUG)
+    sub, session = await subscribed(fake, store, bridge)
+    await sub.push(reply_event(session, "a-1", "最初"))
+    await wait_until(lambda: outbound_state(store, "a-1") == "posted")
+
+    await sub.push(reply_event(session, "a-1", "直した"))
+    await sub.push(reply_event(session, "a-2", "次の返答"))
+
+    await wait_until(lambda: outbound_state(store, "a-2") == "posted")
+    assert port.edits == []
+    assert store.get_outbound("a-1").text_sha256 == text_sha256("最初")
+    assert any(r.getMessage() == "not editing a corrected reply" for r in caplog.records)
+
+
+A = "あ" * 1500
+I = "い" * 1500  # noqa: E741
+U = "う" * 1500
+
+
+def shown(port: FakeDiscordPort, store: Store, muse_message_id: str) -> list[str]:
+    """What the reply's recorded Discord messages show now."""
+    record = store.get_outbound(muse_message_id)
+    assert record is not None
+    return [port.shown[i] for i in record.discord_message_ids if i in port.shown]
+
+
+async def posted_reply(sub, store, port, session: str, text: str, key: str = "a-1") -> list[int]:
+    await sub.push(reply_event(session, key, text))
+    await wait_until(lambda: outbound_state(store, key) == "posted")
+    return store.get_outbound(key).discord_message_ids
+
+
+async def wait_text(store: Store, key: str, text: str) -> None:
+    def shows() -> bool:
+        record = store.get_outbound(key)
+        return record is not None and record.text_sha256 == text_sha256(text)
+
+    await wait_until(shows)
+
+
+async def test_a_corrected_reply_is_edited_in_place(fake, store, port, editing):
+    sub, session = await subscribed(fake, store, editing)
+    [first] = await posted_reply(sub, store, port, session, "最初の返答")
+
+    await sub.push(reply_event(session, "a-1", "直した返答"))
+
+    assert await port.wait_edits(1) == [(THREAD_ID, first, "直した返答")]
+    await wait_text(store, "a-1", "直した返答")
+    assert len(port.posts) == 1
+    assert store.get_outbound("a-1").discord_message_ids == [first]
+
+
+async def test_a_longer_correction_posts_the_extra_chunks_with_nonces_of_their_own(
+    fake, store, port, editing
+):
+    sub, session = await subscribed(fake, store, editing)
+    [first] = await posted_reply(sub, store, port, session, "短い返答")
+
+    await sub.push(reply_event(session, "a-1", "\n\n".join([A, I, U])))
+
+    await wait_text(store, "a-1", "\n\n".join([A, I, U]))
+    assert shown(port, store, "a-1") == [A, I, U]
+    assert store.get_outbound("a-1").discord_message_ids[0] == first
+    extra_nonces = [p.nonce for p in port.posts[1:]]
+    assert len(set(extra_nonces)) == 2
+    # Not the nonces of the first posting: Discord would hand back an old message for those.
+    assert not set(extra_nonces) & {chunk_nonce("a-1", i) for i in range(3)}
+    assert all(0 < len(n) <= 25 for n in extra_nonces)
+
+
+async def test_a_shorter_correction_deletes_the_surplus_chunks(fake, store, port, editing):
+    sub, session = await subscribed(fake, store, editing)
+    ids = await posted_reply(sub, store, port, session, "\n\n".join([A, I, U]))
+
+    await sub.push(reply_event(session, "a-1", "短くした"))
+
+    await wait_text(store, "a-1", "短くした")
+    assert port.deletes == ids[:0:-1]  # last first: what is left is a prefix
+    assert store.get_outbound("a-1").discord_message_ids == ids[:1]
+    assert shown(port, store, "a-1") == ["短くした"]
+
+
+async def test_a_chunk_deleted_by_a_moderator_is_skipped(fake, store, port, editing):
+    sub, session = await subscribed(fake, store, editing)
+    ids = await posted_reply(sub, store, port, session, "\n\n".join([A, I]))
+    port.gone.add(ids[1])
+
+    await sub.push(reply_event(session, "a-1", "\n\n".join([U, U])))
+
+    await wait_text(store, "a-1", "\n\n".join([U, U]))
+    assert port.edits == [(THREAD_ID, ids[0], U)]
+    assert len(port.posts) == 2  # the deleted chunk is not posted again
+    assert store.get_outbound("a-1").discord_message_ids == ids
+
+
+async def test_a_correction_already_shown_is_not_applied_again_after_a_replay(
+    fake, store, port, editing
+):
+    sub, session = await subscribed(fake, store, editing)
+    ids = {"session_id": session, "message_id": "a-1"}
+    streamed = [
+        {"type": "event", "event": "delta.message_start", "seq": 1, "payload": dict(ids)},
+        {
+            "type": "event",
+            "event": "delta.text_append",
+            "seq": 2,
+            "payload": {**ids, "text": "下書き"},
+        },
+        {"type": "event", "event": "delta.message_done", "seq": 3, "payload": dict(ids)},
+    ]
+    row = reply_event(session, "a-1", "清書")
+    for event in [*streamed, row]:
+        await sub.push(event)
+    await wait_text(store, "a-1", "清書")
+    assert len(port.edits) == 1
+
+    # The service reconnects and replays the whole reply: the stream, then the row.
+    fake.script_subscribe(session, FakeSubscribeScript(replay=(*streamed, row)))
+    await fake.end_subscriptions(session)
+    await wait_until(lambda: [r.get("op") for r in fake.requests].count("subscribe_chat") == 2)
+    await fake.wait_subscribed(session)
+    await asyncio.sleep(0.05)
+
+    assert len(port.edits) == 1
+    assert [p.content for p in port.posts] == ["下書き"]
+
+
+async def test_a_correction_of_a_reply_still_being_posted_applies_after_it(
+    fake, store, port, editing
+):
+    sub, session = await subscribed(fake, store, editing)
+    port.hold_posts()
+    await sub.push(reply_event(session, "a-1", "\n\n".join([A, I])))
+    await port.wait_posting(1)
+
+    await sub.push(reply_event(session, "a-1", "一通に収まる訂正"))
+    port.release_posts()
+
+    await wait_text(store, "a-1", "一通に収まる訂正")
+    first, second = (p.message_id for p in port.posts)
+    assert port.edits == [(THREAD_ID, first, "一通に収まる訂正")]
+    assert port.deletes == [second]
+
+
+async def test_a_transient_error_while_editing_is_retried(fake, store, port, editing):
+    sub, session = await subscribed(fake, store, editing)
+    await posted_reply(sub, store, port, session, "最初")
+    port.script_edit(DiscordError("503", permanent=False))
+
+    await sub.push(reply_event(session, "a-1", "直した"))
+
+    await wait_text(store, "a-1", "直した")
+    assert len(port.edits) == 1
+
+
+async def test_editing_gives_up_at_the_retry_limit_and_keeps_the_old_hash(
+    fake, store, port, editing
+):
+    sub, session = await subscribed(fake, store, editing)
+    await posted_reply(sub, store, port, session, "最初")
+    port.script_edit(*[DiscordError("503", permanent=False)] * FAST.post_max_attempts)
+
+    await sub.push(reply_event(session, "a-1", "直した"))
+    await sub.push(reply_event(session, "a-2", "次の返答"))
+
+    await wait_until(lambda: outbound_state(store, "a-2") == "posted")
+    assert port.edits == []
+    assert store.get_outbound("a-1").text_sha256 == text_sha256("最初")
+
+
+@pytest.mark.parametrize("operation", ["edit", "delete"])
+async def test_a_permanent_error_while_editing_gives_up_at_once(
+    fake, store, port, editing, operation
+):
+    sub, session = await subscribed(fake, store, editing)
+    await posted_reply(sub, store, port, session, "\n\n".join([A, I]))
+    error = DiscordError("403", permanent=True)
+    port.script_edit(error) if operation == "edit" else port.script_delete(error)
+
+    await sub.push(reply_event(session, "a-1", "直した"))
+    await sub.push(reply_event(session, "a-2", "次の返答"))
+
+    await wait_until(lambda: outbound_state(store, "a-2") == "posted")
+    assert store.get_outbound("a-1").text_sha256 == text_sha256("\n\n".join([A, I]))
+    assert len(port.edits) == (0 if operation == "edit" else 1)
+
+
+async def test_a_correction_of_a_failed_reply_is_ignored(fake, store, port, editing):
+    sub, session = await subscribed(fake, store, editing)
+    port.script_post(DiscordError("403", permanent=True))
+    await sub.push(reply_event(session, "a-1", "最初"))
+    await wait_until(lambda: outbound_state(store, "a-1") == "failed")
+
+    await sub.push(reply_event(session, "a-1", "直した"))
+    await sub.push(reply_event(session, "a-2", "次の返答"))
+
+    await wait_until(lambda: outbound_state(store, "a-2") == "posted")
+    assert port.edits == []
+    assert [p.content for p in port.posts] == ["次の返答"]
+
+
+async def test_corrections_are_logged_without_their_text(fake, store, port, editing, caplog):
+    caplog.set_level(logging.DEBUG)
+    sub, session = await subscribed(fake, store, editing)
+    await posted_reply(sub, store, port, session, "最初")
+
+    await sub.push(reply_event(session, "a-1", "秘密の訂正"))
+
+    await wait_text(store, "a-1", "秘密の訂正")
+    edited = [r for r in caplog.records if r.getMessage() == "edited the reply on discord"]
+    assert len(edited) == 1
+    for record in caplog.records:
+        assert "秘密の訂正" not in record.getMessage()
+        assert "秘密の訂正" not in repr(record.__dict__)
 
 
 # --- startup ------------------------------------------------------------------------------

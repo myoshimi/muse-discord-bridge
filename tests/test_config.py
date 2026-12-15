@@ -28,6 +28,7 @@ def test_required_only_uses_defaults():
     assert settings.log_level == "INFO"
     assert settings.record_events_path is None
     assert settings.subscription_idle_hours == 168.0  # 7 days
+    assert settings.edit_corrections is False  # opt-in until checked on a real device
 
 
 def test_optional_values_are_read():
@@ -41,6 +42,7 @@ def test_optional_values_are_read():
             "LOG_LEVEL": "debug",
             "BRIDGE_RECORD_EVENTS_PATH": "/tmp/events.jsonl",
             "BRIDGE_SUBSCRIPTION_IDLE_HOURS": "1.5",
+            "BRIDGE_EDIT_CORRECTIONS": "true",
         }
     )
     assert settings.musegadget_socket == Path("/tmp/mg.sock")
@@ -50,6 +52,7 @@ def test_optional_values_are_read():
     assert settings.log_level == "DEBUG"
     assert settings.record_events_path == Path("/tmp/events.jsonl")
     assert settings.subscription_idle_hours == 1.5
+    assert settings.edit_corrections is True
 
 
 def test_blank_values_count_as_unset():
@@ -207,3 +210,14 @@ def test_invalid_subscription_idle_hours_are_reported(raw):
 def test_repr_shows_the_subscription_idle_hours():
     settings = load_settings({**REQUIRED, "BRIDGE_SUBSCRIPTION_IDLE_HOURS": "24"})
     assert "subscription_idle_hours=24.0" in repr(settings)
+
+
+def test_invalid_edit_corrections_is_reported():
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_EDIT_CORRECTIONS": "maybe"})
+    assert caught.value.problems == ["BRIDGE_EDIT_CORRECTIONS must be true or false"]
+
+
+def test_repr_shows_edit_corrections():
+    settings = load_settings({**REQUIRED, "BRIDGE_EDIT_CORRECTIONS": "yes"})
+    assert "edit_corrections=True" in repr(settings)

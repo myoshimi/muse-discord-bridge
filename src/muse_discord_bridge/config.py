@@ -51,6 +51,9 @@ class Settings:
     allow_everyone: bool = False
     # Post replies through a forum webhook under the Muse's name (#19).
     post_via_webhook: bool = False
+    # Edit the Discord messages of a reply Muse corrected later (#16). Off until the
+    # event behaviour is checked on a real device (design 13).
+    edit_corrections: bool = False
 
     def __repr__(self) -> str:
         # Keep the token out of reprs, tracebacks and debug logs.
@@ -65,7 +68,8 @@ class Settings:
             f"allowed_user_ids={sorted(self.allowed_user_ids)}, "
             f"allowed_role_ids={sorted(self.allowed_role_ids)}, "
             f"allow_everyone={self.allow_everyone}, "
-            f"post_via_webhook={self.post_via_webhook})"
+            f"post_via_webhook={self.post_via_webhook}, "
+            f"edit_corrections={self.edit_corrections})"
         )
 
 
@@ -118,11 +122,14 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         problems.append(NO_ALLOWLIST)
     post_via_webhook = _flag(text("BRIDGE_POST_VIA_WEBHOOK"), "BRIDGE_POST_VIA_WEBHOOK", problems)
 
+    edit_corrections = _flag(text("BRIDGE_EDIT_CORRECTIONS"), "BRIDGE_EDIT_CORRECTIONS", problems)
+
     if problems:
         raise ConfigError(problems)
     assert token is not None and forum_channel_id is not None
     assert allowed_user_ids is not None and allowed_role_ids is not None
-    assert allow_everyone is not None and post_via_webhook is not None
+    assert allow_everyone is not None
+    assert post_via_webhook is not None and edit_corrections is not None
     return Settings(
         discord_bot_token=token,
         discord_forum_channel_id=forum_channel_id,
@@ -137,6 +144,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         allowed_role_ids=allowed_role_ids,
         allow_everyone=allow_everyone,
         post_via_webhook=post_via_webhook,
+        edit_corrections=edit_corrections,
     )
 
 

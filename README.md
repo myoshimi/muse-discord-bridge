@@ -162,6 +162,7 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
 | `LOG_LEVEL` | | `INFO` | ログの水準 (`DEBUG`・`INFO`・`WARNING`・`ERROR`・`CRITICAL`) |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 調査用。受けた生のイベントを、このファイルに JSONL で追記する |
 | `BRIDGE_POST_VIA_WEBHOOK` | | `false` | `true` にすると、返答を Webhook から Muse の名前で投稿する (「返答を Muse の名前で投稿する」) |
+| `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` にすると、Muse が転送済みの返答を後から直したときに、Discord のメッセージを編集して合わせる。実機での確認が済むまでは `false` のままにする |
 | `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` (7 日) | 投稿も返答もこの時間ないスレッドの、Muse の購読を閉じる。次の投稿で購読し直すが、閉じている間に Muse が自分から送った返答はそれまで届かない。`0` なら閉じない |
 
 - △ の 3 つは、少なくとも 1 つを設定します。Muse はこのホストでシェルを実行できるので、
@@ -326,6 +327,10 @@ sudo systemctl restart muse-discord-bridge
 ```
 
 設定の項目が増えていたら、`/etc/muse-discord-bridge/env` に足してから再起動します。
+
+データベースの版は、起動したときに上がります。上げた後は戻せません。古い版のプログラムで開くと
+「newer」を含むエラーで起動しません。更新を取り消すときは、コードを戻すのと一緒に、更新の前に取った
+バックアップを「バックアップ」の節の手順で戻します。バックアップより後の記録は失われます。
 
 ## トラブルシューティング
 
@@ -542,6 +547,9 @@ sudo docker compose build --pull
 sudo docker compose up -d
 sudo docker image prune -f   # 古いイメージ (タグの外れたもの) を消す
 ```
+
+データベースの版は一方向にしか上がりません。更新を取り消すときは、更新の前のバックアップも戻します
+(上の「更新」の節と同じ)。
 
 ## 開発
 
