@@ -1,0 +1,509 @@
+"""SQLite storage for the thread mapping and the message ledgers.
+
+The schema is section 8 of the design document. The version lives in
+``PRAGMA user_version`` and is raised step by step when the database is opened.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+# Each entry raises the schema by one version; entry ``i`` takes it from ``i`` to ``i + 1``.
+_MIGRATIONS: tuple[tuple[str, ...], ...] = (
+    (
+        """
+        CREATE TABLE thread_map (
+            discord_thread_id   INTEGER PRIMARY KEY,
+            forum_channel_id    INTEGER NOT NULL,
+            guild_id            INTEGER NOT NULL,
+            thread_title        TEXT    NOT NULL,
+            muse_session_id     TEXT    NOT NULL UNIQUE,
+            status              TEXT    NOT NULL DEFAULT 'active'
+                                CHECK (status IN ('active', 'archived')),
+            created_at          TEXT    NOT NULL,
+            updated_at          TEXT    NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE inbound_messages (
+            discord_message_id  INTEGER PRIMARY KEY,
+            discord_thread_id   INTEGER NOT NULL REFERENCES thread_map(discord_thread_id),
+            state               TEXT    NOT NULL
+                                CHECK (state IN ('pending', 'sending', 'sent',
+                                                 'failed', 'unknown')),
+            attempts            INTEGER NOT NULL DEFAULT 0,
+            muse_message_id     TEXT,
+            last_error          TEXT,
+            received_at         TEXT    NOT NULL,
+            updated_at          TEXT    NOT NULL
+        )
+        """,
+        "CREATE INDEX inbound_messages_state ON inbound_messages(state)",
+        """
+        CREATE TABLE outbound_messages (
+            muse_message_id     TEXT    PRIMARY KEY,
+            muse_session_id     TEXT    NOT NULL REFERENCES thread_map(muse_session_id),
+            state               TEXT    NOT NULL
+                                CHECK (state IN ('pending', 'posted', 'failed')),
+            attempts            INTEGER NOT NULL DEFAULT 0,
+            body                TEXT,
+            discord_message_ids TEXT,
+            last_error          TEXT,
+            created_at          TEXT    NOT NULL,
+            updated_at          TEXT    NOT NULL
+        )
+        """,
+        "CREATE INDEX outbound_messages_state ON outbound_messages(state)",
+    ),
+)
+
+SCHEMA_VERSION = len(_MIGRATIONS)
+
+THREAD_STATUSES = ("active", "archived")
+
+# Errors are kept for diagnosis only; cap them so one huge traceback cannot bloat the database.
+MAX_ERROR_LENGTH = 500
+
+_THREAD_COLUMNS = (
+    "discord_thread_id, forum_channel_id, guild_id, thread_title, muse_session_id, status, "
+    "created_at, updated_at"
+)
+_INBOUND_COLUMNS = (
+    "discord_message_id, discord_thread_id, state, attempts, muse_message_id, last_error"
+)
+_OUTBOUND_COLUMNS = (
+    "muse_message_id, muse_session_id, state, attempts, body, discord_message_ids, last_error"
+)
+
+
+class StoreError(Exception):
+    """Base of the store's errors. Raised as is when the database's schema is newer than ours."""
+
+
+class InvalidTransitionError(StoreError):
+    """The row to change does not exist, or is not in a state the change can start from.
+
+    The database is left unchanged. Seeing this means the caller's bookkeeping is off.
+    """
+
+
+@dataclass(frozen=True)
+class ThreadMapping:
+    thread_id: int
+    forum_channel_id: int
+    guild_id: int
+    title: str
+    session_id: str
+    status: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class InboundRecord:
+    message_id: int
+    thread_id: int
+    state: str
+    attempts: int
+    muse_message_id: str | None
+    last_error: str | None
+
+
+@dataclass(frozen=True)
+class OutboundRecord:
+    muse_message_id: str
+    session_id: str
+    state: str
+    attempts: int
+    body: str | None
+    discord_message_ids: list[int]
+    last_error: str | None
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _outbound_record(row: tuple) -> OutboundRecord:
+    *head, discord_message_ids, last_error = row
+    ids = [] if discord_message_ids is None else json.loads(discord_message_ids)
+    return OutboundRecord(*head, discord_message_ids=ids, last_error=last_error)
+
+
+def _clip(error: str) -> str:
+    if len(error) <= MAX_ERROR_LENGTH:
+        return error
+    return error[: MAX_ERROR_LENGTH - 1] + "…"
+
+
+class Store:
+    """Synchronous access to the bridge's SQLite database.
+
+    Call it from one thread (the event loop's); every operation is a few small statements.
+    ``now`` must return an aware datetime (a naive one is taken as UTC); stored times are
+    UTC ISO 8601 strings. Changes to a missing row, or from the wrong state, raise
+    :class:`InvalidTransitionError` and leave the database unchanged.
+    """
+
+    def __init__(self, path: Path | str, *, now: Callable[[], datetime] | None = None) -> None:
+        self._now = now or _utc_now
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        # isolation_level=None: no implicit transactions; _transaction() opens them explicitly.
+        self._conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._migrate()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> Store:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    # --- thread_map ---------------------------------------------------------
+
+    def ensure_thread(
+        self, *, thread_id: int, forum_channel_id: int, guild_id: int, title: str
+    ) -> ThreadMapping:
+        """Return the mapping of ``thread_id``, creating it with a new UUID v4 session if absent.
+
+        An existing mapping keeps its session and status; only a changed title is updated.
+        An archived mapping stays archived: Discord unarchives a thread when someone posts in
+        it, so the bridge calls ``set_thread_status(thread_id, 'active')`` itself.
+        """
+        with self._transaction():
+            existing = self.get_thread(thread_id)
+            now = self._timestamp()
+            if existing is None:
+                self._conn.execute(
+                    f"INSERT INTO thread_map ({_THREAD_COLUMNS}) "
+                    "VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
+                    (thread_id, forum_channel_id, guild_id, title, str(uuid.uuid4()), now, now),
+                )
+            elif existing.title != title:
+                self._conn.execute(
+                    "UPDATE thread_map SET thread_title = ?, updated_at = ? "
+                    "WHERE discord_thread_id = ?",
+                    (title, now, thread_id),
+                )
+            else:
+                return existing
+            mapping = self.get_thread(thread_id)
+        assert mapping is not None
+        return mapping
+
+    def get_thread(self, thread_id: int) -> ThreadMapping | None:
+        return self._one_thread("discord_thread_id = ?", thread_id)
+
+    def get_thread_by_session(self, session_id: str) -> ThreadMapping | None:
+        return self._one_thread("muse_session_id = ?", session_id)
+
+    def active_threads(self) -> list[ThreadMapping]:
+        rows = self._conn.execute(
+            f"SELECT {_THREAD_COLUMNS} FROM thread_map WHERE status = 'active' "
+            "ORDER BY discord_thread_id"
+        )
+        return [ThreadMapping(*row) for row in rows]
+
+    def subscribable_threads(self) -> list[ThreadMapping]:
+        """Active threads whose session the Muse may know: some message to it is ``sent`` or
+        ``unknown``.
+
+        A mapping is made before the first send, so a session whose sends all failed (or never
+        happened) does not exist on the Muse side, and subscribing to it would fail forever.
+        """
+        rows = self._conn.execute(
+            f"SELECT {_THREAD_COLUMNS} FROM thread_map AS t WHERE status = 'active' "
+            "AND EXISTS (SELECT 1 FROM inbound_messages AS i "
+            "WHERE i.discord_thread_id = t.discord_thread_id AND i.state IN ('sent', 'unknown')) "
+            "ORDER BY discord_thread_id"
+        )
+        return [ThreadMapping(*row) for row in rows]
+
+    def set_thread_status(self, thread_id: int, status: str) -> None:
+        """Set ``status`` to ``'active'`` or ``'archived'``.
+
+        Raises :class:`ValueError` for any other status and :class:`InvalidTransitionError`
+        if the thread is not mapped.
+        """
+        if status not in THREAD_STATUSES:
+            raise ValueError(f"thread status must be one of {THREAD_STATUSES}, not {status!r}")
+        cursor = self._conn.execute(
+            "UPDATE thread_map SET status = ?, updated_at = ? WHERE discord_thread_id = ?",
+            (status, self._timestamp(), thread_id),
+        )
+        if cursor.rowcount == 0:
+            raise InvalidTransitionError(f"thread {thread_id} is not mapped")
+
+    def _one_thread(self, condition: str, value: object) -> ThreadMapping | None:
+        row = self._conn.execute(
+            f"SELECT {_THREAD_COLUMNS} FROM thread_map WHERE {condition}", (value,)
+        ).fetchone()
+        return None if row is None else ThreadMapping(*row)
+
+    # --- inbound_messages ---------------------------------------------------
+
+    # State changes raise InvalidTransitionError (and change nothing) when the message is not
+    # recorded or is not in one of the states the change starts from:
+    #   sending: pending -> sending (attempts += 1)   sent:    sending -> sent
+    #   retry:   sending -> pending                   unknown: sending -> unknown
+    #   failed:  pending | sending -> failed
+
+    def accept_inbound(self, message_id: int, thread_id: int) -> bool:
+        """Record a Discord message as ``pending``. False if it was already recorded.
+
+        The thread must be mapped first (:meth:`ensure_thread`); otherwise the foreign key
+        raises :class:`sqlite3.IntegrityError`.
+        """
+        now = self._timestamp()
+        cursor = self._conn.execute(
+            "INSERT OR IGNORE INTO inbound_messages "
+            "(discord_message_id, discord_thread_id, state, received_at, updated_at) "
+            "VALUES (?, ?, 'pending', ?, ?)",
+            (message_id, thread_id, now, now),
+        )
+        return cursor.rowcount == 1
+
+    def get_inbound(self, message_id: int) -> InboundRecord | None:
+        row = self._conn.execute(
+            f"SELECT {_INBOUND_COLUMNS} FROM inbound_messages WHERE discord_message_id = ?",
+            (message_id,),
+        ).fetchone()
+        return None if row is None else InboundRecord(*row)
+
+    def mark_inbound_sending(self, message_id: int) -> int:
+        """Move ``pending`` to ``sending`` and return the attempt number (1 for the first)."""
+        return self._inbound_transition(
+            message_id, ("pending",), "state = 'sending', attempts = attempts + 1"
+        )
+
+    def mark_inbound_sent(self, message_id: int, muse_message_id: str | None) -> None:
+        self._inbound_transition(
+            message_id, ("sending",), "state = 'sent', muse_message_id = ?", (muse_message_id,)
+        )
+
+    def mark_inbound_retry(self, message_id: int, error: str) -> None:
+        """The send surely did not go out: back to ``pending`` to be tried again."""
+        self._inbound_transition(
+            message_id, ("sending",), "state = 'pending', last_error = ?", (_clip(error),)
+        )
+
+    def mark_inbound_failed(self, message_id: int, error: str) -> None:
+        self._inbound_transition(
+            message_id, ("pending", "sending"), "state = 'failed', last_error = ?", (_clip(error),)
+        )
+
+    def mark_inbound_unknown(self, message_id: int, error: str) -> None:
+        """The send may or may not have gone out; it is not retried."""
+        self._inbound_transition(
+            message_id, ("sending",), "state = 'unknown', last_error = ?", (_clip(error),)
+        )
+
+    def recover_interrupted(self) -> int:
+        """At startup, turn every row left in ``sending`` into ``unknown``. Returns the count.
+
+        Such a send may have reached the Muse, and a duplicate is worse than a miss.
+        """
+        cursor = self._conn.execute(
+            "UPDATE inbound_messages SET state = 'unknown', last_error = ?, updated_at = ? "
+            "WHERE state = 'sending'",
+            ("interrupted while sending (found at startup)", self._timestamp()),
+        )
+        return cursor.rowcount
+
+    def pending_inbound(self) -> list[InboundRecord]:
+        """Rows waiting to be sent, oldest first (Discord snowflakes are time-ordered)."""
+        rows = self._conn.execute(
+            f"SELECT {_INBOUND_COLUMNS} FROM inbound_messages WHERE state = 'pending' "
+            "ORDER BY discord_message_id"
+        )
+        return [InboundRecord(*row) for row in rows]
+
+    def _inbound_transition(
+        self,
+        message_id: int,
+        allowed: tuple[str, ...],
+        assignments: str,
+        params: tuple[object, ...] = (),
+    ) -> int:
+        return self._transition(
+            "inbound_messages", "discord_message_id", message_id, allowed, assignments, params
+        )
+
+    # --- outbound_messages --------------------------------------------------
+    # State changes start only from 'pending'; otherwise InvalidTransitionError is raised.
+
+    def accept_outbound(
+        self, muse_message_id: str, session_id: str, body: str
+    ) -> OutboundRecord | None:
+        """Record a new Muse reply as ``pending`` with its body and return it to be posted.
+
+        A reply already recorded, in any state, gives ``None``: that is how a replayed
+        subscription is de-duplicated, and a ``pending`` one may be in a worker's hands right
+        now. Pending replies are taken up again only through :meth:`pending_outbound` (at
+        startup) or by the worker's own retries. The session must be mapped; otherwise the
+        foreign key raises :class:`sqlite3.IntegrityError`.
+        """
+        with self._transaction():
+            now = self._timestamp()
+            cursor = self._conn.execute(
+                "INSERT OR IGNORE INTO outbound_messages "
+                "(muse_message_id, muse_session_id, state, body, created_at, updated_at) "
+                "VALUES (?, ?, 'pending', ?, ?, ?)",
+                (muse_message_id, session_id, body, now, now),
+            )
+            if cursor.rowcount == 0:
+                return None
+            record = self.get_outbound(muse_message_id)
+        assert record is not None
+        return record
+
+    def get_outbound(self, muse_message_id: str) -> OutboundRecord | None:
+        row = self._conn.execute(
+            f"SELECT {_OUTBOUND_COLUMNS} FROM outbound_messages WHERE muse_message_id = ?",
+            (muse_message_id,),
+        ).fetchone()
+        return None if row is None else _outbound_record(row)
+
+    def record_outbound_chunk(self, muse_message_id: str, discord_message_id: int) -> None:
+        """Append the ID of one posted chunk of a split reply, while it is ``pending``.
+
+        After an interruption, ``len(record.discord_message_ids)`` is the number of chunks
+        already posted, so the bridge resumes with the next one.
+        """
+        self._outbound_transition(
+            muse_message_id,
+            "discord_message_ids = json_insert(COALESCE(discord_message_ids, '[]'), '$[#]', ?)",
+            (discord_message_id,),
+        )
+
+    def mark_outbound_posted(
+        self, muse_message_id: str, discord_message_ids: list[int] | None = None
+    ) -> None:
+        """Finish the reply and drop its body.
+
+        Without ``discord_message_ids`` the chunks recorded so far are kept. With it, the list
+        must start with the recorded chunks (it may add the rest); otherwise :class:`ValueError`
+        is raised and nothing changes.
+        """
+        with self._transaction():
+            record = self.get_outbound(muse_message_id)
+            recorded = [] if record is None else record.discord_message_ids
+            ids = recorded if discord_message_ids is None else list(discord_message_ids)
+            # Only a pending row is checked; any other row is refused by the transition below.
+            if (
+                record is not None
+                and record.state == "pending"
+                and ids[: len(recorded)] != recorded
+            ):
+                raise ValueError(
+                    f"discord_message_ids {ids} do not start with the recorded chunks {recorded}"
+                )
+            self._outbound_transition(
+                muse_message_id,
+                "state = 'posted', body = NULL, discord_message_ids = ?",
+                (json.dumps(ids),),
+            )
+
+    def mark_outbound_retry(self, muse_message_id: str, error: str) -> int:
+        """Count a failed try; the reply stays ``pending``. Returns the number of failed tries."""
+        return self._outbound_transition(
+            muse_message_id, "attempts = attempts + 1, last_error = ?", (_clip(error),)
+        )
+
+    def mark_outbound_failed(self, muse_message_id: str, error: str) -> None:
+        """Give up on the reply for good; the body is dropped."""
+        self._outbound_transition(
+            muse_message_id, "state = 'failed', body = NULL, last_error = ?", (_clip(error),)
+        )
+
+    def pending_outbound(self) -> list[OutboundRecord]:
+        """Replies still to be posted, oldest first (by ``created_at``, then arrival)."""
+        rows = self._conn.execute(
+            f"SELECT {_OUTBOUND_COLUMNS} FROM outbound_messages WHERE state = 'pending' "
+            "ORDER BY created_at, rowid"
+        )
+        return [_outbound_record(row) for row in rows]
+
+    def _outbound_transition(
+        self, muse_message_id: str, assignments: str, params: tuple[object, ...]
+    ) -> int:
+        return self._transition(
+            "outbound_messages",
+            "muse_message_id",
+            muse_message_id,
+            ("pending",),
+            assignments,
+            params,
+        )
+
+    # --- internals ----------------------------------------------------------
+
+    def _transition(
+        self,
+        table: str,
+        key_column: str,
+        key: object,
+        allowed: tuple[str, ...],
+        assignments: str,
+        params: tuple[object, ...],
+    ) -> int:
+        """Apply ``assignments`` to the row if its state is in ``allowed``; return its attempts."""
+        placeholders = ", ".join("?" * len(allowed))
+        rows = self._conn.execute(
+            f"UPDATE {table} SET {assignments}, updated_at = ? "
+            f"WHERE {key_column} = ? AND state IN ({placeholders}) RETURNING attempts",
+            (*params, self._timestamp(), key, *allowed),
+        ).fetchall()
+        if rows:
+            return rows[0][0]
+        current = self._conn.execute(
+            f"SELECT state FROM {table} WHERE {key_column} = ?", (key,)
+        ).fetchone()
+        found = "is not recorded" if current is None else f"is {current[0]!r}"
+        raise InvalidTransitionError(
+            f"{table} row {key!r} {found}; the change needs one of {allowed}"
+        )
+
+    def _migrate(self) -> None:
+        version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise StoreError(
+                f"database schema version {version} is newer than this program's ({SCHEMA_VERSION})"
+            )
+        for target in range(version + 1, SCHEMA_VERSION + 1):
+            with self._transaction():
+                for statement in _MIGRATIONS[target - 1]:
+                    self._conn.execute(statement)
+                self._conn.execute(f"PRAGMA user_version = {target}")
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
+
+    def _timestamp(self) -> str:
+        moment = self._now()
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return moment.astimezone(UTC).isoformat(timespec="milliseconds")

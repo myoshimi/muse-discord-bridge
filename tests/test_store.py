@@ -1,0 +1,613 @@
+import sqlite3
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta, timezone
+
+import pytest
+
+from muse_discord_bridge.store import (
+    MAX_ERROR_LENGTH,
+    SCHEMA_VERSION,
+    InboundRecord,
+    InvalidTransitionError,
+    OutboundRecord,
+    Store,
+    StoreError,
+)
+
+
+class Clock:
+    """A clock the tests move by hand."""
+
+    def __init__(self) -> None:
+        self.current = datetime(2026, 12, 15, 1, 2, 3, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        return self.current
+
+    def advance(self, seconds: float = 1) -> None:
+        self.current += timedelta(seconds=seconds)
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    return tmp_path / "bridge.sqlite3"
+
+
+@pytest.fixture
+def store(db_path, clock):
+    with Store(db_path, now=clock) as s:
+        yield s
+
+
+@contextmanager
+def raw(db_path) -> Iterator[sqlite3.Connection]:
+    """A plain autocommit connection, closed on exit, for looking under the Store."""
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        yield conn
+    finally:
+        conn.close()
+
+
+# --- opening and migration ---------------------------------------------------
+
+
+def test_new_database_is_at_current_schema_version(store, db_path):
+    store.close()
+    with raw(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 1
+
+
+def test_new_database_uses_wal(store, db_path):
+    store.close()
+    with raw(db_path) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_schema_has_the_tables_and_columns_of_the_design(store, db_path):
+    store.close()
+    with raw(db_path) as conn:
+
+        def columns(table):
+            return [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+
+        assert columns("thread_map") == [
+            "discord_thread_id",
+            "forum_channel_id",
+            "guild_id",
+            "thread_title",
+            "muse_session_id",
+            "status",
+            "created_at",
+            "updated_at",
+        ]
+        assert columns("inbound_messages") == [
+            "discord_message_id",
+            "discord_thread_id",
+            "state",
+            "attempts",
+            "muse_message_id",
+            "last_error",
+            "received_at",
+            "updated_at",
+        ]
+        assert columns("outbound_messages") == [
+            "muse_message_id",
+            "muse_session_id",
+            "state",
+            "attempts",
+            "body",
+            "discord_message_ids",
+            "last_error",
+            "created_at",
+            "updated_at",
+        ]
+        indexes = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+        assert {"inbound_messages_state", "outbound_messages_state"} <= indexes
+
+
+def test_schema_checks_reject_unknown_states(store, db_path):
+    store.close()
+    with raw(db_path) as conn:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'closed', 'x', 'x')")
+        conn.execute("INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x')")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO inbound_messages VALUES (10, 1, 'done', 0, NULL, NULL, 'x', 'x')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO outbound_messages "
+                "VALUES ('m', 's', 'sent', 0, NULL, NULL, NULL, 'x', 'x')"
+            )
+
+
+def test_foreign_keys_are_enforced(store):
+    with pytest.raises(sqlite3.IntegrityError):
+        store.accept_inbound(10, thread_id=999)
+
+
+def test_reopening_keeps_data_and_version(db_path, clock):
+    with Store(db_path, now=clock) as first:
+        mapping = first.ensure_thread(thread_id=1, forum_channel_id=2, guild_id=3, title="t")
+    with Store(db_path, now=clock) as second:
+        assert second.get_thread(1) == mapping
+    with raw(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def test_creates_missing_parent_directory(tmp_path, clock):
+    path = tmp_path / "nested" / "dir" / "bridge.sqlite3"
+    with Store(path, now=clock):
+        pass
+    assert path.exists()
+
+
+def test_accepts_a_string_path(tmp_path, clock):
+    path = tmp_path / "bridge.sqlite3"
+    with Store(str(path), now=clock) as s:
+        s.ensure_thread(thread_id=1, forum_channel_id=2, guild_id=3, title="t")
+    assert path.exists()
+
+
+def test_in_memory_database_works(clock):
+    with Store(":memory:", now=clock) as s:
+        s.ensure_thread(thread_id=1, forum_channel_id=2, guild_id=3, title="t")
+        assert s.get_thread(1) is not None
+
+
+def test_database_from_a_newer_version_is_refused(db_path, clock):
+    with raw(db_path) as conn:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+    with pytest.raises(StoreError, match="newer"):
+        Store(db_path, now=clock)
+
+
+# --- thread_map --------------------------------------------------------------
+
+
+def add_thread(store, thread_id=100, title="title"):
+    return store.ensure_thread(thread_id=thread_id, forum_channel_id=200, guild_id=300, title=title)
+
+
+def test_ensure_thread_creates_an_active_mapping_with_a_uuid4_session(store):
+    mapping = add_thread(store)
+    assert mapping.thread_id == 100
+    assert mapping.forum_channel_id == 200
+    assert mapping.guild_id == 300
+    assert mapping.title == "title"
+    assert mapping.status == "active"
+    assert uuid.UUID(mapping.session_id).version == 4
+    assert mapping.created_at == mapping.updated_at == "2026-12-15T01:02:03.000+00:00"
+
+
+def test_ensure_thread_is_idempotent(store, clock):
+    first = add_thread(store)
+    clock.advance()
+    assert add_thread(store) == first
+
+
+def test_ensure_thread_updates_a_changed_title(store, clock):
+    first = add_thread(store, title="old")
+    clock.advance()
+    second = add_thread(store, title="new")
+    assert second.title == "new"
+    assert second.session_id == first.session_id
+    assert second.created_at == first.created_at
+    assert second.updated_at == "2026-12-15T01:02:04.000+00:00"
+    assert store.get_thread(100) == second
+
+
+def test_each_thread_gets_its_own_session(store):
+    assert add_thread(store, 1).session_id != add_thread(store, 2).session_id
+
+
+def test_get_thread_returns_none_when_unmapped(store):
+    assert store.get_thread(100) is None
+
+
+def test_get_thread_by_session(store):
+    mapping = add_thread(store)
+    assert store.get_thread_by_session(mapping.session_id) == mapping
+    assert store.get_thread_by_session("no-such-session") is None
+
+
+def test_set_thread_status_and_active_threads(store, clock):
+    a = add_thread(store, 1)
+    b = add_thread(store, 2)
+    c = add_thread(store, 3)
+    clock.advance()
+    store.set_thread_status(2, "archived")
+    assert store.get_thread(2).status == "archived"
+    assert store.get_thread(2).updated_at == "2026-12-15T01:02:04.000+00:00"
+    assert store.active_threads() == [a, c]
+    store.set_thread_status(2, "active")
+    assert [m.thread_id for m in store.active_threads()] == [1, 2, 3]
+    assert b.session_id == store.get_thread(2).session_id
+
+
+def test_set_thread_status_rejects_an_unknown_status(store):
+    add_thread(store)
+    with pytest.raises(ValueError):
+        store.set_thread_status(100, "closed")
+
+
+def test_set_thread_status_of_an_unmapped_thread_raises(store):
+    with pytest.raises(InvalidTransitionError):
+        store.set_thread_status(100, "archived")
+
+
+def test_timestamps_are_utc_even_for_other_offsets(db_path):
+    tokyo = timezone(timedelta(hours=9))
+    with Store(db_path, now=lambda: datetime(2026, 12, 15, 10, 0, tzinfo=tokyo)) as s:
+        assert add_thread(s).created_at == "2026-12-15T01:00:00.000+00:00"
+
+
+# --- inbound_messages --------------------------------------------------------
+
+
+@pytest.fixture
+def thread(store):
+    return add_thread(store)
+
+
+def test_accept_inbound_records_a_pending_message(store, thread):
+    assert store.accept_inbound(10, thread.thread_id) is True
+    assert store.get_inbound(10) == InboundRecord(
+        message_id=10,
+        thread_id=thread.thread_id,
+        state="pending",
+        attempts=0,
+        muse_message_id=None,
+        last_error=None,
+    )
+
+
+def test_accept_inbound_twice_is_ignored_and_keeps_the_state(store, thread):
+    store.accept_inbound(10, thread.thread_id)
+    store.mark_inbound_sending(10)
+    store.mark_inbound_sent(10, "muse-1")
+    assert store.accept_inbound(10, thread.thread_id) is False
+    assert store.get_inbound(10).state == "sent"
+
+
+def test_get_inbound_returns_none_for_an_unknown_message(store):
+    assert store.get_inbound(10) is None
+
+
+def test_sending_then_sent_keeps_the_muse_message_id(store, thread):
+    store.accept_inbound(10, thread.thread_id)
+    assert store.mark_inbound_sending(10) == 1
+    assert store.get_inbound(10).state == "sending"
+    store.mark_inbound_sent(10, "muse-1")
+    record = store.get_inbound(10)
+    assert (record.state, record.attempts, record.muse_message_id) == ("sent", 1, "muse-1")
+
+
+def test_sent_without_a_muse_message_id(store, thread):
+    store.accept_inbound(10, thread.thread_id)
+    store.mark_inbound_sending(10)
+    store.mark_inbound_sent(10, None)
+    assert store.get_inbound(10).state == "sent"
+    assert store.get_inbound(10).muse_message_id is None
+
+
+def test_retry_returns_to_pending_and_counts_attempts(store, thread):
+    store.accept_inbound(10, thread.thread_id)
+    store.mark_inbound_sending(10)
+    store.mark_inbound_retry(10, "not connected to the Muse")
+    record = store.get_inbound(10)
+    assert (record.state, record.last_error) == ("pending", "not connected to the Muse")
+    assert store.mark_inbound_sending(10) == 2
+
+
+def test_failed_after_sending(store, thread):
+    store.accept_inbound(10, thread.thread_id)
+    store.mark_inbound_sending(10)
+    store.mark_inbound_failed(10, "status 400")
+    record = store.get_inbound(10)
+    assert (record.state, record.last_error) == ("failed", "status 400")
+
+
+def test_failed_while_pending(store, thread):
+    # e.g. the Discord message was deleted before it could be read again at startup
+    store.accept_inbound(10, thread.thread_id)
+    store.mark_inbound_failed(10, "message deleted")
+    assert store.get_inbound(10).state == "failed"
+
+
+def test_unknown_after_sending(store, thread):
+    store.accept_inbound(10, thread.thread_id)
+    store.mark_inbound_sending(10)
+    store.mark_inbound_unknown(10, "ack timed out")
+    record = store.get_inbound(10)
+    assert (record.state, record.last_error) == ("unknown", "ack timed out")
+
+
+@pytest.mark.parametrize(
+    ("prepare", "change"),
+    [
+        ([], lambda s: s.mark_inbound_sent(10, "m")),
+        ([], lambda s: s.mark_inbound_retry(10, "e")),
+        ([], lambda s: s.mark_inbound_unknown(10, "e")),
+        (["sending"], lambda s: s.mark_inbound_sending(10)),
+        (["sending", "sent"], lambda s: s.mark_inbound_sending(10)),
+        (["sending", "sent"], lambda s: s.mark_inbound_failed(10, "e")),
+        (["sending", "unknown"], lambda s: s.mark_inbound_sending(10)),
+        (["failed"], lambda s: s.mark_inbound_retry(10, "e")),
+    ],
+)
+def test_invalid_inbound_transitions_raise(store, thread, prepare, change):
+    store.accept_inbound(10, thread.thread_id)
+    steps = {
+        "sending": lambda: store.mark_inbound_sending(10),
+        "sent": lambda: store.mark_inbound_sent(10, "m"),
+        "unknown": lambda: store.mark_inbound_unknown(10, "e"),
+        "failed": lambda: store.mark_inbound_failed(10, "e"),
+    }
+    for step in prepare:
+        steps[step]()
+    before = store.get_inbound(10)
+    with pytest.raises(InvalidTransitionError):
+        change(store)
+    assert store.get_inbound(10) == before
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda s: s.mark_inbound_sending(10),
+        lambda s: s.mark_inbound_sent(10, "m"),
+        lambda s: s.mark_inbound_retry(10, "e"),
+        lambda s: s.mark_inbound_failed(10, "e"),
+        lambda s: s.mark_inbound_unknown(10, "e"),
+    ],
+)
+def test_changing_an_unknown_inbound_message_raises(store, change):
+    with pytest.raises(InvalidTransitionError):
+        change(store)
+
+
+def test_stored_errors_are_truncated(store, thread):
+    store.accept_inbound(10, thread.thread_id)
+    store.mark_inbound_failed(10, "x" * 2000)
+    assert len(store.get_inbound(10).last_error) == MAX_ERROR_LENGTH == 500
+
+
+def test_recover_interrupted_turns_sending_into_unknown(store, thread):
+    for message_id in (10, 11, 12, 13):
+        store.accept_inbound(message_id, thread.thread_id)
+    store.mark_inbound_sending(10)
+    store.mark_inbound_sending(11)
+    store.mark_inbound_sending(12)
+    store.mark_inbound_sent(12, "m")
+    assert store.recover_interrupted() == 2
+    assert [store.get_inbound(i).state for i in (10, 11, 12, 13)] == [
+        "unknown",
+        "unknown",
+        "sent",
+        "pending",
+    ]
+    assert store.get_inbound(10).last_error
+    assert store.recover_interrupted() == 0
+
+
+def test_pending_inbound_is_ordered_by_message_id(store):
+    a = add_thread(store, 1)
+    b = add_thread(store, 2)
+    store.accept_inbound(30, a.thread_id)
+    store.accept_inbound(10, b.thread_id)
+    store.accept_inbound(20, a.thread_id)
+    store.accept_inbound(40, b.thread_id)
+    store.mark_inbound_sending(40)
+    assert [(r.message_id, r.thread_id) for r in store.pending_inbound()] == [
+        (10, 2),
+        (20, 1),
+        (30, 1),
+    ]
+
+
+# --- outbound_messages -------------------------------------------------------
+
+
+def test_accept_outbound_records_a_pending_reply(store, thread):
+    record = store.accept_outbound("muse-1", thread.session_id, "hello")
+    assert record == OutboundRecord(
+        muse_message_id="muse-1",
+        session_id=thread.session_id,
+        state="pending",
+        attempts=0,
+        body="hello",
+        discord_message_ids=[],
+        last_error=None,
+    )
+    assert store.get_outbound("muse-1") == record
+
+
+def test_get_outbound_returns_none_for_an_unknown_reply(store):
+    assert store.get_outbound("muse-1") is None
+
+
+def test_accept_outbound_for_an_unmapped_session_violates_the_foreign_key(store):
+    with pytest.raises(sqlite3.IntegrityError):
+        store.accept_outbound("muse-1", "no-such-session", "hello")
+
+
+def test_accept_outbound_drops_a_reply_that_is_still_pending(store, thread):
+    # A worker may be posting it right now; handing it out again would post it twice.
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    store.mark_outbound_retry("muse-1", "503")
+    assert store.accept_outbound("muse-1", thread.session_id, "hello (replayed)") is None
+    record = store.get_outbound("muse-1")
+    assert (record.state, record.attempts, record.body) == ("pending", 1, "hello")
+
+
+def test_accept_outbound_drops_a_posted_reply(store, thread):
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    store.mark_outbound_posted("muse-1", [1, 2])
+    assert store.accept_outbound("muse-1", thread.session_id, "hello") is None
+    assert store.get_outbound("muse-1").state == "posted"
+
+
+def test_accept_outbound_drops_a_failed_reply(store, thread):
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    store.mark_outbound_failed("muse-1", "403 Forbidden")
+    assert store.accept_outbound("muse-1", thread.session_id, "hello") is None
+
+
+def test_posted_keeps_the_discord_ids_and_drops_the_body(store, thread):
+    big = 2**63 - 1  # snowflakes use the full 64-bit range
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    store.mark_outbound_posted("muse-1", [big, 5])
+    record = store.get_outbound("muse-1")
+    assert (record.state, record.body, record.discord_message_ids) == ("posted", None, [big, 5])
+
+
+def test_retry_counts_attempts_and_stays_pending(store, thread):
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    assert store.mark_outbound_retry("muse-1", "503") == 1
+    assert store.mark_outbound_retry("muse-1", "x" * 2000) == 2
+    record = store.get_outbound("muse-1")
+    assert (record.state, record.body) == ("pending", "hello")
+    assert len(record.last_error) == MAX_ERROR_LENGTH
+
+
+def test_failed_drops_the_body(store, thread):
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    store.mark_outbound_failed("muse-1", "403 Forbidden")
+    record = store.get_outbound("muse-1")
+    assert (record.state, record.body, record.last_error) == ("failed", None, "403 Forbidden")
+
+
+@pytest.mark.parametrize("finish", ["posted", "failed", None])
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda s: s.mark_outbound_posted("muse-1", [1]),
+        lambda s: s.mark_outbound_posted("muse-1"),
+        lambda s: s.record_outbound_chunk("muse-1", 1),
+        lambda s: s.mark_outbound_retry("muse-1", "e"),
+        lambda s: s.mark_outbound_failed("muse-1", "e"),
+    ],
+)
+def test_invalid_outbound_transitions_raise(store, thread, finish, change):
+    if finish is not None:
+        store.accept_outbound("muse-1", thread.session_id, "hello")
+        if finish == "posted":
+            store.mark_outbound_posted("muse-1", [1])
+        else:
+            store.mark_outbound_failed("muse-1", "e")
+    before = store.get_outbound("muse-1")
+    with pytest.raises(InvalidTransitionError):
+        change(store)
+    assert store.get_outbound("muse-1") == before
+
+
+def test_recorded_chunks_show_how_far_a_split_reply_got(store, thread):
+    store.accept_outbound("muse-1", thread.session_id, "long reply")
+    store.record_outbound_chunk("muse-1", 501)
+    store.record_outbound_chunk("muse-1", 502)
+    store.mark_outbound_retry("muse-1", "503")
+    record = store.pending_outbound()[0]
+    assert (record.state, record.body, record.discord_message_ids) == (
+        "pending",
+        "long reply",
+        [501, 502],
+    )
+
+
+def test_posted_without_ids_keeps_the_recorded_chunks(store, thread):
+    big = 2**63 - 1
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    store.record_outbound_chunk("muse-1", 501)
+    store.record_outbound_chunk("muse-1", big)
+    store.mark_outbound_posted("muse-1")
+    record = store.get_outbound("muse-1")
+    assert (record.state, record.body, record.discord_message_ids) == ("posted", None, [501, big])
+
+
+def test_posted_with_ids_that_extend_the_recorded_chunks(store, thread):
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    store.record_outbound_chunk("muse-1", 501)
+    store.mark_outbound_posted("muse-1", [501, 502])
+    assert store.get_outbound("muse-1").discord_message_ids == [501, 502]
+
+
+def test_posted_with_ids_that_contradict_the_recorded_chunks_raises(store, thread):
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    store.record_outbound_chunk("muse-1", 501)
+    before = store.get_outbound("muse-1")
+    with pytest.raises(ValueError):
+        store.mark_outbound_posted("muse-1", [999, 502])
+    assert store.get_outbound("muse-1") == before
+
+
+def test_pending_outbound_is_ordered_by_creation_time(store, clock):
+    thread = add_thread(store)
+    clock.advance(10)
+    store.accept_outbound("later", thread.session_id, "2")
+    clock.advance(-5)  # the wall clock stepped back
+    store.accept_outbound("earlier", thread.session_id, "1")
+    assert [r.muse_message_id for r in store.pending_outbound()] == ["earlier", "later"]
+
+
+def test_pending_outbound_is_in_arrival_order(store):
+    a = add_thread(store, 1)
+    b = add_thread(store, 2)
+    store.accept_outbound("z", a.session_id, "1")
+    store.accept_outbound("a", b.session_id, "2")
+    store.accept_outbound("m", a.session_id, "3")
+    store.accept_outbound("posted", a.session_id, "4")
+    store.mark_outbound_posted("posted", [1])
+    store.mark_outbound_retry("z", "503")
+    assert [(r.muse_message_id, r.body) for r in store.pending_outbound()] == [
+        ("z", "1"),
+        ("a", "2"),
+        ("m", "3"),
+    ]
+
+
+# --- subscribable threads ----------------------------------------------------
+
+
+def test_subscribable_threads_need_a_message_that_may_have_reached_the_muse(store):
+    states = {
+        1: [],
+        2: ["pending"],
+        3: ["failed"],
+        4: ["sending"],
+        5: ["sent"],
+        6: ["unknown"],
+        7: ["failed", "sent", "sent"],
+    }
+    message_id = 1000
+    for thread_id, wanted in states.items():
+        add_thread(store, thread_id)
+        for state in wanted:
+            message_id += 1
+            store.accept_inbound(message_id, thread_id)
+            if state == "pending":
+                continue
+            if state == "failed":
+                store.mark_inbound_failed(message_id, "e")
+                continue
+            store.mark_inbound_sending(message_id)
+            if state == "sent":
+                store.mark_inbound_sent(message_id, "m")
+            elif state == "unknown":
+                store.mark_inbound_unknown(message_id, "e")
+    assert [m.thread_id for m in store.subscribable_threads()] == [5, 6, 7]
+    store.set_thread_status(6, "archived")
+    assert [m.thread_id for m in store.subscribable_threads()] == [5, 7]
+    assert store.subscribable_threads()[0] == store.get_thread(5)
