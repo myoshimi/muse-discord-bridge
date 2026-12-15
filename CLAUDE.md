@@ -70,6 +70,11 @@ fork やキャッシュに残り、コミット SHA を指定すれば GitHub �
 - **無限ループの防止**: 二重にかける。Discord 側は Bot・Webhook の投稿を無視し、Muse 側は
   `role = assistant` の返答だけを転送する
 - **常駐**: systemd。`musegadget` のソケットのグループに入れた専用アカウントで動かす
+- **処理の分担**: 中心は `bridge.py`。スレッドごとの送信ワーカー (スレッド内は順に、スレッド間は並行)、
+  サイドチャットごとの購読タスクと投稿ワーカーを持つ。購読の読み取りは投稿を待たない
+  (サービスは読まない購読者を切る)。discord.py に触るのは `discord_io/` だけで、bridge は
+  `DiscordPort` 越しに Discord を使う。`app.py` が組み立てと停止を受け持つ。
+  テストは `tests/fakes/` の偽サーバ (本物の Unix ソケット) と偽の Discord で回す
 
 手元のマシンに固有の前提 (ランタイムの管理方法やシェルの癖など) は、各自のホームの
 `CLAUDE.md` に書く。ここには書き写さない。
@@ -87,6 +92,8 @@ uv run muse-discord-bridge   # 起動 (python -m muse_discord_bridge でも同�
 ```
 
 設定が足りないと、起動は JSON のログに足りない項目を並べて終了コード 2 で終わる。
+Discord がトークンを拒んだときと、Message Content Intent が無効なときも終了コード 2 で終わる。
+`.env` は作業ディレクトリ (とその上) にあるものだけを読む。
 
 ## まだ決まっていないこと
 

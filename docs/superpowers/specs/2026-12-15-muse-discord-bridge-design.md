@@ -2,7 +2,8 @@
 
 - 日付: 2026-12-15
 - 対象 Issue: #3 (Step 1)
-- 状態: 初版。実機で確かめる項目は「13. 実機でしか確かめられないこと」にまとめた
+- 状態: MVP を実装した (#10)。実装で決めたことは各章に書き足した。実機で確かめる項目は
+  「13. 実機でしか確かめられないこと」にまとめた
 
 ## 1. 目的
 
@@ -230,7 +231,8 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
 └── tests/
     ├── fakes/
     │   ├── fake_musegadget.py  # ソケットのプロトコルを模した偽サーバ
-    │   └── fake_discord.py
+    │   ├── fake_discord.py     # discord.py のオブジェクトの偽物
+    │   └── fake_port.py        # bridge から見た Discord (DiscordPort) の偽物
     ├── test_config.py
     ├── test_store.py
     ├── test_muse_client.py
@@ -238,7 +240,9 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
     ├── test_discord_filters.py
     ├── test_access.py
     ├── test_formatting.py
-    └── test_bridge.py
+    ├── test_bridge.py          # 偽サーバと偽の Discord を使った結合テスト
+    ├── test_discord_bot.py
+    └── test_app.py
 ```
 
 `discord_io` という名前は、PyPI の `discord` パッケージと名前がぶつからないようにするため。
@@ -318,9 +322,13 @@ Muse → Discord の本文は、Muse から読み直す手段がソケットに�
      (`author_not_allowed`) だけをログに出し、本文は出さない
 2. `ForumMessage` に変換する: `thread_id`、`thread_title`、`message_id`、`author` (表示名と ID)、
    `content`、`attachments` (ファイル名・URL・MIME タイプ・サイズ)、`is_starter`
-   (フォーラムの最初の投稿は `message.id == thread.id`)
+   (フォーラムの最初の投稿は `message.id == thread.id`)。
+   フォーラムの最初の投稿は、スレッドがキャッシュに入る前に届くことがある。そのとき discord.py は
+   チャンネルを `PartialMessageable` にするので、1 の判定が「スレッドでない」になったら、
+   スレッドを引き直して (`get_channel`、無ければ `fetch_channel`) から判定し直す
 3. 対応表を引き、無ければ UUID v4 で `session_id` を作って `thread_map` に入れる
-   (`Store.ensure_thread`)。スレッドのタイトルが変わっていれば更新する
+   (`Store.ensure_thread`)。スレッドのタイトルが変わっていれば更新する。
+   対応が `archived` なら `active` に戻す (Discord は投稿があったスレッドのアーカイブを解く)
 4. `inbound_messages` に `pending` で `INSERT OR IGNORE` (`Store.accept_inbound`)。
    挿入できなければ処理済みなので終える。`inbound_messages` は `thread_map` を外部キーで参照するので、
    対応表は必ず 3 で先に作る
@@ -328,7 +336,10 @@ Muse → Discord の本文は、Muse から読み直す手段がソケットに�
    (スレッド内の順序を保ち、スレッド間は並行)
 6. ワーカーは対応表から `session_id` を引く。対応表は作らない
 7. `sending` にしてソケットへ送る。受理の確認が返れば `sent` にし、`muse_message_id` を残す
-8. そのサイドチャットの購読が無ければ、購読を始める (新しいサイドチャットは送信の後でないと購読できない)
+8. そのサイドチャットの購読が無ければ、購読を始める (新しいサイドチャットは送信の後でないと購読できない)。
+   `unknown` で終わったときも、サイドチャットができているかもしれないので購読を始める
+
+ワーカーは、キューが空になったら終わり、次の投稿で作り直す。停止の後に届いた投稿は記録しない。
 
 `on_thread_create` は使わない。フォーラムの最初の投稿も `on_message` で届くので、
 対応表の作成は 3 で一か所にまとめる。
@@ -339,7 +350,9 @@ Muse → Discord の本文は、Muse から読み直す手段がソケットに�
    `Store.subscribable_threads` の全件 (`sent` か `unknown` の送信が 1 件以上ある対応) を開き、
    9.1 の 8 で新しいものを足す。対応表は送信の前に作るので、Muse がまだ知らないサイドチャットの
    対応もありうる。それを購読すると失敗し続けるので開かない
-2. 購読が終わったら (サービスの再接続、ソケットのエラー)、指数バックオフ (1 秒から 60 秒、ゆらぎ付き) で張り直す
+2. 購読が終わったら (サービスの再接続、ソケットのエラー)、指数バックオフ (1 秒から 60 秒、ゆらぎ付き) で張り直す。
+   開いてから 60 秒以上続いた購読が終わったときは、バックオフを最初の 1 秒に戻す。
+   張り直すたびに `ReplyAssembler` を新しく作る (再生された返答は 4 で捨てる)
 3. 受けたイベントを `muse/events.py` に通し、**確定した返答** (`role` が無いか `assistant` で、
    `delta.message_done` か `message.assistant` を受けたもの) を取り出す。`message.user` は転送しない
 4. `outbound_messages` に `pending` で本文と一緒に `INSERT OR IGNORE`。既にある行なら、状態によらず捨てる
@@ -350,7 +363,9 @@ Muse → Discord の本文は、Muse から読み直す手段がソケットに�
    その ID を記録する (`Store.record_outbound_chunk`)。途中で止まったら、記録した数の次の 1 通から再開する
    (分割は同じ本文から同じ結果になる)。
    投稿は `allowed_mentions=AllowedMentions.none()` で行い、誰にも通知を飛ばさない
-6. サイドチャットごとに投稿は直列に行う (購読 1 本につきワーカー 1 つ)
+6. サイドチャットごとに投稿は直列に行う (購読 1 本につきワーカー 1 つ)。購読の読み取りは
+   投稿を待たない。3 と 4 だけを行って投稿はワーカーのキューに渡すので、Discord が遅くても
+   読み取りは止まらない (サービスは、10 秒読まない購読者を切る)
 
 ### 9.3 メッセージの書式
 
@@ -395,9 +410,22 @@ Discord へは Muse の返答本文をそのまま投稿する。2000 字を超�
 
 再試行は既定で 5 回まで (1 秒から 30 秒の指数バックオフ)。`failed` と `unknown` になったら、
 元の Discord メッセージに ⚠️ のリアクションを付けて利用者に知らせる。
-起動時は、`inbound_messages` の `pending` の行を送信キューに積み直し (本文は Discord から読み直す)、
-`outbound_messages` の `pending` の行を `body` から投稿し直す。
-Discord への投稿は discord.py がレート制限 (429) を扱う。5xx は再試行、403 / 404 は `failed`。
+送信を始めた後に MuseError 以外の例外が起きたときと、停止で取り消したときは、行を `sending` のまま
+残して再試行しない。次の起動で `unknown` になる。送信に外側から時間切れを掛けず、クライアントの
+時間切れ (`MUSE_ACK_TIMEOUT_S`) に任せる。外側で取り消すと、送られたかどうかが分からなくなる。
+
+起動時は、Discord の準備ができた最初の `on_ready` で 1 回だけ、次を行う
+(再接続で `on_ready` がまた来ても、やり直さない)。
+
+1. `sending` のまま残った行を `unknown` にし (`Store.recover_interrupted`)、元の投稿に ⚠️ を付ける
+2. `inbound_messages` の `pending` の行を送信キューに積み直す。本文は Discord から読み直す。
+   消されていれば `failed` にする。Discord が読み直しに失敗したら `failed` にして ⚠️ を付ける。
+   起動の前に `on_message` で受けて既にキューにある行は積まない
+3. `Store.subscribable_threads` の全件を購読する
+4. `outbound_messages` の `pending` の行を、記録済みの分割の次から投稿し直す
+
+Discord への投稿は discord.py がレート制限 (429) を扱う。5xx とネットワークの失敗は、
+1 秒から 30 秒の指数バックオフで 5 回まで再試行し、超えたら `failed`。403 / 404 などの 4xx はすぐ `failed`。
 
 **構造化ログ**: 標準ライブラリの `logging` に JSON フォーマッタを付け、1 行 1 レコードで標準出力へ出す
 (systemd なら journald が拾う)。`thread_id`、`message_id`、`session_id`、`muse_message_id`、
@@ -409,7 +437,15 @@ Discord への投稿は discord.py がレート制限 (429) を扱う。5xx は�
 アカウントのグループ) を `SupplementaryGroups` で足す。状態は `StateDirectory` に置く。
 Docker はソケットとグループの受け渡しが増えるので MVP では採らない。
 
-**停止**: SIGTERM で新しい受付を止め、送信中の要求を上限時間付きで待ち、購読を閉じて、データベースを閉じる。
+**停止**: SIGTERM か SIGINT で、新しい受付を止め、購読を閉じ、送信中・投稿中の処理を 10 秒まで待つ。
+待つのは今の 1 件だけで、キューに残った分は `pending` のまま次の起動で再開する。バックオフの待ちは
+すぐ終える。10 秒を過ぎたら取り消す (取り消した送信は `sending` で残る)。そのあと Discord との
+接続を閉じ、データベースを閉じて、終了コード 0 で終わる。
+
+**終了コード**: 0 は正常な停止。2 は再起動しても直らない設定の誤りで、設定の検証に落ちたとき、
+Discord がトークンを拒否したとき (`LoginFailure`)、Message Content Intent が無効なとき
+(`PrivilegedIntentsRequired`)。ユニットは 2 では再起動しない (`RestartPreventExitStatus=2`)。
+それ以外の失敗は 1 で、ユニットが再起動する。
 
 ## 11. 設定 (環境変数)
 
@@ -445,8 +481,10 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。
 - 単体テストはネットワークも実機も使わない。`pytest` と `pytest-asyncio`
 - `tests/fakes/fake_musegadget.py`: asyncio の Unix ソケットサーバで 3.2 のプロトコルを模す。
   送信への応答、購読のイベント列、エラー、途中切断を台本で指定できるようにする
-- Discord 側は、判定・変換・分割を純粋関数にしてテストする。`bridge` は `DiscordPoster` という
-  小さな Protocol 越しに投稿するので、偽物を差し込める
+- Discord 側は、判定・変換・分割を純粋関数にしてテストする。`bridge` は `DiscordPort` という
+  小さな Protocol (`fetch_message`・`post`・`add_reaction`) 越しに Discord を使うので、偽物を
+  差し込める。discord.py での実装 (`discord_io/bot.py` の `DiscordClientPort`) は別にテストする
+- バックオフや停止の待ち時間は `Timing` で差し替え、テストでは数ミリ秒にする
 - `bridge` の結合テストで、ループ防止、重複排除 (同じ message_id の 2 回目、購読の再生)、
   再試行と `unknown` の扱い、スレッド内の順序を確かめる
 - CI (GitHub Actions) で `ruff check`、`ruff format --check`、`pytest` を回す
@@ -466,7 +504,9 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。
 6. サイドチャットが Muse アプリでどう見えるか (題名は自動で付くか)
 
 調べるために、受けた生イベントを JSONL に書き出すデバッグ用の設定 (`BRIDGE_RECORD_EVENTS_PATH`) を
-用意する。書き出したファイルには会話の中身が入るので、リポジトリに入れない。
+用意する。1 行は `{"ts": 受けた時刻, "session_id": 購読したサイドチャット, "event": 生のイベント}`。
+ファイルは `0600` で作り、親のディレクトリが無ければ作る。書き出したファイルには会話の中身が入るので、
+リポジトリに入れない。
 
 ## 14. MVP までの実装ステップ
 
