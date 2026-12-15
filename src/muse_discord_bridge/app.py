@@ -11,6 +11,7 @@ import asyncio
 import logging
 import signal
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any
 
 import discord
@@ -77,6 +78,11 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         DiscordClientPort(bot),
         send_max_attempts=settings.send_max_attempts,
         record_events_path=settings.record_events_path,
+        subscription_idle=(
+            timedelta(hours=settings.subscription_idle_hours)
+            if settings.subscription_idle_hours > 0
+            else None
+        ),
     )
 
     signals = (signal.SIGTERM, signal.SIGINT)

@@ -11,7 +11,7 @@ import stat
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +38,7 @@ FAST = Timing(
     healthy_after_s=0.05,
     post_max_attempts=3,
     shutdown_grace_s=0.5,
+    idle_check_s=0.002,
 )
 
 _message_ids = itertools.count(5001)
@@ -1073,3 +1074,132 @@ async def test_a_deleted_thread_stops_and_fails_its_replies_without_posting(
     assert len(port.nonces) == 1  # a-1 once; a-2 never
     assert store.get_thread(THREAD_ID).status == "archived"
     await sub.wait_closed()
+
+
+# --- idle subscriptions (issue #18) -------------------------------------------------------
+
+IDLE = timedelta(hours=1)
+
+
+class Clock:
+    """The store's clock, moved by hand: activity times come from it."""
+
+    def __init__(self) -> None:
+        self.current = datetime(2026, 12, 15, 1, 2, 3, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        return self.current
+
+    def advance(self, **kwargs: float) -> None:
+        self.current += timedelta(**kwargs)
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def clocked_store(db_path: Path, clock: Clock) -> Iterator[Store]:
+    with Store(db_path, now=clock) as s:
+        yield s
+
+
+@pytest.fixture
+async def idle_bridge(fake, clocked_store, port) -> AsyncIterator[Bridge]:
+    b = make_bridge(fake, clocked_store, port, subscription_idle=IDLE)
+    await b.start()
+    yield b
+    await b.stop()
+
+
+def sent_thread(store: Store, thread_id: int, message_id: int) -> str:
+    """A thread whose side chat got a message; its session."""
+    session = seed_thread(store, thread_id)
+    store.accept_inbound(message_id, thread_id)
+    store.mark_inbound_sending(message_id)
+    store.mark_inbound_sent(message_id, "m")
+    return session
+
+
+async def test_a_subscription_idle_for_too_long_is_closed_and_a_post_opens_it_again(
+    fake, clocked_store, port, clock, idle_bridge, caplog
+):
+    caplog.set_level(logging.INFO)
+    store = clocked_store
+    sub, session = await subscribed(fake, store, idle_bridge)
+    clock.advance(minutes=59)
+    await asyncio.sleep(0.02)  # several checks
+    assert sub.open
+
+    clock.advance(minutes=2)
+
+    await sub.wait_closed()
+    closing = logged(caplog, "closing the muse subscription")
+    assert [(r.session_id, r.reason) for r in closing] == [(session, "idle")]
+    idle_bridge.handle_message(forum_message(content="久しぶりです"))
+    sub = await fake.wait_subscribed(session)
+    await sub.push(reply_event(session, "a-1", "お久しぶりです"))
+    assert [p.content for p in await port.wait_posts(1)] == ["お久しぶりです"]
+
+
+async def test_replies_from_the_muse_keep_a_subscription_open(
+    fake, clocked_store, port, clock, idle_bridge
+):
+    store = clocked_store
+    sub, session = await subscribed(fake, store, idle_bridge)
+    clock.advance(minutes=50)
+    await sub.push(reply_event(session, "a-1", "返答"))
+    await port.wait_posts(1)
+
+    clock.advance(minutes=50)  # 100 minutes after the post, 50 after the reply
+    await asyncio.sleep(0.02)
+    assert sub.open
+
+    clock.advance(minutes=11)
+    await sub.wait_closed()
+
+
+async def test_startup_does_not_subscribe_to_idle_side_chats(fake, clocked_store, port, clock):
+    store = clocked_store
+    old = sent_thread(store, THREAD_ID, 5991)
+    clock.advance(minutes=90)
+    recent = sent_thread(store, OTHER_THREAD_ID, 5992)
+    fake.known_sessions.update({old, recent})
+    bridge = make_bridge(fake, store, port, subscription_idle=IDLE)
+
+    await bridge.start()
+    try:
+        await fake.wait_subscribed(recent)
+        await asyncio.sleep(0.02)
+        assert subscribe_count(fake, old) == 0
+    finally:
+        await bridge.stop()
+
+
+async def test_unarchiving_an_idle_thread_does_not_subscribe(
+    fake, clocked_store, port, clock, idle_bridge
+):
+    store = clocked_store
+    sub, session = await subscribed(fake, store, idle_bridge)
+    idle_bridge.handle_thread_update(THREAD_ID, closed=True)
+    await sub.wait_closed()
+    clock.advance(hours=2)
+
+    idle_bridge.handle_thread_update(THREAD_ID, closed=False)
+
+    await asyncio.sleep(0.02)
+    assert subscribe_count(fake, session) == 1
+
+
+async def test_without_an_idle_limit_subscriptions_stay_open(fake, clocked_store, port, clock):
+    store = clocked_store
+    bridge = make_bridge(fake, store, port)  # subscription_idle=None
+    await bridge.start()
+    try:
+        sub, _ = await subscribed(fake, store, bridge)
+        clock.advance(days=1000)
+        await asyncio.sleep(0.02)
+        assert sub.open
+    finally:
+        await bridge.stop()

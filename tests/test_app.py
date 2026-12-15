@@ -8,7 +8,8 @@ import logging
 import os
 import signal
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -182,3 +183,22 @@ async def test_a_failed_startup_stops_the_app_with_exit_1(settings, monkeypatch)
 
     assert await asyncio.wait_for(app.run(settings, bot_factory=FakeBot), 5) == 1
     assert FakeBot.instances[0].closed.is_set()
+
+
+@pytest.mark.parametrize(
+    ("hours", "idle"), [(168.0, timedelta(days=7)), (1.5, timedelta(minutes=90)), (0.0, None)]
+)
+async def test_the_idle_limit_reaches_the_bridge(settings, monkeypatch, hours, idle):
+    seen: dict[str, Any] = {}
+    real_bridge = app.Bridge
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs)
+        return real_bridge(*args, **kwargs)
+
+    monkeypatch.setattr(app, "Bridge", spy)
+    FakeBot.start_error = RuntimeError("stop right after the wiring")
+
+    await app.run(replace(settings, subscription_idle_hours=hours), bot_factory=FakeBot)
+
+    assert seen["subscription_idle"] == idle

@@ -14,7 +14,7 @@ import random as _random
 from collections import deque
 from collections.abc import Awaitable, Callable, Hashable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any, Protocol, TextIO
@@ -103,6 +103,8 @@ class Timing:
     subscribe_give_up_after: int = 5
     post_max_attempts: int = 5
     shutdown_grace_s: float = 10.0
+    # How often to look for subscriptions that went idle (see Bridge's subscription_idle).
+    idle_check_s: float = 600.0
 
 
 def chunk_nonce(muse_message_id: str, index: int) -> str:
@@ -150,13 +152,18 @@ class Bridge:
         *,
         send_max_attempts: int = 5,
         record_events_path: Path | None = None,
+        subscription_idle: timedelta | None = None,
         timing: Timing | None = None,
     ) -> None:
+        """``subscription_idle``: close the subscription of a thread with no post or reply
+        for this long (None: never); the next post in the thread opens it again."""
         self._store = store
         self._muse = muse
         self._discord = discord
         self._send_max_attempts = send_max_attempts
         self._timing = timing or Timing()
+        self._idle_after = subscription_idle
+        self._idle_watch: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
         self._inbound = _SerialQueues(self._stopping)
         self._outbound = _SerialQueues(self._stopping)
@@ -203,9 +210,11 @@ class Bridge:
             )
             self._inbound.submit(record.thread_id, job)
         self._held.clear()
-        subscribable = self._store.subscribable_threads()
+        subscribable = self._store.subscribable_threads(idle_after=self._idle_after)
         for mapping in subscribable:
             self._ensure_subscription(mapping.thread_id)
+        if self._idle_after is not None:
+            self._idle_watch = asyncio.create_task(self._close_idle_subscriptions())
         outbound = self._store.pending_outbound()
         for record in outbound:
             mapping = self._store.get_thread_by_session(record.session_id)
@@ -230,6 +239,8 @@ class Bridge:
         """
         self._stopping.set()
         subscriptions = [*self._subscriptions.values(), *self._closing]
+        if self._idle_watch is not None:
+            subscriptions.append(self._idle_watch)
         for task in subscriptions:
             task.cancel()
         await asyncio.gather(*subscriptions, return_exceptions=True)
@@ -433,7 +444,7 @@ class Bridge:
         log.info("thread unarchived", extra={**fields, "state": "active"})
         # Before start() nothing is followed yet: start() subscribes every subscribable thread,
         # and a subscription opened earlier would take replies start() posts again.
-        if self._started and self._store.is_subscribable(thread_id):
+        if self._started and self._store.is_subscribable(thread_id, idle_after=self._idle_after):
             self._ensure_subscription(thread_id)
 
     def handle_thread_delete(self, thread_id: int) -> None:
@@ -479,6 +490,23 @@ class Bridge:
         log.info(
             "closing the muse subscription", extra={"session_id": session_id, "reason": reason}
         )
+
+    async def _close_idle_subscriptions(self) -> None:
+        """Every ``idle_check_s``, close the subscriptions of threads idle for too long.
+
+        A reply the Muse sends on its own later into such a side chat is not relayed until
+        the next post in the thread opens the subscription again (its replay may bring it).
+        """
+        while await self._pause(self._timing.idle_check_s):
+            try:
+                live = self._store.subscribable_threads(idle_after=self._idle_after)
+            except Exception:
+                log.exception("looking for idle subscriptions failed")
+                continue
+            keep = {mapping.session_id for mapping in live}
+            for session_id, task in list(self._subscriptions.items()):
+                if not task.done() and session_id not in keep:
+                    self._close_subscription(session_id, "idle")
 
     async def _follow(self, thread_id: int, session_id: str) -> None:
         """Keep one subscription to the side chat open, opening it again when it ends."""
