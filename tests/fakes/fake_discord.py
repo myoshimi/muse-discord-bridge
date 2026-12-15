@@ -156,6 +156,8 @@ class FakeMessage:
     created_at: datetime = CREATED_AT
     id: int = field(default_factory=lambda: next(_message_ids))
     reactions: list[str] = field(default_factory=list)
+    edits: list[dict[str, Any]] = field(default_factory=list)
+    deleted: bool = False  # deleted on Discord: edits and deletes get a 404
 
     def __post_init__(self) -> None:
         if self.clean_content is None:
@@ -167,3 +169,19 @@ class FakeMessage:
 
     async def add_reaction(self, emoji: str) -> None:
         self.reactions.append(emoji)
+
+    async def edit(self, **kwargs: Any) -> FakeMessage:
+        self._found()
+        self.edits.append(kwargs)
+        self.content = kwargs.get("content", self.content)
+        return self
+
+    async def delete(self, *, delay: float | None = None) -> None:
+        self._found()
+        self.deleted = True
+
+    def _found(self) -> None:
+        if self.deleted:
+            raise discord.NotFound(
+                SimpleNamespace(status=404, reason="Not Found"), "Unknown Message"
+            )

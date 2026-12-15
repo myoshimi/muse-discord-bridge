@@ -218,7 +218,7 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
 │   ├── logging_setup.py      # JSON 1 行のログ
 │   ├── store.py              # SQLite (スキーマとマイグレーション、リポジトリ)
 │   ├── bridge.py             # 送信キュー、購読の管理、返答の組立と投稿
-│   ├── typing_indicator.py   # Muse の作業中の判定と、Discord の入力中の出し直し (9.2 の 7)
+│   ├── typing_indicator.py   # Muse の作業中の判定と、Discord の入力中の出し直し (9.2 の 8)
 │   ├── discord_io/
 │   │   ├── __init__.py
 │   │   ├── bot.py            # discord.Client。イベントを bridge へ渡す
@@ -299,10 +299,15 @@ CREATE TABLE outbound_messages (
     discord_message_ids TEXT,          -- 2000 字で分割して投稿した ID の JSON 配列
     last_error          TEXT,
     created_at          TEXT    NOT NULL,
-    updated_at          TEXT    NOT NULL
+    updated_at          TEXT    NOT NULL,
+    text_sha256         TEXT           -- 版 2 で追加。いま Discord に出ている本文の SHA-256
 );
 CREATE INDEX outbound_messages_state ON outbound_messages(state);
 ```
+
+版 2 は `ALTER TABLE outbound_messages ADD COLUMN text_sha256 TEXT` だけを行う。
+`posted` にするときに本文のハッシュを残し、訂正 (9.2 の 7) を当てたら新しい本文のハッシュに
+置き換える。本文そのものは残さない。版 1 から上げた行は `NULL` のまま。
 
 Discord → Muse の本文はデータベースに保存しない。再送が要るときは Discord から読み直せる。
 Muse → Discord の本文は、Muse から読み直す手段がソケットに無いので、投稿し終えるまでだけ `body` に持つ。
@@ -417,7 +422,34 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
 6. サイドチャットごとに投稿は直列に行う (購読 1 本につきワーカー 1 つ)。購読の読み取りは
    投稿を待たない。3 と 4 だけを行って投稿はワーカーのキューに渡すので、Discord が遅くても
    読み取りは止まらない (サービスは、10 秒読まない購読者を切る)
-7. Muse が返答を作っている間、スレッドに「入力中」を出す (`typing_indicator.py`、#15)。
+7. 返した返答の後に、同じ ID の `message.assistant` 行が別の本文で届いたら、訂正として
+   Discord のメッセージを編集する (#16)。訂正とみなすのは、同じ購読の中で、準備ができた行
+   (`display_text_ready` が `false` でない) の整えた本文が空でなく、最後に返した本文と違うときだけ。
+   比べるときは空白をそろえる (連続した空白と行頭・行末の空白、続いた空行。`comparable_text`)。
+   空白だけの違いで毎回編集が走らないようにするため。`delta.message_done` など行以外は訂正にしない
+   - 編集は `BRIDGE_EDIT_CORRECTIONS=true` のときだけ行う (既定は `false`)。13 章の 9 を実機で
+     確かめるまでは、訂正を見つけたことを INFO で記録する (ID だけで本文は出さない) だけにして、
+     どれくらい起きるかを数える。編集を当てたときも INFO で記録する
+   - 編集はその返答と同じワーカーのキューに積む。投稿の途中 (分割の一部だけ出ている場合も含む)
+     なら、投稿を終えてから編集する。`posted` でない返答と、`text_sha256` が新しい本文と同じ返答は触らない。
+     購読を張り直して再生された訂正も、ハッシュが同じなので二度は当てない
+   - 新しい本文を分割し直し、i 番目は既存のメッセージを編集する。増えた分は投稿し、余った分は
+     後ろから削除する (空にして残すと、スレッドに中身の無いメッセージが残るため)。増えた分の
+     nonce は返答 ID・古いハッシュ・新しいハッシュ・番号から作り、前の投稿の nonce と重ならないようにする
+   - 編集でも `AllowedMentions.none()` を使う。404 (モデレーターが消した) のメッセージは飛ばし、
+     投稿し直さない。一時的な失敗は投稿と同じ回数までやり直し、恒久的な失敗ではあきらめる
+   - ID は進むたびに `discord_message_ids` に記録し、ハッシュは最後にだけ更新する。ただし
+     `ReplyAssembler` は、編集を当てる前に「最後に返した本文」を訂正の本文に進める。そのため、
+     途中で止まった訂正 (失敗であきらめた、停止で中断した) は、同じ購読の中で同じ本文がもう一度
+     届いても当て直さない。続きから進むのは、別の本文の訂正が届いたときか、購読を張り直した後の
+     再生で返答のストリームと行が届き、もう一度訂正として見つかったときだけ
+   - 購読が切れている間に届いた訂正は、再生に返答のストリームが含まれない限り拾えない
+     (再生の範囲は 13 章で確かめる)
+   - 訂正で分割の数が増えたとき、増えた分はスレッドの末尾、つまりその後の会話より下に投稿される。
+     Discord では既存のメッセージの間に差し込めないので避けられない
+   - 編集は投稿と同じワーカーで直列に行う。一時的な失敗のやり直し (最大 5 回、待ちは最長 30 秒) の
+     間、同じサイドチャットの新しい返答の投稿は待たされる
+8. Muse が返答を作っている間、スレッドに「入力中」を出す (`typing_indicator.py`、#15)。
    受けたイベントはすべて `TypingIndicator.observe` に通し、サイドチャットごとに作業中かを決める。
    - 始まり: `agent.status` の `activity_code` が `idle`・`online`・空・終わりの状態以外
      (`working`・`thinking`・`researching` など。知らないコードも作業中とみなす。上流の SDK と同じ)、
@@ -594,6 +626,7 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 | `LOG_LEVEL` | | `INFO` | ログの水準 |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 設定すると、受けた生イベントをこのファイルに JSONL で追記する (13 章の調査用) |
 | `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` | 投稿も返答もこの時間ないスレッドの購読を閉じる (9.4)。小数も書ける。`0` なら閉じない |
+| `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` なら、確定後に直された返答を Discord の編集で反映する (9.2 の 7)。13 章の 9 を実機で確かめるまで既定は `false` |
 
 △ の 3 つは少なくとも 1 つが要る。2 つのリストがどちらも空で、`BRIDGE_ALLOW_EVERYONE` も
 `true` でなければ、設定の誤りとして起動しない (終了コード 2)。誰でも通すことは明示したときだけ許す。
@@ -640,8 +673,12 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
 7. 存在しないサイドチャットを購読したときに、サービスが返すもの (9.2 の 2 であきらめる根拠。
    偽サーバは `Muse chat subscription failed` を返す)
 8. 使われない購読を閉じた後 (9.4) に Muse が送った返答が、開き直したときの再生で届くか (3 と同じ確認)
-9. `agent.status` / `task.status` がサイドチャットの購読に届くか、その `activity_code` / `status` の実際の値と順序
-   (入力中が返答の確定や `task.status` の終わりで止まるか。9.2 の 7)
+9. 確定後に本文が直されることがあるか。あるなら、どのイベントで届くか。`delta.message_done` の
+   本文と後の `message.assistant` 行の本文が、直していないのに食い違うことはあるか
+   (あると、返答のたびに編集が 1 回走る。9.2 の 7)。確かめるまで `BRIDGE_EDIT_CORRECTIONS` は
+   既定で `false` にし、訂正を見つけた INFO のログの数で頻度を見る
+10. `agent.status` / `task.status` がサイドチャットの購読に届くか、その `activity_code` / `status` の実際の値と順序
+    (入力中が返答の確定や `task.status` の終わりで止まるか。9.2 の 8)
 
 調べるために、受けた生イベントを JSONL に書き出すデバッグ用の設定 (`BRIDGE_RECORD_EVENTS_PATH`) を
 用意する。1 行は `{"ts": 受けた時刻, "session_id": 購読したサイドチャット, "event": 生のイベント}`。
@@ -668,8 +705,7 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
 - Bot が止まっていた間の Discord の投稿の取り込み (起動時にスレッドの履歴を読む)
 - Bot が止まっていた間のスレッドのアーカイブ・削除の反映 (起動時に対応表とスレッドの状態を突き合わせる)
 - 画像の添付を `image` で送る → #14 で足した (9.1、9.3)
-- ~~Muse が考えている間、Discord に「入力中」を出す (`agent.status`)~~ → #15 で実装した (9.2 の 7)
-- 確定後に本文が直されたときの、Discord のメッセージの編集
+- ~~Muse が考えている間、Discord に「入力中」を出す (`agent.status`)~~ → #15 で実装した (9.2 の 8)
 - Muse アプリから人が打ったメッセージの Discord への転送 (確認の ID でエコーを除く)
 - Webhook を使い、Muse の名前 (`muse_name`) で投稿する
 - Docker での常駐

@@ -10,6 +10,8 @@ to fail or to hold posts back::
     port.script_typing(DiscordError("403", permanent=True))  # next typing trigger raises
     port.attachments[url] = b"..."                     # what read_attachment returns
     await port.wait_posts(2)                           # at least 2 chunks posted
+    port.gone.add(message_id)                          # deleted by a moderator: edits miss it
+    port.shown[message_id]                             # what a posted message shows now
 
 IDs are small fake numbers.
 """
@@ -40,6 +42,10 @@ class FakeDiscordPort:
         self.posts: list[Post] = []
         self.reactions: list[tuple[int, int, str]] = []
         self.fetches: list[int] = []
+        self.edits: list[tuple[int, int, str]] = []  # (thread_id, message_id, content)
+        self.deletes: list[int] = []
+        self.shown: dict[int, str] = {}  # message ID -> what it shows, after edits and deletes
+        self.gone: set[int] = set()  # messages someone else deleted
         # read_attachment serves these by URL (an exception is raised instead);
         # an unknown URL is a 404.
         self.attachments: dict[str, bytes | BaseException] = {}
@@ -47,6 +53,8 @@ class FakeDiscordPort:
         self.nonces: list[str] = []  # of every post attempt, failed ones included
         self._post_script: deque[BaseException] = deque()
         self._fetch_script: deque[BaseException] = deque()
+        self._edit_script: deque[BaseException] = deque()
+        self._delete_script: deque[BaseException] = deque()
         self._released = asyncio.Event()
         self._released.set()
         self._ids = itertools.count(70000)
@@ -66,6 +74,12 @@ class FakeDiscordPort:
 
     def script_typing(self, *errors: BaseException) -> None:
         self._typing_script.extend(errors)
+
+    def script_edit(self, *errors: BaseException) -> None:
+        self._edit_script.extend(errors)
+
+    def script_delete(self, *errors: BaseException) -> None:
+        self._delete_script.extend(errors)
 
     def hold_posts(self) -> None:
         self._released.clear()
@@ -93,8 +107,26 @@ class FakeDiscordPort:
             raise self._post_script.popleft()
         message_id = next(self._ids)
         self.posts.append(Post(thread_id, content, message_id, nonce))
+        self.shown[message_id] = content
         await self._notify()
         return message_id
+
+    async def edit_message(self, thread_id: int, message_id: int, content: str) -> bool:
+        if self._edit_script:
+            raise self._edit_script.popleft()
+        if message_id in self.gone or message_id not in self.shown:
+            return False
+        self.edits.append((thread_id, message_id, content))
+        self.shown[message_id] = content
+        await self._notify()
+        return True
+
+    async def delete_message(self, thread_id: int, message_id: int) -> None:
+        if self._delete_script:
+            raise self._delete_script.popleft()
+        self.deletes.append(message_id)
+        self.shown.pop(message_id, None)
+        await self._notify()
 
     async def add_reaction(self, thread_id: int, message_id: int, emoji: str) -> None:
         self.reactions.append((thread_id, message_id, emoji))
@@ -120,6 +152,10 @@ class FakeDiscordPort:
     async def wait_posts(self, count: int = 1, *, within_s: float = 2.0) -> list[Post]:
         await self._wait_for(lambda: len(self.posts) >= count, within_s)
         return self.posts
+
+    async def wait_edits(self, count: int = 1, *, within_s: float = 2.0) -> list[Any]:
+        await self._wait_for(lambda: len(self.edits) >= count, within_s)
+        return self.edits
 
     async def wait_reactions(self, count: int = 1, *, within_s: float = 2.0) -> list[Any]:
         await self._wait_for(lambda: len(self.reactions) >= count, within_s)
