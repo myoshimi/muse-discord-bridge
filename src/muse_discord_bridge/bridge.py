@@ -12,7 +12,8 @@ import logging
 import os
 import random as _random
 from collections import deque
-from collections.abc import Awaitable, Callable, Hashable
+from collections.abc import AsyncIterator, Awaitable, Callable, Hashable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -28,12 +29,13 @@ from muse_discord_bridge.discord_io.formatting import (
 from muse_discord_bridge.discord_io.images import load_image
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import (
-    MuseClient,
+    ImagePayload,
     MuseError,
     MuseNotSent,
     MuseRejected,
     MuseSendUnknown,
     MuseSubscriptionError,
+    SendAck,
 )
 from muse_discord_bridge.muse.events import (
     AssistantCorrection,
@@ -42,7 +44,12 @@ from muse_discord_bridge.muse.events import (
     UserMessage,
     comparable_text,
 )
-from muse_discord_bridge.store import OutboundRecord, Store, text_sha256
+from muse_discord_bridge.store import (
+    InboundRecord,
+    OutboundRecord,
+    ThreadMapping,
+    text_sha256,
+)
 from muse_discord_bridge.typing_indicator import TypingIndicator
 
 log = logging.getLogger(__name__)
@@ -116,6 +123,69 @@ class DiscordPort(Protocol):
         """Delete a message the bot posted; one that no longer exists counts as deleted.
 
         Raises :class:`DiscordError` when the delete failed."""
+
+
+class MusePort(Protocol):
+    """What the bridge needs from Muse: the ``MuseClient`` members it calls (``send`` and
+    ``subscribe``; ``muse_name`` is not among them)."""
+
+    async def send(
+        self, message: str, session_id: str | None = None, *, image: ImagePayload | None = None
+    ) -> SendAck:
+        """Post to the side chat ``session_id``.
+
+        Raises :class:`MuseNotSent` (safe to retry), :class:`MuseRejected` (don't retry) or
+        :class:`MuseSendUnknown` (may have been delivered; don't resend)."""
+
+    def subscribe(
+        self, session_id: str | None = None
+    ) -> AbstractAsyncContextManager[AsyncIterator[dict[str, Any]]]:
+        """Follow the side chat: ``async with`` it, then ``async for`` each chat event.
+
+        Entering and iterating raise :class:`MuseSubscriptionError`; opening may replay
+        earlier events."""
+
+
+class StorePort(Protocol):
+    """What the bridge needs from its state store: exactly the :class:`Store` methods it
+    calls, and synchronous (the SQLite ones return at once). The rules of each method are
+    documented on :class:`Store`."""
+
+    def ensure_thread(
+        self, *, thread_id: int, forum_channel_id: int, guild_id: int, title: str
+    ) -> ThreadMapping: ...
+    def get_thread(self, thread_id: int) -> ThreadMapping | None: ...
+    def get_thread_by_session(self, session_id: str) -> ThreadMapping | None: ...
+    def subscribable_threads(
+        self, *, idle_after: timedelta | None = None
+    ) -> list[ThreadMapping]: ...
+    def is_subscribable(self, thread_id: int, *, idle_after: timedelta | None = None) -> bool: ...
+    def has_sent_inbound(self, thread_id: int) -> bool: ...
+    def is_own_muse_message(self, session_id: str, muse_message_id: str) -> bool: ...
+    def has_unidentified_send(self, session_id: str, *, within: timedelta = ...) -> bool: ...
+    def set_thread_status(self, thread_id: int, status: str) -> None: ...
+    def accept_inbound(self, message_id: int, thread_id: int) -> bool: ...
+    def mark_inbound_sending(self, message_id: int) -> int: ...
+    def mark_inbound_sent(self, message_id: int, muse_message_id: str | None) -> None: ...
+    def mark_inbound_retry(self, message_id: int, error: str) -> None: ...
+    def mark_inbound_failed(self, message_id: int, error: str) -> None: ...
+    def mark_inbound_unknown(self, message_id: int, error: str) -> None: ...
+    def recover_interrupted(self) -> list[InboundRecord]: ...
+    def pending_inbound(self) -> list[InboundRecord]: ...
+    def accept_outbound(
+        self, muse_message_id: str, session_id: str, body: str
+    ) -> OutboundRecord | None: ...
+    def get_outbound(self, muse_message_id: str) -> OutboundRecord | None: ...
+    def record_outbound_chunk(self, muse_message_id: str, discord_message_id: int) -> None: ...
+    def mark_outbound_posted(
+        self, muse_message_id: str, discord_message_ids: list[int] | None = None
+    ) -> None: ...
+    def record_outbound_edit(
+        self, muse_message_id: str, discord_message_ids: list[int], digest: str | None
+    ) -> None: ...
+    def mark_outbound_retry(self, muse_message_id: str, error: str) -> int: ...
+    def mark_outbound_failed(self, muse_message_id: str, error: str) -> None: ...
+    def pending_outbound(self) -> list[OutboundRecord]: ...
 
 
 @dataclass(frozen=True)
@@ -200,8 +270,8 @@ class _SerialQueues:
 class Bridge:
     def __init__(
         self,
-        store: Store,
-        muse: MuseClient,
+        store: StorePort,
+        muse: MusePort,
         discord: DiscordPort,
         *,
         send_max_attempts: int = 5,
@@ -735,7 +805,7 @@ class Bridge:
         Posting an echo would repeat every Discord post in its thread, so any doubt means
         not posting (logged at DEBUG): the row's id is one a send was acknowledged with, or
         its text is one sent lately, or some send to the chat has no known id (see
-        :meth:`Store.has_unidentified_send`). A person's message is then queued like a
+        :meth:`StorePort.has_unidentified_send`). A person's message is then queued like a
         reply, under the key ``user:<message id>`` of ``outbound_messages``, so the same
         worker keeps the order and a replay of the subscription is dropped by the store.
         """

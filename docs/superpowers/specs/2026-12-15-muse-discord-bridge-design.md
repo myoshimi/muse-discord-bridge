@@ -217,7 +217,7 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
 │   ├── config.py             # 環境変数から Settings を作る
 │   ├── logging_setup.py      # JSON 1 行のログ
 │   ├── store.py              # SQLite (スキーマとマイグレーション、リポジトリ)
-│   ├── bridge.py             # 送信キュー、購読の管理、返答の組立と投稿
+│   ├── bridge.py             # 送信キュー、購読の管理、返答の組立と投稿。DiscordPort・MusePort・StorePort もここ
 │   ├── typing_indicator.py   # Muse の作業中の判定と、Discord の入力中の出し直し (9.2 の 8)
 │   ├── discord_io/
 │   │   ├── __init__.py
@@ -770,7 +770,10 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
   送信への応答、購読のイベント列、エラー、途中切断を台本で指定できるようにする
 - Discord 側は、判定・変換・分割を純粋関数にしてテストする。`bridge` は `DiscordPort` という
   小さな Protocol (`fetch_message`・`post` (nonce 付き)・`add_reaction`・`read_attachment`・`typing`) 越しに Discord を使うので、偽物を
-  差し込める。discord.py での実装 (`discord_io/bot.py` の `DiscordClientPort`) は別にテストする
+  差し込める。同じく `MusePort` (`send`・`subscribe`) と `StorePort` (`Bridge` が呼ぶ `Store` のメソッドだけ。
+  同期のまま) にも依存し、具体クラスの `MuseClient`・`Store` は `app.py` だけが作る (#36)。
+  Protocol を `bridge.py` に置くのは、`DiscordPort` と同じ場所で、型を import するだけで循環しないため。
+  具体クラスが満たすことは `tests/test_bridge.py` が確かめる。discord.py での実装 (`discord_io/bot.py` の `DiscordClientPort`) は別にテストする
 - バックオフや停止の待ち時間、使われない購読を探す間隔は `Timing` で差し替え、テストでは数ミリ秒にする。
   使われない購読の判定は `Store` の時計を差し替えて進める。入力中の出し直しは
   時計と `sleep` を `ManualClock` に差し替え、実時間を待たずに確かめる
