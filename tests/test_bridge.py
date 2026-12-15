@@ -716,6 +716,22 @@ async def test_raw_events_are_appended_to_the_record_file(fake, store, port, tmp
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
 
 
+async def test_an_existing_record_file_is_made_private(fake, store, port, tmp_path):
+    path = tmp_path / "events.jsonl"
+    path.write_text("")
+    path.chmod(0o644)
+    bridge = make_bridge(fake, store, port, record_events_path=path)
+    await bridge.start()
+    try:
+        sub, _ = await subscribed(fake, store, bridge)
+        await sub.push({"type": "event", "event": "agent.status", "payload": {}})
+        await wait_until(lambda: path.read_text() != "")
+    finally:
+        await bridge.stop()
+
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
 # --- stopping -----------------------------------------------------------------------------
 
 

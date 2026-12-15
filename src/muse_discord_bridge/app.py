@@ -2,7 +2,7 @@
 
 Exit status: 0 after SIGTERM / SIGINT; 2 when Discord refuses the settings (the token,
 or the Message Content Intent is not enabled), which restarting cannot fix; 1 for any
-other failure.
+other failure, including a bridge startup that failed.
 """
 
 from __future__ import annotations
@@ -46,9 +46,20 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
     muse = MuseClient(settings.musegadget_socket, ack_timeout_s=settings.muse_ack_timeout_s)
     bridge: Bridge | None = None
 
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    startup_failed = False
+
     async def on_first_ready() -> None:
+        nonlocal startup_failed
         assert bridge is not None
-        await bridge.start()
+        try:
+            await bridge.start()
+        except Exception:
+            # discord.py would log this and go on, leaving a bridge that relays nothing.
+            log.exception("the bridge could not start")
+            startup_failed = True
+            stop.set()
 
     bot = bot_factory(
         forum_channel_id=settings.discord_forum_channel_id,
@@ -64,8 +75,6 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         record_events_path=settings.record_events_path,
     )
 
-    loop = asyncio.get_running_loop()
-    stop = asyncio.Event()
     signals = (signal.SIGTERM, signal.SIGINT)
     for signum in signals:
         loop.add_signal_handler(signum, stop.set)
@@ -73,7 +82,9 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
     stop_task = asyncio.create_task(stop.wait())
     try:
         await asyncio.wait({discord_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
-        if stop.is_set():
+        if startup_failed:
+            code = EXIT_FAILURE
+        elif stop.is_set():
             log.info("stopping on a signal")
             code = EXIT_OK
         else:

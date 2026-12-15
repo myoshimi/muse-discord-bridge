@@ -466,6 +466,7 @@ class Bridge:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 # The events hold conversation text: readable by this account only.
                 fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
+                os.fchmod(fd, 0o600)  # also when the file was there already
                 self._record_file = os.fdopen(fd, "a", encoding="utf-8")
             self._record_file.write(line + "\n")
             self._record_file.flush()

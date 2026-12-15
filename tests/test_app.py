@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import signal
@@ -41,7 +42,9 @@ class FakeBot:
         assert token == TOKEN
         if FakeBot.start_error is not None:
             raise FakeBot.start_error
-        await self.kwargs["on_first_ready"]()
+        # discord.py hands an event handler's exception to on_error and goes on.
+        with contextlib.suppress(Exception):
+            await self.kwargs["on_first_ready"]()
         if FakeBot.post_on_ready is not None:
             self.kwargs["on_forum_message"](FakeBot.post_on_ready)
         self.ready.set()
@@ -141,3 +144,15 @@ async def test_sigterm_stops_cleanly_with_exit_0(settings, fake):
 async def _until(predicate: Any) -> None:
     while not predicate():  # noqa: ASYNC110 - polls a plain list
         await asyncio.sleep(0.005)
+
+
+async def test_a_failed_startup_stops_the_app_with_exit_1(settings, monkeypatch):
+    # Running on without subscriptions would look healthy but relay nothing; exit so that
+    # systemd restarts the service.
+    async def broken_start(self) -> None:
+        raise RuntimeError("startup broke")
+
+    monkeypatch.setattr(app.Bridge, "start", broken_start)
+
+    assert await asyncio.wait_for(app.run(settings, bot_factory=FakeBot), 5) == 1
+    assert FakeBot.instances[0].closed.is_set()
