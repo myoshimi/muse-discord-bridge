@@ -7,6 +7,7 @@ leak into the logs.
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from pathlib import Path
 
 DEFAULT_MUSEGADGET_SOCKET = Path("/run/musegadget/musegadget.sock")
 DEFAULT_DB_PATH = Path("data/bridge.sqlite3")
+DEFAULT_SUBSCRIPTION_IDLE_HOURS = 168.0  # 7 days
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 _TRUE = frozenset({"true", "1", "yes"})
 _FALSE = frozenset({"false", "0", "no"})
@@ -40,6 +42,8 @@ class Settings:
     muse_ack_timeout_s: float = 65.0
     log_level: str = "INFO"
     record_events_path: Path | None = None
+    # Close the subscription of a thread with no posts or replies for this long; 0: never.
+    subscription_idle_hours: float = DEFAULT_SUBSCRIPTION_IDLE_HOURS
     # Who may reach Muse (design 11). The defaults allow nobody; load_settings
     # refuses to start unless at least one of them is set.
     allowed_user_ids: frozenset[int] = frozenset()
@@ -58,6 +62,7 @@ class Settings:
             f"send_max_attempts={self.send_max_attempts}, "
             f"muse_ack_timeout_s={self.muse_ack_timeout_s}, log_level={self.log_level!r}, "
             f"record_events_path={self.record_events_path and str(self.record_events_path)!r}, "
+            f"subscription_idle_hours={self.subscription_idle_hours}, "
             f"allowed_user_ids={sorted(self.allowed_user_ids)}, "
             f"allowed_role_ids={sorted(self.allowed_role_ids)}, "
             f"allow_everyone={self.allow_everyone}, "
@@ -90,6 +95,13 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     )
     ack_timeout = _positive_float(
         text("MUSE_ACK_TIMEOUT_S"), "MUSE_ACK_TIMEOUT_S", problems, default=65.0
+    )
+
+    idle_hours = _non_negative_float(
+        text("BRIDGE_SUBSCRIPTION_IDLE_HOURS"),
+        "BRIDGE_SUBSCRIPTION_IDLE_HOURS",
+        problems,
+        default=DEFAULT_SUBSCRIPTION_IDLE_HOURS,
     )
 
     log_level = (text("LOG_LEVEL") or "INFO").upper()
@@ -131,6 +143,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         muse_ack_timeout_s=ack_timeout or 65.0,
         log_level=log_level,
         record_events_path=Path(record_events_path) if record_events_path else None,
+        subscription_idle_hours=idle_hours,
         allowed_user_ids=allowed_user_ids,
         allowed_role_ids=allowed_role_ids,
         allow_everyone=allow_everyone,
@@ -185,6 +198,21 @@ def _positive_float(raw: str | None, name: str, problems: list[str], *, default:
         return default
     if not value > 0 or value == float("inf"):
         problems.append(f"{name} must be a positive finite number")
+        return default
+    return value
+
+
+def _non_negative_float(
+    raw: str | None, name: str, problems: list[str], *, default: float
+) -> float:
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = -1.0
+    if not math.isfinite(value) or value < 0:
+        problems.append(f"{name} must be a finite number, 0 or more")
         return default
     return value
 

@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 # Each entry raises the schema by one version; entry ``i`` takes it from ``i`` to ``i + 1``.
@@ -220,20 +220,62 @@ class Store:
         )
         return [ThreadMapping(*row) for row in rows]
 
-    def subscribable_threads(self) -> list[ThreadMapping]:
+    def subscribable_threads(self, *, idle_after: timedelta | None = None) -> list[ThreadMapping]:
         """Active threads whose session the Muse may know: some message to it is ``sent`` or
         ``unknown``.
 
         A mapping is made before the first send, so a session whose sends all failed (or never
         happened) does not exist on the Muse side, and subscribing to it would fail forever.
+
+        With ``idle_after``, threads whose last activity is older than that are left out too.
+        The last activity is the latest change to a post or reply of the thread (taken, sent,
+        recorded, posted, failed): a post taken long ago but sent just now counts as now.
         """
+        condition, params = self._subscribable_condition(idle_after)
         rows = self._conn.execute(
-            f"SELECT {_THREAD_COLUMNS} FROM thread_map AS t WHERE status = 'active' "
-            "AND EXISTS (SELECT 1 FROM inbound_messages AS i "
-            "WHERE i.discord_thread_id = t.discord_thread_id AND i.state IN ('sent', 'unknown')) "
-            "ORDER BY discord_thread_id"
+            f"SELECT {_THREAD_COLUMNS} FROM thread_map AS t WHERE {condition} "
+            "ORDER BY discord_thread_id",
+            params,
         )
         return [ThreadMapping(*row) for row in rows]
+
+    def is_subscribable(self, thread_id: int, *, idle_after: timedelta | None = None) -> bool:
+        """Whether :meth:`subscribable_threads` would list the thread."""
+        condition, params = self._subscribable_condition(idle_after)
+        row = self._conn.execute(
+            f"SELECT 1 FROM thread_map AS t WHERE discord_thread_id = ? AND {condition}",
+            (thread_id, *params),
+        ).fetchone()
+        return row is not None
+
+    def has_sent_inbound(self, thread_id: int) -> bool:
+        """Whether the Muse acknowledged some message of the thread (``sent``): then its side
+        chat surely exists. An ``unknown`` one may not have created it."""
+        row = self._conn.execute(
+            "SELECT 1 FROM inbound_messages WHERE discord_thread_id = ? AND state = 'sent' LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        return row is not None
+
+    def _subscribable_condition(
+        self, idle_after: timedelta | None
+    ) -> tuple[str, tuple[object, ...]]:
+        condition = (
+            "t.status = 'active' AND EXISTS (SELECT 1 FROM inbound_messages AS i "
+            "WHERE i.discord_thread_id = t.discord_thread_id AND i.state IN ('sent', 'unknown'))"
+        )
+        if idle_after is None:
+            return condition, ()
+        # Timestamps share one format (UTC, milliseconds), so they compare as strings.
+        # The two-argument MAX is NULL if either side is, hence the COALESCE.
+        last_activity = (
+            "MAX(COALESCE((SELECT MAX(i.updated_at) FROM inbound_messages AS i "
+            "WHERE i.discord_thread_id = t.discord_thread_id), ''), "
+            "COALESCE((SELECT MAX(o.updated_at) FROM outbound_messages AS o "
+            "WHERE o.muse_session_id = t.muse_session_id), ''))"
+        )
+        cutoff = self._format(self._now() - idle_after)
+        return f"{condition} AND {last_activity} >= ?", (cutoff,)
 
     def set_thread_status(self, thread_id: int, status: str) -> None:
         """Set ``status`` to ``'active'`` or ``'archived'``.
@@ -514,7 +556,10 @@ class Store:
         self._conn.execute("COMMIT")
 
     def _timestamp(self) -> str:
-        moment = self._now()
+        return self._format(self._now())
+
+    @staticmethod
+    def _format(moment: datetime) -> str:
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=UTC)
         return moment.astimezone(UTC).isoformat(timespec="milliseconds")

@@ -176,6 +176,8 @@ async def bot(forum, received, monkeypatch) -> AsyncIterator[BridgeBot]:
         policy=AccessPolicy(user_ids=frozenset({USER_ID})),
         on_forum_message=received,
         on_first_ready=nothing,
+        on_thread_update=lambda thread_id, *, closed: None,
+        on_thread_delete=lambda thread_id: None,
     )
     client._connection.user = FakeMember(id=BOT_USER_ID, bot=True)
     monkeypatch.setattr(

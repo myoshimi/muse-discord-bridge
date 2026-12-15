@@ -70,6 +70,10 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         policy=AccessPolicy.from_settings(settings),
         on_forum_message=lambda msg: bridge.handle_message(msg),
         on_first_ready=on_first_ready,
+        on_thread_update=lambda thread_id, *, closed: bridge.handle_thread_update(
+            thread_id, closed=closed
+        ),
+        on_thread_delete=lambda thread_id: bridge.handle_thread_delete(thread_id),
     )
     bridge = Bridge(
         store,
@@ -77,6 +81,11 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         DiscordClientPort(bot),
         send_max_attempts=settings.send_max_attempts,
         record_events_path=settings.record_events_path,
+        subscription_idle=(
+            timedelta(hours=settings.subscription_idle_hours)
+            if settings.subscription_idle_hours > 0
+            else None
+        ),
     )
     # The cursors are read now, before Discord starts delivering posts (issue #13).
     backfill = Backfill(
