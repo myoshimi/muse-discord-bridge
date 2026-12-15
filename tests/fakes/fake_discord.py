@@ -1,0 +1,122 @@
+"""Lightweight stand-ins for the discord.py objects the bridge reads.
+
+Only the attributes the bridge touches are modelled. `FakeThread` subclasses
+`discord.Thread` so that production code can keep the real
+`isinstance(channel, discord.Thread)` check instead of duck typing on
+`parent_id`; every other fake is a plain object, because the bridge only reads
+attributes from them.
+
+IDs here are small, obviously fake numbers. Never put real Discord IDs in tests.
+"""
+
+from __future__ import annotations
+
+import itertools
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+import discord
+
+GUILD_ID = 10
+FORUM_CHANNEL_ID = 100
+OTHER_CHANNEL_ID = 200
+THREAD_ID = 1000
+BOT_USER_ID = 900
+USER_ID = 500
+CREATED_AT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+_message_ids = itertools.count(5000)
+
+
+@dataclass
+class FakeGuild:
+    id: int = GUILD_ID
+
+
+@dataclass
+class FakeMember:
+    """Stands in for discord.Member / discord.User."""
+
+    id: int = USER_ID
+    display_name: str = "Alice"
+    name: str = "alice"
+    bot: bool = False
+
+
+@dataclass
+class FakeAttachment:
+    filename: str = "photo.png"
+    url: str = "https://cdn.example.com/attachments/photo.png"
+    size: int = 1234
+    content_type: str | None = "image/png"
+
+
+@dataclass
+class FakeTextChannel:
+    """A channel that is not a thread (a text channel, a DM, ...)."""
+
+    id: int = OTHER_CHANNEL_ID
+    guild: FakeGuild = field(default_factory=FakeGuild)
+
+
+class FakeThread(discord.Thread):
+    """A forum (or text-channel) thread. Records what is sent to it."""
+
+    def __init__(
+        self,
+        *,
+        id: int = THREAD_ID,
+        name: str = "質問スレッド",
+        parent_id: int = FORUM_CHANNEL_ID,
+        guild: FakeGuild | None = None,
+    ) -> None:
+        # discord.Thread.__init__ needs a gateway payload and connection state;
+        # set the slots the bridge reads directly instead.
+        self.id = id
+        self.name = name
+        self.parent_id = parent_id
+        self.guild = guild if guild is not None else FakeGuild()  # type: ignore[assignment]
+        self.sent: list[tuple[str | None, dict[str, Any]]] = []
+
+    def __repr__(self) -> str:
+        return f"<FakeThread id={self.id} name={self.name!r} parent_id={self.parent_id}>"
+
+    async def send(self, content: str | None = None, **kwargs: Any) -> FakeMessage:  # type: ignore[override]
+        self.sent.append((content, kwargs))
+        return FakeMessage(
+            channel=self,
+            author=FakeMember(id=BOT_USER_ID, display_name="bridge", name="bridge", bot=True),
+            content=content or "",
+        )
+
+
+@dataclass
+class FakeMessage:
+    """Stands in for discord.Message.
+
+    `clean_content` defaults to `content`; set it explicitly to model mentions
+    that discord.py would render as `@name` / `#channel`.
+    """
+
+    channel: Any = field(default_factory=FakeThread)
+    author: FakeMember = field(default_factory=FakeMember)
+    content: str = "こんにちは"
+    clean_content: str | None = None
+    attachments: list[FakeAttachment] = field(default_factory=list)
+    type: discord.MessageType = discord.MessageType.default
+    webhook_id: int | None = None
+    created_at: datetime = CREATED_AT
+    id: int = field(default_factory=lambda: next(_message_ids))
+    reactions: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.clean_content is None:
+            self.clean_content = self.content
+
+    @property
+    def guild(self) -> FakeGuild | None:
+        return getattr(self.channel, "guild", None)
+
+    async def add_reaction(self, emoji: str) -> None:
+        self.reactions.append(emoji)
