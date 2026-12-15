@@ -1,0 +1,170 @@
+"""Integration tests of the bridge core: FakeMusegadget on a real Unix socket, a fake Discord."""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+from collections.abc import AsyncIterator, Callable, Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from muse_discord_bridge.bridge import Backoff, Bridge, Timing
+from muse_discord_bridge.discord_io.formatting import format_for_muse
+from muse_discord_bridge.discord_io.models import ForumMessage
+from muse_discord_bridge.muse.client import MuseClient
+from muse_discord_bridge.store import Store
+from tests.fakes.fake_musegadget import FakeMusegadget
+from tests.fakes.fake_port import FakeDiscordPort, Post
+
+GUILD_ID = 10
+FORUM_ID = 100
+THREAD_ID = 1000
+OTHER_THREAD_ID = 2000
+
+FAST = Timing(
+    send_retry=Backoff(0.001, 0.002),
+    resubscribe=Backoff(0.001, 0.002),
+    post_retry=Backoff(0.001, 0.002),
+    healthy_after_s=0.05,
+    post_max_attempts=3,
+    shutdown_grace_s=0.5,
+)
+
+_message_ids = itertools.count(5001)
+
+
+def forum_message(
+    thread_id: int = THREAD_ID,
+    *,
+    message_id: int | None = None,
+    content: str = "こんにちは",
+    title: str = "質問スレッド",
+    is_starter: bool = False,
+) -> ForumMessage:
+    return ForumMessage(
+        guild_id=GUILD_ID,
+        forum_channel_id=FORUM_ID,
+        thread_id=thread_id,
+        thread_title=title,
+        message_id=next(_message_ids) if message_id is None else message_id,
+        author_id=500,
+        author_name="Alice",
+        content=content,
+        attachments=(),
+        is_starter=is_starter,
+        created_at=datetime(2026, 1, 2, tzinfo=UTC),
+    )
+
+
+_seqs = itertools.count(1)
+
+
+def reply_event(session_id: str, message_id: str, text: str) -> dict[str, Any]:
+    """A final assistant row as the service streams it (design 3.3)."""
+    return {
+        "type": "event",
+        "event": "message.assistant",
+        "seq": next(_seqs),
+        "session_id": session_id,
+        "message_id": message_id,
+        "payload": {
+            "session_id": session_id,
+            "message_id": message_id,
+            "role": "assistant",
+            "display_text": text,
+        },
+    }
+
+
+async def wait_until(predicate: Callable[[], bool], within_s: float = 2.0) -> None:
+    async with asyncio.timeout(within_s):
+        while not predicate():
+            await asyncio.sleep(0.002)
+
+
+@pytest.fixture
+async def fake() -> AsyncIterator[FakeMusegadget]:
+    async with FakeMusegadget() as server:
+        yield server
+
+
+@pytest.fixture
+def db_path(tmp_path: Path) -> Path:
+    return tmp_path / "bridge.sqlite3"
+
+
+@pytest.fixture
+def store(db_path: Path) -> Iterator[Store]:
+    with Store(db_path) as s:
+        yield s
+
+
+@pytest.fixture
+def port() -> FakeDiscordPort:
+    return FakeDiscordPort()
+
+
+def make_bridge(
+    fake: FakeMusegadget, store: Store, port: FakeDiscordPort, **kwargs: Any
+) -> Bridge:
+    muse = MuseClient(fake.path, ack_timeout_s=0.5, connect_timeout_s=0.5, ready_timeout_s=0.5)
+    kwargs.setdefault("timing", FAST)
+    kwargs.setdefault("send_max_attempts", 3)
+    return Bridge(store, muse, port, **kwargs)
+
+
+@pytest.fixture
+async def bridge(fake, store, port) -> AsyncIterator[Bridge]:
+    b = make_bridge(fake, store, port)
+    await b.start()
+    yield b
+    await b.stop()
+
+
+def session_of(store: Store, thread_id: int = THREAD_ID) -> str:
+    mapping = store.get_thread(thread_id)
+    assert mapping is not None
+    return mapping.session_id
+
+
+# --- backoff --------------------------------------------------------------------------------
+
+
+def test_backoff_doubles_from_the_first_delay_up_to_the_cap_with_jitter():
+    backoff = Backoff(1.0, 30.0)
+    assert [backoff.delay(n, random=lambda: 0.999999) for n in (1, 2, 3, 6, 7)] == pytest.approx(
+        [1.0, 2.0, 4.0, 30.0, 30.0], rel=1e-5
+    )
+    # Jitter takes off up to half the delay.
+    assert backoff.delay(3, random=lambda: 0.0) == 2.0
+
+
+# --- Discord -> Muse -> Discord -----------------------------------------------------------
+
+
+async def test_a_new_thread_is_sent_then_subscribed_and_the_reply_posted_back(
+    fake, store, port, bridge
+):
+    msg = forum_message(is_starter=True)
+
+    assert bridge.handle_message(msg) is True
+
+    sent = await fake.wait_sent(1)
+    session = session_of(store)
+    assert sent == [{"message": format_for_muse(msg), "session_id": session}]
+    sub = await fake.wait_subscribed(session)
+    # A new side chat can only be subscribed to once a send to it went through.
+    assert [r.get("op") for r in fake.requests] == [None, "subscribe_chat"]
+    record = store.get_inbound(msg.message_id)
+    assert record is not None and record.state == "sent"
+    assert record.muse_message_id == "fake-msg-1"
+
+    await sub.push(reply_event(session, "a-1", "お返事です"))
+
+    posts = await port.wait_posts(1)
+    assert posts == [Post(THREAD_ID, "お返事です", posts[0].message_id)]
+    await wait_until(lambda: store.get_outbound("a-1").state == "posted")
+    assert store.get_outbound("a-1").discord_message_ids == [posts[0].message_id]
