@@ -7,6 +7,15 @@
 # musegadget runs on the host (not in a container); the bot reaches it through
 # the host's socket. Use rootful Docker: with rootless Docker or userns-remap,
 # the host GID given to group_add is not the socket's group inside the container.
+#
+# More than one bridge (one per Muse, each with its own musegadget, bot and
+# forum): give each its own compose project with its own env file, e.g.
+#   sudo docker compose --env-file b.env up -d --build
+# where b.env sets COMPOSE_PROJECT_NAME, MUSEGADGET_SOCKET_GID,
+# MUSEGADGET_SOCKET_DIR and BRIDGE_ENV_FILE for that Muse
+# (docs/research/2026-12-16-multi-muse.md). The project name also names the
+# container and prefixes the volume, so the bridges share neither. Unset, all
+# of them keep the single-bridge values below.
 
 name: muse-discord-bridge
 
@@ -16,12 +25,14 @@ services:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
     image: muse-discord-bridge:local
-    container_name: muse-discord-bridge
+    # The compose project's name: "muse-discord-bridge" unless -p or
+    # COMPOSE_PROJECT_NAME gives another.
+    container_name: ${COMPOSE_PROJECT_NAME:-muse-discord-bridge}
 
     # The settings and the bot token (see "設定" in README.md). Root-only
     # (0600); `docker compose` reads it, so run compose with sudo.
     env_file:
-      - /etc/muse-discord-bridge/env
+      - ${BRIDGE_ENV_FILE:-/etc/muse-discord-bridge/env}
     # These win over the env file: they describe the container, not the host.
     environment:
       BRIDGE_DB_PATH: /data/bridge.sqlite3
@@ -41,8 +52,10 @@ services:
       # Read-only still lets the bot connect to the socket. create_host_path:
       # after a reboot Docker may start the bot before musegadget; Docker then
       # makes the directory, and musegadget uses it when it starts.
+      # MUSEGADGET_SOCKET_DIR: another musegadget's RuntimeDirectory, for a
+      # second bridge; inside the container the path stays the same.
       - type: bind
-        source: /run/musegadget
+        source: ${MUSEGADGET_SOCKET_DIR:-/run/musegadget}
         target: /run/musegadget
         read_only: true
         bind:
