@@ -170,10 +170,13 @@ class DiscordClientPort:
             return Refused(reason=reason, author_id=message.author.id)
         return to_forum_message(message)
 
-    async def post(self, thread_id: int, content: str) -> int:
+    async def post(self, thread_id: int, content: str, *, nonce: str) -> int:
         try:
             thread = await self._thread(thread_id)
-            message = await thread.send(content, allowed_mentions=discord.AllowedMentions.none())
+            # With a nonce, discord.py asks Discord to enforce it (no duplicate on a retry).
+            message = await thread.send(
+                content, allowed_mentions=discord.AllowedMentions.none(), nonce=nonce
+            )
         except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
         return message.id

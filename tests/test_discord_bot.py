@@ -103,10 +103,11 @@ async def test_a_reply_the_bridge_posted_does_not_come_back(bot, recorder, monke
     monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
     port = DiscordClientPort(bot)
 
-    await port.post(THREAD_ID, "@everyone Muse の返答")
+    await port.post(THREAD_ID, "@everyone Muse の返答", nonce="n-1")
 
     content, kwargs = thread.sent[0]
     assert content == "@everyone Muse の返答"
+    assert kwargs["nonce"] == "n-1"
     mentions = kwargs["allowed_mentions"]
     assert (mentions.everyone, mentions.users, mentions.roles) == (False, False, False)
     posted = FakeMessage(
@@ -192,7 +193,7 @@ async def test_post_failures_are_classified(bot, monkeypatch, error, permanent):
     monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
 
     with pytest.raises(DiscordError) as caught:
-        await DiscordClientPort(bot).post(THREAD_ID, "x")
+        await DiscordClientPort(bot).post(THREAD_ID, "x", nonce="n")
     assert caught.value.permanent is permanent
 
 
@@ -205,7 +206,7 @@ async def test_posting_to_a_thread_that_is_gone_fails_for_good(bot, monkeypatch)
     monkeypatch.setattr(bot, "fetch_channel", fetch_channel)
 
     with pytest.raises(DiscordError) as caught:
-        await DiscordClientPort(bot).post(THREAD_ID, "x")
+        await DiscordClientPort(bot).post(THREAD_ID, "x", nonce="n")
     assert caught.value.permanent is True
 
 

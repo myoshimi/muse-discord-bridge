@@ -6,6 +6,7 @@ It knows Discord only through :class:`DiscordPort`, so tests drive it with fakes
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -64,8 +65,11 @@ class DiscordPort(Protocol):
 
         Raises :class:`DiscordError` when Discord cannot be asked."""
 
-    async def post(self, thread_id: int, content: str) -> int:
+    async def post(self, thread_id: int, content: str, *, nonce: str) -> int:
         """Post ``content`` to the thread with every mention disabled; the new message's ID.
+
+        ``nonce`` is enforced by Discord: a second post with the same nonce shortly after the
+        first is not created again, so a retry after a lost answer does not post twice.
 
         Raises :class:`DiscordError` when the post failed."""
 
@@ -96,6 +100,11 @@ class Timing:
     healthy_after_s: float = 60.0
     post_max_attempts: int = 5
     shutdown_grace_s: float = 10.0
+
+
+def chunk_nonce(muse_message_id: str, index: int) -> str:
+    """The Discord nonce of chunk ``index`` of a reply: the same on every try (25 chars max)."""
+    return hashlib.blake2b(f"{muse_message_id}:{index}".encode(), digest_size=12).hexdigest()
 
 
 class _SerialQueues:
@@ -481,13 +490,19 @@ class Bridge:
         fields = {"thread_id": thread_id, "session_id": record.session_id, "muse_message_id": key}
         while posted < len(chunks):
             try:
-                message_id = await self._discord.post(thread_id, chunks[posted])
-            except DiscordError as exc:
-                if exc.permanent:
+                message_id = await self._discord.post(
+                    thread_id, chunks[posted], nonce=chunk_nonce(key, posted)
+                )
+            except Exception as exc:
+                if isinstance(exc, DiscordError) and exc.permanent:
                     self._store.mark_outbound_failed(key, str(exc))
                     log.warning("discord refused the reply", extra={**fields, "state": "failed"})
                     return
-                failures = self._store.mark_outbound_retry(key, str(exc))
+                if not isinstance(exc, DiscordError):
+                    # A bug or an error the port did not classify: bounded retries all the same,
+                    # rather than leaving the reply pending until the next start.
+                    log.exception("posting the reply broke", extra=fields)
+                failures = self._store.mark_outbound_retry(key, repr(exc))
                 if failures >= self._timing.post_max_attempts:
                     self._store.mark_outbound_failed(key, str(exc))
                     log.warning(

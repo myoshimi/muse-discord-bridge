@@ -391,6 +391,37 @@ async def test_a_transient_discord_error_is_retried(fake, store, port, bridge):
     assert store.get_outbound("a-1").attempts == 1
 
 
+async def test_a_retried_chunk_carries_the_same_nonce_so_discord_posts_it_once(
+    fake, store, port, bridge
+):
+    # A post that timed out may have gone through; Discord drops a second message with the
+    # same nonce (enforce_nonce).
+    sub, session = await subscribed(fake, store, bridge)
+    port.script_post(DiscordError("503", permanent=False))
+    text = "\n\n".join(["あ" * 1500, "い" * 1500])
+
+    await sub.push(reply_event(session, "a-1", text))
+
+    posts = await port.wait_posts(2)
+    first_try, retry, second = port.nonces
+    assert first_try == retry == posts[0].nonce
+    assert second == posts[1].nonce != first_try
+    assert all(0 < len(n) <= 25 for n in port.nonces)
+
+
+async def test_an_unexpected_error_while_posting_is_retried_like_a_transient_one(
+    fake, store, port, bridge
+):
+    sub, session = await subscribed(fake, store, bridge)
+    port.script_post(RuntimeError("unexpected"))
+
+    await sub.push(reply_event(session, "a-1", "返答"))
+
+    await port.wait_posts(1)
+    await wait_until(lambda: outbound_state(store, "a-1") == "posted")
+    assert store.get_outbound("a-1").attempts == 1
+
+
 async def test_transient_discord_errors_give_up_at_the_limit(fake, store, port, bridge):
     sub, session = await subscribed(fake, store, bridge)
     port.script_post(*[DiscordError("503", permanent=False)] * FAST.post_max_attempts)

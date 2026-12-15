@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from muse_discord_bridge.discord_io.models import ForumMessage
@@ -28,6 +28,7 @@ class Post:
     thread_id: int
     content: str
     message_id: int
+    nonce: str = field(default="", compare=False)
 
 
 class FakeDiscordPort:
@@ -36,6 +37,7 @@ class FakeDiscordPort:
         self.posts: list[Post] = []
         self.reactions: list[tuple[int, int, str]] = []
         self.fetches: list[int] = []
+        self.nonces: list[str] = []  # of every post attempt, failed ones included
         self._post_script: deque[BaseException] = deque()
         self._fetch_script: deque[BaseException] = deque()
         self._released = asyncio.Event()
@@ -67,7 +69,8 @@ class FakeDiscordPort:
             raise self._fetch_script.popleft()
         return self.messages.get(message_id)
 
-    async def post(self, thread_id: int, content: str) -> int:
+    async def post(self, thread_id: int, content: str, *, nonce: str) -> int:
+        self.nonces.append(nonce)
         self.posting += 1
         await self._notify()
         try:
@@ -77,7 +80,7 @@ class FakeDiscordPort:
         if self._post_script:
             raise self._post_script.popleft()
         message_id = next(self._ids)
-        self.posts.append(Post(thread_id, content, message_id))
+        self.posts.append(Post(thread_id, content, message_id, nonce))
         await self._notify()
         return message_id
 
