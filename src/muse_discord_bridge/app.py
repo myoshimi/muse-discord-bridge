@@ -1,8 +1,9 @@
 """Assembles the bridge from its parts and runs it until it is told to stop.
 
 Exit status: 0 after SIGTERM / SIGINT; 2 when Discord refuses the settings (the token,
-or the Message Content Intent is not enabled), which restarting cannot fix; 1 for any
-other failure, including a bridge startup that failed.
+or the Message Content Intent is not enabled, or, when replies go through a webhook, the
+forum channel cannot be seen or Manage Webhooks is missing), which restarting cannot fix;
+1 for any other failure, including a bridge startup that failed.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from muse_discord_bridge.config import Settings
 from muse_discord_bridge.discord_io.access import AccessPolicy
 from muse_discord_bridge.discord_io.backfill import Backfill, ThreadStateSync
 from muse_discord_bridge.discord_io.bot import BridgeBot, DiscordClientPort
+from muse_discord_bridge.discord_io.webhook_poster import WebhookPort, WebhookSetupError
 from muse_discord_bridge.muse.client import MuseClient
 from muse_discord_bridge.store import Store, StoreError
 
@@ -47,21 +49,29 @@ async def run(settings: Settings, *, bot_factory: Callable[..., Any] = BridgeBot
 async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]) -> int:
     muse = MuseClient(settings.musegadget_socket, ack_timeout_s=settings.muse_ack_timeout_s)
     bridge: Bridge | None = None
+    webhook_port: WebhookPort | None = None
 
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     startup_failed = False
+    bad_settings = False
 
     async def on_first_ready() -> None:
-        nonlocal startup_failed
+        nonlocal startup_failed, bad_settings
         assert bridge is not None
         try:
+            if webhook_port is not None:
+                await webhook_port.prepare()
             # Before start: the posts read back are held, and start queues them in turn.
             # Threads closed or deleted while down first (#38): the read back then does not
             # reopen them, and start() does not subscribe to them.
             await thread_state.run()
             await backfill.run()
             await bridge.start()
+        except WebhookSetupError as exc:
+            log.error("replies cannot go through a webhook", extra={"hint": exc.hint})
+            bad_settings = True
+            stop.set()
         except Exception:
             # discord.py would log this and go on, leaving a bridge that relays nothing.
             log.exception("the bridge could not start")
@@ -78,10 +88,18 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         ),
         on_thread_delete=lambda thread_id: bridge.handle_thread_delete(thread_id),
     )
+    discord_port: DiscordClientPort | WebhookPort = DiscordClientPort(bot)
+    if settings.post_via_webhook:
+        discord_port = webhook_port = WebhookPort(
+            bot,
+            discord_port,
+            forum_channel_id=settings.discord_forum_channel_id,
+            muse_name=muse.muse_name,
+        )
     bridge = Bridge(
         store,
         muse,
-        DiscordClientPort(bot),
+        discord_port,
         send_max_attempts=settings.send_max_attempts,
         record_events_path=settings.record_events_path,
         subscription_idle=(
@@ -129,7 +147,9 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
     stop_task = asyncio.create_task(stop.wait())
     try:
         await asyncio.wait({discord_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
-        if startup_failed:
+        if bad_settings:
+            code = EXIT_BAD_SETTINGS
+        elif startup_failed:
             code = EXIT_FAILURE
         elif stop.is_set():
             log.info("stopping on a signal")

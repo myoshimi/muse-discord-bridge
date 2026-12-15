@@ -21,7 +21,9 @@ from muse_discord_bridge.config import Settings
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.logging_setup import JsonFormatter
 from muse_discord_bridge.store import Store
+from tests.fakes.fake_discord import BOT_USER_ID, FakeMember
 from tests.fakes.fake_musegadget import FakeMusegadget
+from tests.fakes.fake_webhook import WEBHOOK_TOKEN, FakeForum, http_error
 
 TOKEN = "token-that-must-never-be-logged"
 
@@ -267,6 +269,102 @@ async def test_the_idle_limit_reaches_the_bridge(settings, monkeypatch, hours, i
     await app.run(replace(settings, subscription_idle_hours=hours), bot_factory=FakeBot)
 
     assert seen["subscription_idle"] == idle
+
+
+# --- replies through a webhook (#19) -----------------------------------------------------
+
+
+class WebhookBot(FakeBot):
+    """A FakeBot whose forum channel (100) has the fake webhook API."""
+
+    forum = FakeForum()
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.user = FakeMember(id=BOT_USER_ID, bot=True)
+
+    def get_channel(self, channel_id: int) -> Any:
+        return WebhookBot.forum if channel_id == 100 else None
+
+
+@pytest.fixture
+def webhook_settings(settings: Settings) -> Settings:
+    WebhookBot.forum = FakeForum()
+    return replace(settings, post_via_webhook=True)
+
+
+def reply_event(session_id: str) -> dict[str, Any]:
+    return {
+        "type": "event",
+        "event": "message.assistant",
+        "seq": 1,
+        "session_id": session_id,
+        "message_id": "m-reply",
+        "payload": {
+            "session_id": session_id,
+            "message_id": "m-reply",
+            "role": "assistant",
+            "display_text": "返答",
+        },
+    }
+
+
+async def test_with_webhooks_on_replies_are_posted_under_the_muse_name(webhook_settings, fake):
+    fake.muse_name = "Mira"
+    FakeBot.post_on_ready = forum_post()
+    running = asyncio.create_task(app.run(webhook_settings, bot_factory=WebhookBot))
+    [sent] = await fake.wait_sent(1)
+    session_id = sent["session_id"]
+    await fake.wait_subscribed(session_id)
+
+    await fake.push_event(session_id, reply_event(session_id))
+    await asyncio.wait_for(_until(lambda: bool(WebhookBot.forum.created[0].sent)), 2)
+
+    [(content, kwargs)] = WebhookBot.forum.created[0].sent
+    assert (content, kwargs["username"], kwargs["thread"].id) == ("返答", "Mira", 1000)
+    os.kill(os.getpid(), signal.SIGTERM)
+    assert await asyncio.wait_for(running, 5) == 0
+
+
+async def test_with_webhooks_off_no_webhook_is_touched(settings):
+    WebhookBot.forum = FakeForum()
+    running = asyncio.create_task(app.run(settings, bot_factory=WebhookBot))
+    await asyncio.wait_for(_until(lambda: bool(FakeBot.instances)), 2)
+    await asyncio.wait_for(FakeBot.instances[0].ready.wait(), 2)
+
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert await asyncio.wait_for(running, 5) == 0
+    assert WebhookBot.forum.listed == 0
+
+
+async def test_without_manage_webhooks_the_app_exits_2_with_a_hint(webhook_settings, json_logs):
+    WebhookBot.forum.list_errors.append(http_error(discord.Forbidden, 403, 50013))
+
+    code = await asyncio.wait_for(app.run(webhook_settings, bot_factory=WebhookBot), 5)
+
+    assert code == 2
+    assert FakeBot.instances[0].closed.is_set()
+    hints = [getattr(r, "hint", "") for r in json_logs.records]
+    assert any("Manage Webhooks" in hint for hint in hints)
+    assert WEBHOOK_TOKEN not in json_logs.text
+
+
+async def test_a_forum_the_bot_cannot_see_exits_2_with_its_own_hint(
+    webhook_settings, json_logs, monkeypatch
+):
+    async def fetch_channel(self: Any, channel_id: int) -> Any:
+        raise http_error(discord.Forbidden, 403, 50001)
+
+    monkeypatch.setattr(WebhookBot, "get_channel", lambda self, channel_id: None)
+    monkeypatch.setattr(WebhookBot, "fetch_channel", fetch_channel, raising=False)
+
+    code = await asyncio.wait_for(app.run(webhook_settings, bot_factory=WebhookBot), 5)
+
+    assert code == 2
+    hints = [getattr(r, "hint", "") for r in json_logs.records]
+    assert any("DISCORD_FORUM_CHANNEL_ID" in hint for hint in hints)
+    assert not any("Manage Webhooks" in hint for hint in hints)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
