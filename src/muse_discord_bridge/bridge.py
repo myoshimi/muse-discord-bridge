@@ -30,6 +30,7 @@ from muse_discord_bridge.muse.client import (
 )
 from muse_discord_bridge.muse.events import AssistantReply, ReplyAssembler
 from muse_discord_bridge.store import OutboundRecord, Store, ThreadMapping
+from muse_discord_bridge.typing_indicator import TypingIndicator
 
 log = logging.getLogger(__name__)
 
@@ -153,6 +154,7 @@ class Bridge:
         send_max_attempts: int = 5,
         record_events_path: Path | None = None,
         timing: Timing | None = None,
+        typing_indicator: TypingIndicator | None = None,
     ) -> None:
         self._store = store
         self._muse = muse
@@ -169,6 +171,8 @@ class Bridge:
         # Posts taken before start(): recorded as pending, sent once start() recovered the
         # last run's rows (discord.py delivers messages before on_ready).
         self._held: dict[int, ForumMessage] = {}
+        # "typing…" in a thread while Muse works on its side chat (#15).
+        self._typing = typing_indicator or TypingIndicator(discord)
 
     async def start(self) -> None:
         """Pick up what the last run left (design 10). Runs once; later calls do nothing.
@@ -232,6 +236,7 @@ class Bridge:
         for task in subscriptions:
             task.cancel()
         await asyncio.gather(*subscriptions, return_exceptions=True)
+        await self._typing.close()
         workers = [*self._inbound.tasks, *self._outbound.tasks]
         if workers:
             _, unfinished = await asyncio.wait(workers, timeout=self._timing.shutdown_grace_s)
@@ -432,7 +437,9 @@ class Bridge:
                     assembler = ReplyAssembler(session_id)
                     async for event in events:
                         self._record(session_id, event)
+                        self._typing.observe(thread_id, session_id, event)
                         for reply in assembler.feed(event):
+                            self._typing.stop(session_id)
                             self._accept_reply(thread_id, reply)
             except MuseError as exc:
                 reason = str(exc)
@@ -441,6 +448,8 @@ class Bridge:
                 reason = type(exc).__name__
             else:
                 reason = "closed"
+            finally:
+                self._typing.stop(session_id)
             if opened_at is not None and loop.time() - opened_at >= self._timing.healthy_after_s:
                 failures = 0
             failures += 1

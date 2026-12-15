@@ -22,9 +22,11 @@ from muse_discord_bridge.discord_io.formatting import format_for_muse
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import MuseClient
 from muse_discord_bridge.store import Store
+from muse_discord_bridge.typing_indicator import TypingIndicator
 from tests.fakes.fake_musegadget import FakeMusegadget, NoReply, Reply, ack, fail
 from tests.fakes.fake_musegadget import SubscribeScript as FakeSubscribeScript
 from tests.fakes.fake_port import FakeDiscordPort, Post
+from tests.fakes.manual_clock import ManualClock
 
 GUILD_ID = 10
 FORUM_ID = 100
@@ -844,3 +846,95 @@ async def test_resubscribe_backoff_grows_and_resets_after_a_healthy_period(fake,
         assert backoff.attempts == [1, 2, 1]
     finally:
         await bridge.stop()
+
+
+# --- "typing…" while Muse works (#15) -------------------------------------------------------
+
+
+def working_event(session_id: str) -> dict[str, Any]:
+    return {
+        "type": "event",
+        "event": "agent.status",
+        "seq": next(_seqs),
+        "session_id": session_id,
+        "payload": {"session_id": session_id, "activity_code": "thinking"},
+    }
+
+
+@pytest.fixture
+def clock() -> ManualClock:
+    return ManualClock()
+
+
+@pytest.fixture
+async def typing_bridge(fake, store, port, clock) -> AsyncIterator[tuple[Bridge, TypingIndicator]]:
+    indicator = TypingIndicator(port, clock=clock, sleep=clock.sleep)
+    b = make_bridge(fake, store, port, typing_indicator=indicator)
+    await b.start()
+    yield b, indicator
+    await b.stop()
+
+
+async def test_typing_shows_while_muse_works_and_stops_with_the_final_reply(
+    fake, store, port, clock, typing_bridge
+):
+    bridge, indicator = typing_bridge
+    sub, session = await subscribed(fake, store, bridge)
+
+    await sub.push(working_event(session))
+    assert await port.wait_typings(1) == [THREAD_ID]
+    await clock.advance(8.0)
+    assert port.typings == [THREAD_ID, THREAD_ID]
+
+    await sub.push(reply_event(session, "a-1", "お返事です"))
+    await port.wait_posts(1)
+    assert not indicator.active
+    await clock.advance(8.0)
+    assert port.typings == [THREAD_ID, THREAD_ID]
+
+
+async def test_typing_stops_when_the_subscription_ends(fake, store, port, clock, typing_bridge):
+    bridge, indicator = typing_bridge
+    sub, session = await subscribed(fake, store, bridge)
+    await sub.push(working_event(session))
+    await port.wait_typings(1)
+
+    await sub.end()
+
+    await wait_until(lambda: not indicator.active)
+    await clock.advance(8.0)
+    assert port.typings == [THREAD_ID]
+
+
+async def test_stop_ends_typing(fake, store, port, clock, typing_bridge):
+    bridge, indicator = typing_bridge
+    sub, session = await subscribed(fake, store, bridge)
+    await sub.push(working_event(session))
+    await port.wait_typings(1)
+
+    await bridge.stop()
+
+    assert not indicator.active
+    assert clock.sleeping == 0
+
+
+async def test_a_stuck_typing_request_does_not_hold_up_the_reply(
+    fake, store, port, clock, typing_bridge
+):
+    bridge, indicator = typing_bridge
+    stuck = asyncio.Event()
+
+    async def typing(thread_id: int) -> None:
+        stuck.set()
+        await asyncio.Event().wait()
+
+    port.typing = typing  # type: ignore[method-assign]
+    sub, session = await subscribed(fake, store, bridge)
+
+    await sub.push(working_event(session))
+    await stuck.wait()
+    await sub.push(reply_event(session, "a-1", "お返事です"))
+
+    posts = await port.wait_posts(1)
+    assert [p.content for p in posts] == ["お返事です"]
+    assert not indicator.active
