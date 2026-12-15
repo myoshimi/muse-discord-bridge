@@ -50,6 +50,13 @@ services:
       # The SQLite database. Back it up (README.md): the thread <-> side chat
       # mapping exists nowhere else.
       - bridge-data:/data
+      # BRIDGE_BOT_AVATAR as a file: mount it read-only and set
+      # BRIDGE_BOT_AVATAR=/config/avatar.png in the env file. Never bake the
+      # image into the Docker image. The file must be readable by UID 10001.
+      # - type: bind
+      #   source: /etc/muse-discord-bridge/avatar.png
+      #   target: /config/avatar.png
+      #   read_only: true
 
     read_only: true
     tmpfs:
