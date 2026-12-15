@@ -15,6 +15,11 @@ from pathlib import Path
 DEFAULT_MUSEGADGET_SOCKET = Path("/run/musegadget/musegadget.sock")
 DEFAULT_DB_PATH = Path("data/bridge.sqlite3")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+_TRUE = frozenset({"true", "1", "yes"})
+_FALSE = frozenset({"false", "0", "no"})
+NO_ALLOWLIST = (
+    "set BRIDGE_ALLOWED_USER_IDS or BRIDGE_ALLOWED_ROLE_IDS, or BRIDGE_ALLOW_EVERYONE=true"
+)
 
 
 class ConfigError(ValueError):
@@ -35,6 +40,11 @@ class Settings:
     muse_ack_timeout_s: float = 65.0
     log_level: str = "INFO"
     record_events_path: Path | None = None
+    # Who may reach Muse (design 11). The defaults allow nobody; load_settings
+    # refuses to start unless at least one of them is set.
+    allowed_user_ids: frozenset[int] = frozenset()
+    allowed_role_ids: frozenset[int] = frozenset()
+    allow_everyone: bool = False
 
     def __repr__(self) -> str:
         # Keep the token out of reprs, tracebacks and debug logs.
@@ -44,7 +54,10 @@ class Settings:
             f"musegadget_socket={str(self.musegadget_socket)!r}, db_path={str(self.db_path)!r}, "
             f"send_max_attempts={self.send_max_attempts}, "
             f"muse_ack_timeout_s={self.muse_ack_timeout_s}, log_level={self.log_level!r}, "
-            f"record_events_path={self.record_events_path and str(self.record_events_path)!r})"
+            f"record_events_path={self.record_events_path and str(self.record_events_path)!r}, "
+            f"allowed_user_ids={sorted(self.allowed_user_ids)}, "
+            f"allowed_role_ids={sorted(self.allowed_role_ids)}, "
+            f"allow_everyone={self.allow_everyone})"
         )
 
 
@@ -82,9 +95,18 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     db_path = text("BRIDGE_DB_PATH")
     record_events_path = text("BRIDGE_RECORD_EVENTS_PATH")
 
+    allowed_user_ids = _id_set(text("BRIDGE_ALLOWED_USER_IDS"), "BRIDGE_ALLOWED_USER_IDS", problems)
+    allowed_role_ids = _id_set(text("BRIDGE_ALLOWED_ROLE_IDS"), "BRIDGE_ALLOWED_ROLE_IDS", problems)
+    allow_everyone = _flag(text("BRIDGE_ALLOW_EVERYONE"), "BRIDGE_ALLOW_EVERYONE", problems)
+    # Only when all three parsed (None = invalid, already reported above).
+    if allow_everyone is False and allowed_user_ids == frozenset() == allowed_role_ids:
+        problems.append(NO_ALLOWLIST)
+
     if problems:
         raise ConfigError(problems)
     assert token is not None and forum_channel_id is not None
+    assert allowed_user_ids is not None and allowed_role_ids is not None
+    assert allow_everyone is not None
     return Settings(
         discord_bot_token=token,
         discord_forum_channel_id=forum_channel_id,
@@ -94,6 +116,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         muse_ack_timeout_s=ack_timeout or 65.0,
         log_level=log_level,
         record_events_path=Path(record_events_path) if record_events_path else None,
+        allowed_user_ids=allowed_user_ids,
+        allowed_role_ids=allowed_role_ids,
+        allow_everyone=allow_everyone,
     )
 
 
@@ -132,3 +157,38 @@ def _positive_float(raw: str | None, name: str, problems: list[str], *, default:
         problems.append(f"{name} must be a positive finite number")
         return default
     return value
+
+
+def _id_set(raw: str | None, name: str, problems: list[str]) -> frozenset[int] | None:
+    """Parse a comma-separated list of Discord IDs. Blank items are ignored.
+
+    Returns None (and records a problem) if any item is not a positive integer.
+    """
+    if raw is None:
+        return frozenset()
+    ids: set[int] = set()
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            value = int(item)
+        except ValueError:
+            value = 0
+        if value <= 0:
+            problems.append(f"{name} must be a comma-separated list of positive integers")
+            return None
+        ids.add(value)
+    return frozenset(ids)
+
+
+def _flag(raw: str | None, name: str, problems: list[str]) -> bool | None:
+    if raw is None:
+        return False
+    value = raw.lower()
+    if value in _TRUE:
+        return True
+    if value in _FALSE:
+        return False
+    problems.append(f"{name} must be true or false")
+    return None
