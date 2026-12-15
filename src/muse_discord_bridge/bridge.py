@@ -346,6 +346,10 @@ class Bridge:
         # Downloaded now, as attachment URLs expire; before "sending", so that a download
         # cut short by a stop leaves the row pending. A failed download sends text only.
         image = await load_image(msg, self._discord.read_attachment)
+        if self._stopping.is_set():
+            # A send begun now could be cut off by the stop and taken for "unknown";
+            # the row is pending, and the next start reads the post again and sends it.
+            return
         fields = {
             "thread_id": msg.thread_id,
             "message_id": msg.message_id,
@@ -386,6 +390,15 @@ class Bridge:
                     return  # stopping: the row is pending and is sent after the restart
                 continue
             except MuseRejected as exc:
+                if image is not None:
+                    # Refused means not sent: the text alone cannot post the message twice.
+                    log.warning(
+                        "muse refused the message with its image; sending it without",
+                        extra={**fields, "attempt": attempt, "reason": str(exc)},
+                    )
+                    self._store.mark_inbound_retry(msg.message_id, str(exc))
+                    image = None
+                    continue
                 self._store.mark_inbound_failed(msg.message_id, str(exc))
                 log.warning(
                     "muse refused the message",

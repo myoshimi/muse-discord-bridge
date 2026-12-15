@@ -190,3 +190,61 @@ async def test_a_stop_during_the_download_leaves_the_post_pending(fake, store, p
     # Nothing went to Muse: the next start sends it, not "unknown" with a warning.
     assert store.get_inbound(msg.message_id).state == "pending"
     assert fake.sent == []
+
+
+async def test_a_send_refused_with_its_image_goes_again_as_text_only(
+    fake, store, port, bridge, caplog
+):
+    # Refused means not sent, so the text-only send cannot post the message twice.
+    fake.script_send(fail(status=400))
+    msg = replace(forum_message(), attachments=(png(),))
+    port.attachments[PNG_URL] = PNG
+
+    with caplog.at_level(logging.WARNING):
+        bridge.handle_message(msg)
+        sent = await fake.wait_sent(2)
+        await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+
+    assert sent[0]["image"] == sent_image(PNG)
+    assert sent[1] == {"message": format_for_muse(msg), "session_id": session_of(store)}
+    assert port.reactions == []
+    assert "cdn.example.com" not in caplog.text
+
+
+async def test_a_text_only_send_refused_after_the_image_was_refused_fails(
+    fake, store, port, bridge
+):
+    fake.script_send(fail(status=400), fail(status=400))
+    msg = replace(forum_message(), attachments=(png(),))
+    port.attachments[PNG_URL] = PNG
+
+    bridge.handle_message(msg)
+
+    await port.wait_reactions(1)
+    assert store.get_inbound(msg.message_id).state == "failed"
+    assert len(fake.sent) == 2
+
+
+async def test_a_download_that_ends_after_a_stop_began_sends_nothing(fake, store, port):
+    downloading, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(url: str) -> bytes:
+        downloading.set()
+        await release.wait()
+        return PNG
+
+    port.read_attachment = slow
+    bridge = make_bridge(fake, store, port)
+    await bridge.start()
+    msg = replace(forum_message(), attachments=(png(),))
+    bridge.handle_message(msg)
+    await asyncio.wait_for(downloading.wait(), 2)
+
+    stopping = asyncio.create_task(bridge.stop())
+    await asyncio.sleep(0.01)  # the stop has begun and waits for the worker
+    release.set()
+    await stopping
+
+    # A send started now could be cut off by the grace period and become "unknown".
+    assert store.get_inbound(msg.message_id).state == "pending"
+    assert fake.sent == []
