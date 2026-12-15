@@ -16,7 +16,7 @@ from muse_discord_bridge.discord_io.formatting import format_for_muse
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import MuseClient
 from muse_discord_bridge.store import Store
-from tests.fakes.fake_musegadget import FakeMusegadget
+from tests.fakes.fake_musegadget import FakeMusegadget, NoReply, fail
 from tests.fakes.fake_musegadget import SubscribeScript as FakeSubscribeScript
 from tests.fakes.fake_port import FakeDiscordPort, Post
 
@@ -243,3 +243,78 @@ async def test_user_messages_echoed_by_the_side_chat_are_not_posted(fake, store,
     await port.wait_posts(1)
     await asyncio.sleep(0.02)
     assert [p.content for p in port.posts] == ["返答"]
+
+
+# --- the retry table (design 10) ----------------------------------------------------------
+
+
+async def test_a_send_that_surely_did_not_go_is_retried_until_it_goes(fake, store, port, bridge):
+    fake.script_send(fail("not connected to the Muse"), fail(status=503))
+    msg = forum_message()
+
+    bridge.handle_message(msg)
+
+    await fake.wait_sent(3)
+    await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+    record = store.get_inbound(msg.message_id)
+    assert record.attempts == 3
+    assert port.reactions == []
+    await fake.wait_subscribed(session_of(store))
+
+
+async def test_retries_stop_at_the_limit_and_the_post_gets_a_warning(fake, store, port, bridge):
+    fake.script_send(*[fail("not connected to the Muse")] * 3)
+    msg = forum_message()
+
+    bridge.handle_message(msg)
+
+    reactions = await port.wait_reactions(1)
+    assert reactions == [(THREAD_ID, msg.message_id, "⚠️")]
+    record = store.get_inbound(msg.message_id)
+    assert (record.state, record.attempts) == ("failed", 3)
+    assert len(fake.sent) == 3
+    # Nothing reached the Muse, so the side chat does not exist: no subscription.
+    assert "subscribe_chat" not in [r.get("op") for r in fake.requests]
+
+
+async def test_a_rejected_send_fails_at_once_with_a_warning(fake, store, port, bridge):
+    fake.script_send(fail(status=400))
+    msg = forum_message()
+
+    bridge.handle_message(msg)
+
+    await port.wait_reactions(1)
+    record = store.get_inbound(msg.message_id)
+    assert (record.state, record.attempts) == ("failed", 1)
+    assert len(fake.sent) == 1
+
+
+async def test_a_send_that_may_have_gone_is_unknown_never_resent_and_warned(
+    fake, store, port, bridge
+):
+    fake.script_send(NoReply())  # the ack never comes: ack_timeout_s runs out
+    msg = forum_message()
+
+    bridge.handle_message(msg)
+
+    await port.wait_reactions(1)
+    assert store.get_inbound(msg.message_id).state == "unknown"
+    assert len(fake.sent) == 1
+    # It may have reached the Muse, so the side chat is followed.
+    fake.known_sessions.add(session_of(store))
+    await fake.wait_subscribed(session_of(store))
+
+
+async def test_a_failed_warning_reaction_does_not_stop_the_queue(fake, store, port, bridge):
+    async def broken(*args):
+        raise RuntimeError("discord is down")
+
+    port.add_reaction = broken
+    fake.script_send(fail(status=400))
+    first, second = forum_message(), forum_message()
+
+    bridge.handle_message(first)
+    bridge.handle_message(second)
+
+    await wait_until(lambda: store.get_inbound(second.message_id).state == "sent")
+    assert store.get_inbound(first.message_id).state == "failed"

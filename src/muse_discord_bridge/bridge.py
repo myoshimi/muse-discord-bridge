@@ -15,11 +15,19 @@ from typing import Protocol
 
 from muse_discord_bridge.discord_io.formatting import format_for_muse, split_for_discord
 from muse_discord_bridge.discord_io.models import ForumMessage
-from muse_discord_bridge.muse.client import MuseClient, MuseError
+from muse_discord_bridge.muse.client import (
+    MuseClient,
+    MuseError,
+    MuseNotSent,
+    MuseRejected,
+    MuseSendUnknown,
+)
 from muse_discord_bridge.muse.events import AssistantReply, ReplyAssembler
 from muse_discord_bridge.store import OutboundRecord, Store, ThreadMapping
 
 log = logging.getLogger(__name__)
+
+WARNING_EMOJI = "\N{WARNING SIGN}\N{VARIATION SELECTOR-16}"
 
 
 class DiscordPort(Protocol):
@@ -108,6 +116,7 @@ class Bridge:
         self._inbound = _SerialQueues()
         self._outbound = _SerialQueues()
         self._subscriptions: dict[str, asyncio.Task[None]] = {}
+        self._stopping = asyncio.Event()
 
     async def start(self) -> None:
         pass
@@ -139,12 +148,92 @@ class Bridge:
         return True
 
     async def _deliver(self, msg: ForumMessage) -> None:
+        """Send one post to its side chat, following the retry table of design 10."""
         mapping = self._store.get_thread(msg.thread_id)
         assert mapping is not None
-        self._store.mark_inbound_sending(msg.message_id)
-        ack = await self._muse.send(format_for_muse(msg), mapping.session_id)
-        self._store.mark_inbound_sent(msg.message_id, ack.message_id)
-        self._ensure_subscription(mapping)
+        text = format_for_muse(msg)
+        fields = {
+            "thread_id": msg.thread_id,
+            "message_id": msg.message_id,
+            "session_id": mapping.session_id,
+            "length": len(text),
+        }
+        while True:
+            attempt = self._store.mark_inbound_sending(msg.message_id)
+            # From here until the outcome is recorded the row says "sending". Anything other
+            # than a MuseError (a bug, or cancellation at shutdown) leaves it there, and the
+            # next start turns it into "unknown": the send may have gone out.
+            try:
+                ack = await self._muse.send(text, mapping.session_id)
+            except MuseNotSent as exc:
+                if attempt >= self._send_max_attempts:
+                    self._store.mark_inbound_failed(msg.message_id, str(exc))
+                    log.warning(
+                        "giving up sending to muse",
+                        extra={**fields, "attempt": attempt, "state": "failed"},
+                    )
+                    await self._warn(msg.thread_id, msg.message_id)
+                    return
+                self._store.mark_inbound_retry(msg.message_id, str(exc))
+                delay = self._timing.send_retry.delay(attempt)
+                log.info(
+                    "will send to muse again",
+                    extra={**fields, "attempt": attempt, "delay_s": round(delay, 3)},
+                )
+                if not await self._pause(delay):
+                    return  # stopping: the row is pending and is sent after the restart
+                continue
+            except MuseRejected as exc:
+                self._store.mark_inbound_failed(msg.message_id, str(exc))
+                log.warning(
+                    "muse refused the message",
+                    extra={**fields, "attempt": attempt, "state": "failed"},
+                )
+                await self._warn(msg.thread_id, msg.message_id)
+                return
+            except MuseSendUnknown as exc:
+                self._store.mark_inbound_unknown(msg.message_id, str(exc))
+                log.warning(
+                    "the send to muse may or may not have gone",
+                    extra={**fields, "attempt": attempt, "state": "unknown"},
+                )
+                # The side chat may exist now, so follow it like a sent one.
+                self._ensure_subscription(mapping)
+                await self._warn(msg.thread_id, msg.message_id)
+                return
+            self._store.mark_inbound_sent(msg.message_id, ack.message_id)
+            log.info(
+                "relayed to muse",
+                extra={
+                    **fields,
+                    "attempt": attempt,
+                    "state": "sent",
+                    "muse_message_id": ack.message_id,
+                },
+            )
+            self._ensure_subscription(mapping)
+            return
+
+    async def _warn(self, thread_id: int, message_id: int) -> None:
+        """Mark the original post with ⚠️ so its author sees it did not go (best effort)."""
+        try:
+            await self._discord.add_reaction(thread_id, message_id, WARNING_EMOJI)
+        except Exception as exc:
+            log.warning(
+                "could not add the warning reaction",
+                extra={"thread_id": thread_id, "message_id": message_id, "error": repr(exc)},
+            )
+
+    async def _pause(self, seconds: float) -> bool:
+        """Sleep, but wake up when the bridge stops. False if it is stopping."""
+        if self._stopping.is_set():
+            return False
+        try:
+            async with asyncio.timeout(seconds):
+                await self._stopping.wait()
+        except TimeoutError:
+            return True
+        return False
 
     # --- Muse -> Discord ------------------------------------------------------------------
 
@@ -190,7 +279,8 @@ class Bridge:
                     "reason": reason,
                 },
             )
-            await asyncio.sleep(delay)
+            if not await self._pause(delay):
+                return
 
     def _accept_reply(self, thread_id: int, reply: AssistantReply) -> None:
         record = self._store.accept_outbound(reply.message_id, reply.session_id, reply.text)
