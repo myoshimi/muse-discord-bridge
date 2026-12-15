@@ -97,6 +97,7 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         max_age=timedelta(hours=settings.backfill_max_age_hours),
         retry=Timing().send_retry,
         max_attempts=settings.send_max_attempts,
+        timeout_s=settings.backfill_timeout_s,
         stopping=stop,
     )
 

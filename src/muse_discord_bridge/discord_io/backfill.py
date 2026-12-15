@@ -89,6 +89,7 @@ class Backfill:
         max_age: timedelta,
         retry: Backoff,
         max_attempts: int,
+        timeout_s: float,
         stopping: asyncio.Event | None = None,
         now: Callable[[], datetime] = _utc_now,
     ) -> None:
@@ -100,6 +101,8 @@ class Backfill:
         self._max_age = max_age
         self._retry = retry
         self._max_attempts = max_attempts
+        self._timeout_s = timeout_s
+        self._threads_left: int | None = None  # known once the threads are listed
         self._stopping = stopping or asyncio.Event()
         self._now = now
         # Authors looked up during this run (each lookup is a request without the members
@@ -107,16 +110,28 @@ class Backfill:
         self._members: dict[int, Any] = {}
 
     async def run(self) -> None:
-        """Hand over the posts missed while down. Never raises: a failure here must not keep
-        the bridge from starting; it is logged instead."""
+        """Hand over the posts missed while down, within ``timeout_s``. Never raises: a
+        failure here must not keep the bridge from starting; it is logged instead.
+
+        The bridge waits for this before it starts, so it is cut short after ``timeout_s``
+        (rate limits and slow requests are waited out without bound otherwise). The posts
+        handed over by then stay; a thread's posts are handed over together, never in part.
+        """
         if self._max_messages == 0 or self._stopping.is_set():
             return
         try:
-            await self._run()
-        except _Stopping:
-            log.info("backfill stopped")
-        except Exception:
-            log.exception("backfill broke")
+            async with asyncio.timeout(self._timeout_s):
+                try:
+                    await self._run()
+                except _Stopping:
+                    log.info("backfill stopped")
+                except Exception:
+                    log.exception("backfill broke")
+        except TimeoutError:
+            log.warning(
+                "backfill took too long; the rest is left unread",
+                extra={"timeout_s": self._timeout_s, "threads_left": self._threads_left},
+            )
 
     async def _run(self) -> None:
         cutoff = self._now() - self._max_age
@@ -150,13 +165,15 @@ class Backfill:
                 candidates.append(thread)
 
         read = relayed = 0
-        for index, thread in enumerate(candidates):
+        self._threads_left = len(candidates)
+        for thread in candidates:
             if self._stopping.is_set():
                 raise _Stopping
             fields = {"thread_id": thread.id}
             try:
                 found = await self._retrying(lambda t=thread: self._read(t, cutoff), fields)
             except _GaveUp as exc:
+                self._threads_left -= 1
                 log.warning(
                     "could not read a thread back",
                     extra={**fields, "attempt": exc.attempt, "error": str(exc)},
@@ -164,11 +181,10 @@ class Backfill:
                 if exc.error.permanent:
                     continue
                 # Discord itself seems unreachable; the rest would wait out the same retries.
-                log.warning(
-                    "giving up the backfill",
-                    extra={"threads_left": len(candidates) - index - 1},
-                )
+                log.warning("giving up the backfill", extra={"threads_left": self._threads_left})
                 break
+            # No await from here to the next thread: a time-out never splits a thread's posts.
+            self._threads_left -= 1
             handed = sum(1 for post in found.posts if self._on_forum_message(post))
             log.info(
                 "read a thread back",

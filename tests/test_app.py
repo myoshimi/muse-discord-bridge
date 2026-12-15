@@ -223,6 +223,7 @@ async def test_posts_missed_while_down_are_read_back_before_the_bridge_starts(
         order.append("backfill")
         seen["cursors"] = self._cursors
         seen["max_messages"] = self._max_messages
+        seen["timeout_s"] = self._timeout_s
         seen["handed"] = self._on_forum_message(forum_message(4200))
 
     real_start = app.Bridge.start
@@ -241,7 +242,12 @@ async def test_posts_missed_while_down_are_read_back_before_the_bridge_starts(
 
     assert await asyncio.wait_for(running, 5) == 0
     assert order == ["backfill", "start"]
-    assert seen == {"cursors": {1000: 4000}, "max_messages": 50, "handed": True}
+    assert seen == {
+        "cursors": {1000: 4000},
+        "max_messages": 50,
+        "timeout_s": 90.0,
+        "handed": True,
+    }
 
 
 @pytest.mark.parametrize(

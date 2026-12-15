@@ -53,6 +53,7 @@ class Settings:
     # What startup reads back from the forum (issue #13). 0 posts turns it off.
     backfill_max_messages: int = 50
     backfill_max_age_hours: float = 24.0
+    backfill_timeout_s: float = 90.0  # startup waits for it; cut short after this
 
     def __repr__(self) -> str:
         # Keep the token out of reprs, tracebacks and debug logs.
@@ -68,7 +69,8 @@ class Settings:
             f"allowed_role_ids={sorted(self.allowed_role_ids)}, "
             f"allow_everyone={self.allow_everyone}, "
             f"backfill_max_messages={self.backfill_max_messages}, "
-            f"backfill_max_age_hours={self.backfill_max_age_hours})"
+            f"backfill_max_age_hours={self.backfill_max_age_hours}, "
+            f"backfill_timeout_s={self.backfill_timeout_s})"
         )
 
 
@@ -133,6 +135,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         problems.append(
             f"BRIDGE_BACKFILL_MAX_AGE_HOURS must be at most {BACKFILL_MAX_AGE_LIMIT_HOURS:g}"
         )
+    backfill_timeout_s = _positive_float(
+        text("BRIDGE_BACKFILL_TIMEOUT_S"), "BRIDGE_BACKFILL_TIMEOUT_S", problems, default=90.0
+    )
 
     if problems:
         raise ConfigError(problems)
@@ -154,6 +159,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         allow_everyone=allow_everyone,
         backfill_max_messages=backfill_max_messages,
         backfill_max_age_hours=backfill_max_age_hours,
+        backfill_timeout_s=backfill_timeout_s,
     )
 
 

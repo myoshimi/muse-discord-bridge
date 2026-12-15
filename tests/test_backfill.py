@@ -6,7 +6,7 @@ import asyncio
 import itertools
 import logging
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -15,11 +15,13 @@ from typing import Any
 import discord
 import pytest
 
-from muse_discord_bridge.bridge import Backoff
+from muse_discord_bridge.bridge import Backoff, Bridge, Timing
 from muse_discord_bridge.discord_io.access import AccessPolicy
 from muse_discord_bridge.discord_io.backfill import Backfill
 from muse_discord_bridge.discord_io.bot import BridgeBot
-from muse_discord_bridge.discord_io.models import ForumMessage
+from muse_discord_bridge.discord_io.models import ForumMessage, to_forum_message
+from muse_discord_bridge.muse.client import MuseClient
+from muse_discord_bridge.store import Store
 from tests.fakes.fake_discord import (
     BOT_USER_ID,
     FORUM_CHANNEL_ID,
@@ -31,6 +33,8 @@ from tests.fakes.fake_discord import (
     FakeRole,
     FakeThread,
 )
+from tests.fakes.fake_musegadget import FakeMusegadget
+from tests.fakes.fake_port import FakeDiscordPort
 
 NOW = datetime(2026, 1, 3, 12, tzinfo=UTC)
 SECRET_BODY = "本文はログに出さない"
@@ -60,6 +64,7 @@ class HistoryThread(FakeThread):
         self.archive_timestamp = created
         self.history_errors: deque[BaseException] = deque()
         self.history_reads = 0
+        self.hang: asyncio.Event | None = None  # reading waits until it is set
 
     def post(
         self, hours_ago: float, *, author: FakeMember | None = None, content: str = "こんにちは"
@@ -95,6 +100,8 @@ class HistoryThread(FakeThread):
         oldest_first: bool | None = None,
     ) -> AsyncIterator[FakeMessage]:
         self.history_reads += 1
+        if self.hang is not None:
+            await self.hang.wait()
         if self.history_errors:
             raise self.history_errors.popleft()
         messages = sorted(self.messages.values(), key=lambda m: m.id)
@@ -195,12 +202,15 @@ async def bot(forum, received, monkeypatch) -> AsyncIterator[BridgeBot]:
     await client.close()
 
 
-def make_backfill(bot: BridgeBot, received: Received, **kwargs: Any) -> Backfill:
+def make_backfill(
+    bot: BridgeBot, received: Callable[[ForumMessage], object], **kwargs: Any
+) -> Backfill:
     kwargs.setdefault("cursors", {})
     kwargs.setdefault("max_messages", 50)
     kwargs.setdefault("max_age", timedelta(hours=24))
     kwargs.setdefault("retry", Backoff(0.001, 0.002))
     kwargs.setdefault("max_attempts", 3)
+    kwargs.setdefault("timeout_s", 60.0)
     kwargs.setdefault("now", lambda: NOW)
     return Backfill(bot, forum_channel_id=FORUM_CHANNEL_ID, on_forum_message=received, **kwargs)
 
@@ -522,3 +532,64 @@ async def test_nothing_is_read_once_stopping(bot, forum, received):
     await make_backfill(bot, received, stopping=stopping).run()
 
     assert thread.history_reads == 0
+
+
+# --- the time limit ---------------------------------------------------------------------------
+
+
+async def test_a_backfill_that_takes_too_long_is_cut_short(bot, forum, received, caplog):
+    # Startup waits for the backfill, so it must not wait forever (rate limits, slow REST).
+    caplog.set_level(logging.INFO)
+    first = forum.add_thread(created=at(6))
+    starter = first.starter()
+    slow = forum.add_thread(created=at(5))
+    slow.starter()
+    slow.hang = asyncio.Event()
+    forum.add_thread(created=at(4)).starter()
+
+    await asyncio.wait_for(make_backfill(bot, received, timeout_s=0.05).run(), 2)
+
+    assert received.ids == [starter.id]
+    [warning] = warnings_of(caplog, "backfill took too long; the rest is left unread")
+    assert warning.threads_left == 2
+
+
+async def test_posts_handed_over_before_a_time_out_go_after_the_pending_ones(bot, forum, tmp_path):
+    # What was handed over stays held, and start() sends it after the last run's rows.
+    thread = forum.add_thread(created=at(10))
+    left_over = thread.post(9, content="前回の残り")
+    missed = thread.post(2, content="止まっていた間の投稿")
+    slow = forum.add_thread(created=at(5))
+    slow.starter()
+    slow.hang = asyncio.Event()
+    port = FakeDiscordPort()
+    port.messages[left_over.id] = to_forum_message(left_over)  # read again by start()
+    fast = Timing(send_retry=Backoff(0.001, 0.002), shutdown_grace_s=0.5)
+    async with FakeMusegadget() as fake:
+        with Store(tmp_path / "bridge.sqlite3") as store:
+            store.ensure_thread(
+                thread_id=thread.id,
+                forum_channel_id=FORUM_CHANNEL_ID,
+                guild_id=thread.guild.id,
+                title=thread.name,
+            )
+            store.accept_inbound(left_over.id, thread.id)
+            muse = MuseClient(
+                fake.path, ack_timeout_s=0.5, connect_timeout_s=0.5, ready_timeout_s=0.5
+            )
+            bridge = Bridge(store, muse, port, send_max_attempts=3, timing=fast)
+            backfill = make_backfill(
+                bot, bridge.handle_message, cursors=store.last_inbound_ids(), timeout_s=0.05
+            )
+
+            await backfill.run()
+            await bridge.start()
+            try:
+                sent = await fake.wait_sent(2)
+                assert [r["message"].rsplit("\n", 1)[-1] for r in sent] == [
+                    "前回の残り",
+                    "止まっていた間の投稿",
+                ]
+                assert store.get_inbound(missed.id) is not None
+            finally:
+                await bridge.stop()
