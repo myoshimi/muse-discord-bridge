@@ -72,8 +72,8 @@ def comparable_text(text: str) -> str:
     """``text`` as compared to tell a real correction from a difference in whitespace.
 
     Runs of spaces and tabs become one space, spaces at the start and end of each line
-    go, and runs of blank lines (and blank lines at either end) become one (none). Only for comparing: the
-    text relayed keeps its whitespace.
+    go, runs of blank lines become one, and blank lines at either end go. Only for
+    comparing: the text relayed keeps its whitespace.
     """
     lines = (_SPACE_RUNS.sub(" ", line).strip(" ") for line in text.split("\n"))
     return _BLANK_RUNS.sub("\n\n", "\n".join(lines)).strip("\n")
@@ -333,7 +333,7 @@ class ReplyAssembler:
         if digest == final.digest:
             return []
         final.digest = digest
-        log.debug(
+        log.info(
             "a reply already final was corrected",
             extra={"session_id": self._session_id, "muse_message_id": message_id},
         )

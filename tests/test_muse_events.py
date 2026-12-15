@@ -764,10 +764,14 @@ def test_a_long_correction_is_cut_with_a_note():
 def test_a_correction_is_logged_without_its_text(caplog):
     assembler = ReplyAssembler(SESSION)
     assert assembler.feed(final_row(display_text="first"))
-    with caplog.at_level(logging.DEBUG, logger="muse_discord_bridge.muse.events"):
+    with caplog.at_level(logging.INFO, logger="muse_discord_bridge.muse.events"):
         assert assembler.feed(final_row(display_text="直した本文"))
-    [record] = caplog.records
-    assert record.muse_message_id == "m1"
+    [record] = caplog.records  # at INFO, so how often it happens can be counted on a device
+    assert (record.levelno, record.session_id, record.muse_message_id) == (
+        logging.INFO,
+        SESSION,
+        "m1",
+    )
     assert "直した本文" not in record.getMessage()
 
 
