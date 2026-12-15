@@ -1,0 +1,296 @@
+"""The discord.py side: BridgeBot.on_message and the DiscordPort over a real discord.Client."""
+
+from __future__ import annotations
+
+import logging
+from types import SimpleNamespace
+from typing import Any
+
+import discord
+import pytest
+
+from muse_discord_bridge.bridge import DiscordError, Refused
+from muse_discord_bridge.discord_io.access import AccessPolicy
+from muse_discord_bridge.discord_io.bot import BridgeBot, DiscordClientPort
+from muse_discord_bridge.discord_io.models import ForumMessage
+from tests.fakes.fake_discord import (
+    BOT_USER_ID,
+    FORUM_CHANNEL_ID,
+    GUILD_ID,
+    ROLE_ID,
+    THREAD_ID,
+    USER_ID,
+    FakeMember,
+    FakeMessage,
+    FakeRole,
+    FakeThread,
+)
+
+SECRET_BODY = "本文は出さない"
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.messages: list[ForumMessage] = []
+        self.started = 0
+
+    def __call__(self, msg: ForumMessage) -> bool:
+        self.messages.append(msg)
+        return True
+
+    async def start(self) -> None:
+        self.started += 1
+
+
+@pytest.fixture
+def recorder() -> Recorder:
+    return Recorder()
+
+
+@pytest.fixture
+async def bot(recorder) -> Any:
+    client = BridgeBot(
+        forum_channel_id=FORUM_CHANNEL_ID,
+        policy=AccessPolicy(user_ids=frozenset({USER_ID})),
+        on_forum_message=recorder,
+        on_first_ready=recorder.start,
+    )
+    client._connection.user = FakeMember(id=BOT_USER_ID, bot=True)
+    yield client
+    await client.close()
+
+
+def http_error(cls: type[discord.HTTPException], status: int) -> discord.HTTPException:
+    return cls(SimpleNamespace(status=status, reason="reason"), "error")
+
+
+def test_the_bot_asks_for_the_intents_it_needs_and_disables_mentions(bot):
+    assert bot.intents.guilds and bot.intents.guild_messages and bot.intents.message_content
+    assert not bot.intents.members and not bot.intents.presences
+    mentions = bot.allowed_mentions
+    assert (mentions.everyone, mentions.users, mentions.roles, mentions.replied_user) == (
+        False,
+        False,
+        False,
+        False,
+    )
+
+
+async def test_a_users_post_in_the_forum_is_handed_to_the_bridge(bot, recorder):
+    message = FakeMessage(channel=FakeThread(), content=SECRET_BODY)
+
+    await bot.on_message(message)
+
+    assert [m.message_id for m in recorder.messages] == [message.id]
+    assert recorder.messages[0].thread_id == THREAD_ID
+    assert recorder.messages[0].content == SECRET_BODY
+
+
+@pytest.mark.parametrize(
+    "author",
+    [FakeMember(id=BOT_USER_ID, bot=True), FakeMember(id=777, bot=True)],
+    ids=["own", "other-bot"],
+)
+async def test_bot_posts_are_never_relayed(bot, recorder, author):
+    await bot.on_message(FakeMessage(channel=FakeThread(), author=author))
+
+    assert recorder.messages == []
+
+
+async def test_a_reply_the_bridge_posted_does_not_come_back(bot, recorder, monkeypatch):
+    # End to end on the Discord side: post through the port, feed the result to on_message.
+    thread = FakeThread()
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+    port = DiscordClientPort(bot)
+
+    await port.post(THREAD_ID, "@everyone Muse の返答", nonce="n-1")
+
+    content, kwargs = thread.sent[0]
+    assert content == "@everyone Muse の返答"
+    assert kwargs["nonce"] == "n-1"
+    mentions = kwargs["allowed_mentions"]
+    assert (mentions.everyone, mentions.users, mentions.roles) == (False, False, False)
+    posted = FakeMessage(
+        channel=thread, author=FakeMember(id=BOT_USER_ID, bot=True), content=content
+    )
+    await bot.on_message(posted)
+    assert recorder.messages == []
+
+
+async def test_an_author_not_on_the_allowlist_is_logged_without_the_body(bot, recorder, caplog):
+    caplog.set_level(logging.DEBUG)
+    message = FakeMessage(channel=FakeThread(), author=FakeMember(id=501), content=SECRET_BODY)
+
+    await bot.on_message(message)
+
+    assert recorder.messages == []
+    denied = [r for r in caplog.records if getattr(r, "reason", None) == "author_not_allowed"]
+    assert len(denied) == 1
+    assert denied[0].levelno == logging.INFO
+    assert denied[0].author_id == 501
+    assert SECRET_BODY not in caplog.text
+
+
+async def test_skipped_messages_are_logged_at_debug_without_the_body(bot, recorder, caplog):
+    caplog.set_level(logging.DEBUG)
+
+    await bot.on_message(FakeMessage(channel=FakeThread(parent_id=999), content=SECRET_BODY))
+
+    assert recorder.messages == []
+    skipped = [r for r in caplog.records if getattr(r, "reason", None) == "other_channel"]
+    assert [r.levelno for r in skipped] == [logging.DEBUG]
+    assert SECRET_BODY not in caplog.text
+
+
+async def test_a_starter_post_of_an_uncached_thread_is_resolved_and_relayed(
+    bot, recorder, monkeypatch
+):
+    thread = FakeThread()
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: None)
+
+    async def fetch_channel(channel_id: int) -> FakeThread:
+        assert channel_id == THREAD_ID
+        return thread
+
+    monkeypatch.setattr(bot, "fetch_channel", fetch_channel)
+    partial = discord.PartialMessageable(state=bot._connection, id=THREAD_ID, guild_id=GUILD_ID)
+    message = FakeMessage(channel=partial, id=THREAD_ID)
+
+    await bot.on_message(message)
+
+    assert [m.message_id for m in recorder.messages] == [THREAD_ID]
+    assert recorder.messages[0].is_starter is True
+
+
+async def test_startup_work_runs_on_the_first_ready_only(bot, recorder):
+    await bot.on_ready()
+    await bot.on_ready()  # a reconnect
+
+    assert recorder.started == 1
+
+
+# --- the port -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("error", "permanent"),
+    [
+        (http_error(discord.Forbidden, 403), True),
+        (http_error(discord.NotFound, 404), True),
+        (http_error(discord.HTTPException, 400), True),
+        (http_error(discord.DiscordServerError, 503), False),
+        (OSError("connection reset"), False),
+        (TimeoutError(), False),
+    ],
+)
+async def test_post_failures_are_classified(bot, monkeypatch, error, permanent):
+    thread = FakeThread()
+
+    async def send(*args: Any, **kwargs: Any) -> None:
+        raise error
+
+    thread.send = send
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    with pytest.raises(DiscordError) as caught:
+        await DiscordClientPort(bot).post(THREAD_ID, "x", nonce="n")
+    assert caught.value.permanent is permanent
+
+
+async def test_posting_to_a_thread_that_is_gone_fails_for_good(bot, monkeypatch):
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: None)
+
+    async def fetch_channel(channel_id: int) -> None:
+        raise http_error(discord.NotFound, 404)
+
+    monkeypatch.setattr(bot, "fetch_channel", fetch_channel)
+
+    with pytest.raises(DiscordError) as caught:
+        await DiscordClientPort(bot).post(THREAD_ID, "x", nonce="n")
+    assert caught.value.permanent is True
+
+
+def thread_with_post(author: FakeMember, *members: FakeMember) -> tuple[FakeThread, FakeMessage]:
+    """A thread holding one post by ``author`` as REST gives it back: a plain User, no roles."""
+    thread = FakeThread()
+    thread.guild.members.update({m.id: m for m in members})
+    original = FakeMessage(channel=thread, author=author, content="もう一度")
+    thread.messages[original.id] = original
+    return thread, original
+
+
+async def test_fetch_message_reads_a_post_again(bot, monkeypatch):
+    thread, original = thread_with_post(FakeMember(id=USER_ID), FakeMember(id=USER_ID, roles=[]))
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    msg = await DiscordClientPort(bot).fetch_message(THREAD_ID, original.id)
+
+    assert isinstance(msg, ForumMessage)
+    assert (msg.message_id, msg.content) == (original.id, "もう一度")
+
+
+async def test_a_post_read_again_is_allowed_by_the_authors_roles(recorder, monkeypatch):
+    bot = BridgeBot(
+        forum_channel_id=FORUM_CHANNEL_ID,
+        policy=AccessPolicy(role_ids=frozenset({ROLE_ID})),
+        on_forum_message=recorder,
+        on_first_ready=recorder.start,
+    )
+    bot._connection.user = FakeMember(id=BOT_USER_ID, bot=True)
+    # REST returns the author without roles; the member is looked up to see them.
+    thread, original = thread_with_post(
+        FakeMember(id=USER_ID), FakeMember(id=USER_ID, roles=[FakeRole(ROLE_ID)])
+    )
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+    try:
+        msg = await DiscordClientPort(bot).fetch_message(THREAD_ID, original.id)
+    finally:
+        await bot.close()
+
+    assert isinstance(msg, ForumMessage)
+    assert thread.guild.fetched == [USER_ID]
+
+
+async def test_a_post_read_again_by_an_author_not_allowed_is_refused(bot, monkeypatch):
+    thread, original = thread_with_post(FakeMember(id=501), FakeMember(id=501, roles=[]))
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    msg = await DiscordClientPort(bot).fetch_message(THREAD_ID, original.id)
+
+    assert msg == Refused(reason="author_not_allowed", author_id=501)
+
+
+async def test_a_post_read_again_by_an_author_who_left_is_refused(bot, monkeypatch):
+    thread, original = thread_with_post(FakeMember(id=USER_ID))  # no longer a member
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    msg = await DiscordClientPort(bot).fetch_message(THREAD_ID, original.id)
+
+    assert msg == Refused(reason="author_left", author_id=USER_ID)
+
+
+async def test_a_bot_post_read_again_is_refused(bot, monkeypatch):
+    thread, original = thread_with_post(FakeMember(id=777, bot=True))
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    msg = await DiscordClientPort(bot).fetch_message(THREAD_ID, original.id)
+
+    assert msg == Refused(reason="bot_author", author_id=777)
+
+
+async def test_fetch_message_of_a_deleted_post_is_none(bot, monkeypatch):
+    thread = FakeThread()
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    assert await DiscordClientPort(bot).fetch_message(THREAD_ID, 4242) is None
+
+
+async def test_add_reaction_reacts_to_the_message(bot, monkeypatch):
+    thread = FakeThread()
+    original = FakeMessage(channel=thread)
+    thread.messages[original.id] = original
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    await DiscordClientPort(bot).add_reaction(THREAD_ID, original.id, "⚠️")
+
+    assert original.reactions == ["⚠️"]

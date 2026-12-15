@@ -14,6 +14,7 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import discord
@@ -32,7 +33,22 @@ _message_ids = itertools.count(5000)
 
 @dataclass
 class FakeGuild:
+    """Members are looked up in ``members``; fetch_member of anyone else is a 404."""
+
     id: int = GUILD_ID
+    members: dict[int, FakeMember] = field(default_factory=dict)
+    fetched: list[int] = field(default_factory=list)
+
+    def get_member(self, user_id: int, /) -> FakeMember | None:
+        return None
+
+    async def fetch_member(self, member_id: int, /) -> FakeMember:
+        self.fetched.append(member_id)
+        if member_id not in self.members:
+            raise discord.NotFound(
+                SimpleNamespace(status=404, reason="Not Found"), "Unknown Member"
+            )
+        return self.members[member_id]
 
 
 @dataclass
@@ -89,9 +105,20 @@ class FakeThread(discord.Thread):
         self.parent_id = parent_id
         self.guild = guild if guild is not None else FakeGuild()  # type: ignore[assignment]
         self.sent: list[tuple[str | None, dict[str, Any]]] = []
+        self.messages: dict[int, FakeMessage] = {}  # what fetch_message finds
 
     def __repr__(self) -> str:
         return f"<FakeThread id={self.id} name={self.name!r} parent_id={self.parent_id}>"
+
+    async def fetch_message(self, id: int, /) -> FakeMessage:  # type: ignore[override]
+        if id not in self.messages:
+            raise discord.NotFound(
+                SimpleNamespace(status=404, reason="Not Found"), "Unknown Message"
+            )
+        return self.messages[id]
+
+    def get_partial_message(self, message_id: int, /) -> FakeMessage:  # type: ignore[override]
+        return self.messages[message_id]
 
     async def send(self, content: str | None = None, **kwargs: Any) -> FakeMessage:  # type: ignore[override]
         self.sent.append((content, kwargs))

@@ -1,18 +1,126 @@
 """Assembles the bridge from its parts and runs it until it is told to stop.
 
-Filled in by the bridge issue (#10); until then it only reports that.
+Exit status: 0 after SIGTERM / SIGINT; 2 when Discord refuses the settings (the token,
+or the Message Content Intent is not enabled), which restarting cannot fix; 1 for any
+other failure, including a bridge startup that failed.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import signal
+from collections.abc import Callable
+from typing import Any
 
+import discord
+
+from muse_discord_bridge.bridge import Bridge
 from muse_discord_bridge.config import Settings
+from muse_discord_bridge.discord_io.access import AccessPolicy
+from muse_discord_bridge.discord_io.bot import BridgeBot, DiscordClientPort
+from muse_discord_bridge.muse.client import MuseClient
+from muse_discord_bridge.store import Store, StoreError
 
 log = logging.getLogger(__name__)
 
+EXIT_OK = 0
+EXIT_FAILURE = 1
+EXIT_BAD_SETTINGS = 2
 
-async def run(settings: Settings) -> int:
+
+async def run(settings: Settings, *, bot_factory: Callable[..., Any] = BridgeBot) -> int:
     """Run the bridge. Returns the process exit status."""
-    log.error("the bridge is not implemented yet", extra={"issue": 10})
-    return 1
+    try:
+        store = Store(settings.db_path)
+    except (StoreError, OSError) as exc:
+        log.error("could not open the database", extra={"error": repr(exc)})
+        return EXIT_FAILURE
+    try:
+        return await _run(settings, store, bot_factory)
+    finally:
+        store.close()
+
+
+async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]) -> int:
+    muse = MuseClient(settings.musegadget_socket, ack_timeout_s=settings.muse_ack_timeout_s)
+    bridge: Bridge | None = None
+
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    startup_failed = False
+
+    async def on_first_ready() -> None:
+        nonlocal startup_failed
+        assert bridge is not None
+        try:
+            await bridge.start()
+        except Exception:
+            # discord.py would log this and go on, leaving a bridge that relays nothing.
+            log.exception("the bridge could not start")
+            startup_failed = True
+            stop.set()
+
+    bot = bot_factory(
+        forum_channel_id=settings.discord_forum_channel_id,
+        policy=AccessPolicy.from_settings(settings),
+        on_forum_message=lambda msg: bridge.handle_message(msg),
+        on_first_ready=on_first_ready,
+    )
+    bridge = Bridge(
+        store,
+        muse,
+        DiscordClientPort(bot),
+        send_max_attempts=settings.send_max_attempts,
+        record_events_path=settings.record_events_path,
+    )
+
+    signals = (signal.SIGTERM, signal.SIGINT)
+    for signum in signals:
+        loop.add_signal_handler(signum, stop.set)
+    discord_task = asyncio.create_task(bot.start(settings.discord_bot_token))
+    stop_task = asyncio.create_task(stop.wait())
+    try:
+        await asyncio.wait({discord_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        if startup_failed:
+            code = EXIT_FAILURE
+        elif stop.is_set():
+            log.info("stopping on a signal")
+            code = EXIT_OK
+        else:
+            code = _discord_outcome(discord_task)
+    finally:
+        for signum in signals:
+            loop.remove_signal_handler(signum)
+        stop_task.cancel()
+        # Sends and posts in flight still need Discord; close it after the bridge.
+        await bridge.stop()
+        await bot.close()
+        if not discord_task.done():
+            discord_task.cancel()
+        await asyncio.gather(discord_task, return_exceptions=True)
+    log.info("stopped", extra={"exit_status": code})
+    return code
+
+
+def _discord_outcome(task: asyncio.Task[Any]) -> int:
+    """The exit status for a Discord client that ended on its own."""
+    if task.cancelled():
+        log.error("the discord client was cancelled")
+        return EXIT_FAILURE
+    exc = task.exception()
+    # Never log the exception's text for login: keep anything token-like out of the logs.
+    if isinstance(exc, discord.LoginFailure):
+        log.error("discord login failed", extra={"hint": "check DISCORD_BOT_TOKEN"})
+        return EXIT_BAD_SETTINGS
+    if isinstance(exc, discord.PrivilegedIntentsRequired):
+        log.error(
+            "discord refused the privileged intents",
+            extra={"hint": "enable Message Content Intent in the Developer Portal"},
+        )
+        return EXIT_BAD_SETTINGS
+    if exc is not None:
+        log.error("the discord client failed", exc_info=exc)
+        return EXIT_FAILURE
+    log.error("the discord client stopped by itself")
+    return EXIT_FAILURE

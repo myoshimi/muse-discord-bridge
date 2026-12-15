@@ -1,0 +1,528 @@
+"""The bridge core: send queues, the subscription manager and reply posting (design 9, 10).
+
+It knows Discord only through :class:`DiscordPort`, so tests drive it with fakes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import random as _random
+from collections import deque
+from collections.abc import Awaitable, Callable, Hashable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
+from typing import Any, Protocol, TextIO
+
+from muse_discord_bridge.discord_io.formatting import format_for_muse, split_for_discord
+from muse_discord_bridge.discord_io.models import ForumMessage
+from muse_discord_bridge.muse.client import (
+    MuseClient,
+    MuseError,
+    MuseNotSent,
+    MuseRejected,
+    MuseSendUnknown,
+)
+from muse_discord_bridge.muse.events import AssistantReply, ReplyAssembler
+from muse_discord_bridge.store import OutboundRecord, Store, ThreadMapping
+
+log = logging.getLogger(__name__)
+
+WARNING_EMOJI = "\N{WARNING SIGN}\N{VARIATION SELECTOR-16}"
+
+
+class DiscordError(Exception):
+    """A Discord request failed. ``permanent``: trying again would fail the same way
+    (403, 404 and other 4xx); otherwise (5xx, network) it may work later."""
+
+    def __init__(self, reason: str, *, permanent: bool) -> None:
+        super().__init__(reason)
+        self.permanent = permanent
+
+
+@dataclass(frozen=True)
+class Refused:
+    """A post read again from Discord that must not be relayed: it fails the checks a live
+    post goes through (``reason`` is a log token such as ``author_not_allowed``)."""
+
+    reason: str
+    author_id: int
+
+
+class DiscordPort(Protocol):
+    """What the bridge needs from Discord."""
+
+    async def fetch_message(self, thread_id: int, message_id: int) -> ForumMessage | Refused | None:
+        """Read a message again; None when it (or its thread) no longer exists.
+
+        It must pass the same checks as a live post (filters and the author allowlist);
+        :class:`Refused` says it does not.
+
+        Raises :class:`DiscordError` when Discord cannot be asked."""
+
+    async def post(self, thread_id: int, content: str, *, nonce: str) -> int:
+        """Post ``content`` to the thread with every mention disabled; the new message's ID.
+
+        ``nonce`` is enforced by Discord: a second post with the same nonce shortly after the
+        first is not created again, so a retry after a lost answer does not post twice.
+
+        Raises :class:`DiscordError` when the post failed."""
+
+    async def add_reaction(self, thread_id: int, message_id: int, emoji: str) -> None:
+        """React to a message in the thread."""
+
+
+@dataclass(frozen=True)
+class Backoff:
+    """Exponential backoff from ``first_s`` up to ``max_s``; jitter takes off up to half."""
+
+    first_s: float
+    max_s: float
+
+    def delay(self, attempt: int, *, random: Callable[[], float] = _random.random) -> float:
+        """The pause after failure number ``attempt`` (1 for the first)."""
+        ceiling = min(self.max_s, self.first_s * 2 ** max(attempt - 1, 0))
+        return ceiling * (0.5 + 0.5 * random())
+
+
+@dataclass(frozen=True)
+class Timing:
+    """Delays and limits; tests shrink them."""
+
+    send_retry: Backoff = field(default_factory=lambda: Backoff(1.0, 30.0))
+    resubscribe: Backoff = field(default_factory=lambda: Backoff(1.0, 60.0))
+    post_retry: Backoff = field(default_factory=lambda: Backoff(1.0, 30.0))
+    healthy_after_s: float = 60.0
+    post_max_attempts: int = 5
+    shutdown_grace_s: float = 10.0
+
+
+def chunk_nonce(muse_message_id: str, index: int) -> str:
+    """The Discord nonce of chunk ``index`` of a reply: the same on every try (25 chars max)."""
+    return hashlib.blake2b(f"{muse_message_id}:{index}".encode(), digest_size=12).hexdigest()
+
+
+class _SerialQueues:
+    """One worker task per key; each runs its key's jobs in order, then exits when idle."""
+
+    def __init__(self, stopping: asyncio.Event) -> None:
+        self._stopping = stopping  # once set, workers finish their current job and exit
+        self._jobs: dict[Hashable, deque[Callable[[], Awaitable[None]]]] = {}
+        self.tasks: set[asyncio.Task[None]] = set()
+
+    def submit(self, key: Hashable, job: Callable[[], Awaitable[None]]) -> None:
+        jobs = self._jobs.get(key)
+        if jobs is None:
+            jobs = self._jobs[key] = deque()
+            task = asyncio.create_task(self._run(key, jobs))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+        jobs.append(job)
+
+    async def _run(self, key: Hashable, jobs: deque[Callable[[], Awaitable[None]]]) -> None:
+        try:
+            while jobs and not self._stopping.is_set():
+                job = jobs.popleft()
+                try:
+                    await job()
+                except Exception:
+                    log.exception("a bridge job failed", extra={"key": str(key)})
+        finally:
+            # No await between the last check of ``jobs`` and this: a job submitted from
+            # now on starts a new worker.
+            del self._jobs[key]
+
+
+class Bridge:
+    def __init__(
+        self,
+        store: Store,
+        muse: MuseClient,
+        discord: DiscordPort,
+        *,
+        send_max_attempts: int = 5,
+        record_events_path: Path | None = None,
+        timing: Timing | None = None,
+    ) -> None:
+        self._store = store
+        self._muse = muse
+        self._discord = discord
+        self._send_max_attempts = send_max_attempts
+        self._timing = timing or Timing()
+        self._stopping = asyncio.Event()
+        self._inbound = _SerialQueues(self._stopping)
+        self._outbound = _SerialQueues(self._stopping)
+        self._subscriptions: dict[str, asyncio.Task[None]] = {}
+        self._record_events_path = record_events_path
+        self._record_file: TextIO | None = None
+        self._started = False
+        # Posts taken before start(): recorded as pending, sent once start() recovered the
+        # last run's rows (discord.py delivers messages before on_ready).
+        self._held: dict[int, ForumMessage] = {}
+
+    async def start(self) -> None:
+        """Pick up what the last run left (design 10). Runs once; later calls do nothing.
+
+        Call it once Discord is ready: re-reading posts and posting replies need it.
+        """
+        if self._started or self._stopping.is_set():
+            return
+        self._started = True
+        recovered = self._store.recover_interrupted()
+        for record in recovered:
+            log.warning(
+                "a send was interrupted by the last stop; it may or may not have gone",
+                extra={
+                    "thread_id": record.thread_id,
+                    "message_id": record.message_id,
+                    "state": "unknown",
+                },
+            )
+            self._inbound.submit(
+                record.thread_id, partial(self._warn, record.thread_id, record.message_id)
+            )
+        # Oldest first, the last run's rows and the posts held since this run began alike.
+        pending = self._store.pending_inbound()
+        for record in pending:
+            held = self._held.pop(record.message_id, None)
+            job = (
+                partial(self._deliver, held)
+                if held is not None
+                else partial(self._deliver_again, record.thread_id, record.message_id)
+            )
+            self._inbound.submit(record.thread_id, job)
+        self._held.clear()
+        subscribable = self._store.subscribable_threads()
+        for mapping in subscribable:
+            self._ensure_subscription(mapping)
+        outbound = self._store.pending_outbound()
+        for record in outbound:
+            mapping = self._store.get_thread_by_session(record.session_id)
+            assert mapping is not None  # the foreign key guarantees it
+            self._outbound.submit(record.session_id, partial(self._post, mapping.thread_id, record))
+        log.info(
+            "bridge started",
+            extra={
+                "interrupted": len(recovered),
+                "pending_inbound": len(pending),
+                "subscriptions": len(subscribable),
+                "pending_outbound": len(outbound),
+            },
+        )
+
+    async def stop(self) -> None:
+        """Stop taking posts, close the subscriptions, and let sends and posts in flight
+        finish within ``shutdown_grace_s`` before cancelling them.
+
+        Queued work stays ``pending`` in the store and is picked up by the next start. A send
+        cancelled mid-flight stays ``sending``; the next start turns it into ``unknown``.
+        """
+        self._stopping.set()
+        subscriptions = list(self._subscriptions.values())
+        for task in subscriptions:
+            task.cancel()
+        await asyncio.gather(*subscriptions, return_exceptions=True)
+        workers = [*self._inbound.tasks, *self._outbound.tasks]
+        if workers:
+            _, unfinished = await asyncio.wait(workers, timeout=self._timing.shutdown_grace_s)
+            if unfinished:
+                log.warning(
+                    "cancelling sends and posts still running at shutdown",
+                    extra={"tasks": len(unfinished)},
+                )
+                for task in unfinished:
+                    task.cancel()
+                await asyncio.gather(*unfinished, return_exceptions=True)
+        if self._record_file is not None:
+            self._record_file.close()
+            self._record_file = None
+        log.info("bridge stopped")
+
+    # --- Discord -> Muse ------------------------------------------------------------------
+
+    def handle_message(self, msg: ForumMessage) -> bool:
+        """Take a post from the bridged forum; False if it was seen before or the bridge is
+        stopping (a post that is not recorded is not relayed later either).
+
+        Before :meth:`start` the post is only recorded; start sends it in turn.
+        """
+        if self._stopping.is_set():
+            return False
+        mapping = self._store.ensure_thread(
+            thread_id=msg.thread_id,
+            forum_channel_id=msg.forum_channel_id,
+            guild_id=msg.guild_id,
+            title=msg.thread_title,
+        )
+        if mapping.status != "active":
+            # Discord unarchives a thread when someone posts in it.
+            self._store.set_thread_status(msg.thread_id, "active")
+        if not self._store.accept_inbound(msg.message_id, msg.thread_id):
+            return False
+        if not self._started:
+            self._held[msg.message_id] = msg
+            return True
+        self._inbound.submit(msg.thread_id, partial(self._deliver, msg))
+        return True
+
+    async def _deliver_again(self, thread_id: int, message_id: int) -> None:
+        """Send a post left pending by the last run; its text is read from Discord again."""
+        fields = {"thread_id": thread_id, "message_id": message_id}
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                msg = await self._discord.fetch_message(thread_id, message_id)
+            except DiscordError as exc:
+                if not exc.permanent and attempt < self._send_max_attempts:
+                    delay = self._timing.send_retry.delay(attempt)
+                    log.info(
+                        "will read a pending post again",
+                        extra={**fields, "attempt": attempt, "delay_s": round(delay, 3)},
+                    )
+                    if not await self._pause(delay):
+                        return  # stopping: still pending
+                    continue
+                self._store.mark_inbound_failed(message_id, f"reading it again failed: {exc}")
+                log.warning(
+                    "could not read a pending post again",
+                    extra={**fields, "attempt": attempt, "state": "failed"},
+                )
+                await self._warn(thread_id, message_id)
+                return
+            break
+        if msg is None:
+            self._store.mark_inbound_failed(message_id, "deleted before it was sent")
+            log.info("a pending post was deleted", extra={**fields, "state": "failed"})
+            return
+        if isinstance(msg, Refused):
+            self._store.mark_inbound_failed(message_id, f"not relayed: {msg.reason}")
+            log.info(
+                "not relaying a pending post",
+                extra={
+                    **fields,
+                    "author_id": msg.author_id,
+                    "reason": msg.reason,
+                    "state": "failed",
+                },
+            )
+            return
+        await self._deliver(msg)
+
+    async def _deliver(self, msg: ForumMessage) -> None:
+        """Send one post to its side chat, following the retry table of design 10."""
+        mapping = self._store.get_thread(msg.thread_id)
+        assert mapping is not None
+        text = format_for_muse(msg)
+        fields = {
+            "thread_id": msg.thread_id,
+            "message_id": msg.message_id,
+            "session_id": mapping.session_id,
+            "length": len(text),
+        }
+        while True:
+            attempt = self._store.mark_inbound_sending(msg.message_id)
+            # From here until the outcome is recorded the row says "sending". Anything other
+            # than a MuseError (a bug, or cancellation at shutdown) leaves it there, and the
+            # next start turns it into "unknown": the send may have gone out.
+            try:
+                ack = await self._muse.send(text, mapping.session_id)
+            except MuseNotSent as exc:
+                if attempt >= self._send_max_attempts:
+                    self._store.mark_inbound_failed(msg.message_id, str(exc))
+                    log.warning(
+                        "giving up sending to muse",
+                        extra={**fields, "attempt": attempt, "state": "failed"},
+                    )
+                    await self._warn(msg.thread_id, msg.message_id)
+                    return
+                self._store.mark_inbound_retry(msg.message_id, str(exc))
+                delay = self._timing.send_retry.delay(attempt)
+                log.info(
+                    "will send to muse again",
+                    extra={**fields, "attempt": attempt, "delay_s": round(delay, 3)},
+                )
+                if not await self._pause(delay):
+                    return  # stopping: the row is pending and is sent after the restart
+                continue
+            except MuseRejected as exc:
+                self._store.mark_inbound_failed(msg.message_id, str(exc))
+                log.warning(
+                    "muse refused the message",
+                    extra={**fields, "attempt": attempt, "state": "failed"},
+                )
+                await self._warn(msg.thread_id, msg.message_id)
+                return
+            except MuseSendUnknown as exc:
+                self._store.mark_inbound_unknown(msg.message_id, str(exc))
+                log.warning(
+                    "the send to muse may or may not have gone",
+                    extra={**fields, "attempt": attempt, "state": "unknown"},
+                )
+                # The side chat may exist now, so follow it like a sent one.
+                self._ensure_subscription(mapping)
+                await self._warn(msg.thread_id, msg.message_id)
+                return
+            self._store.mark_inbound_sent(msg.message_id, ack.message_id)
+            log.info(
+                "relayed to muse",
+                extra={
+                    **fields,
+                    "attempt": attempt,
+                    "state": "sent",
+                    "muse_message_id": ack.message_id,
+                },
+            )
+            self._ensure_subscription(mapping)
+            return
+
+    async def _warn(self, thread_id: int, message_id: int) -> None:
+        """Mark the original post with ⚠️ so its author sees it did not go (best effort)."""
+        try:
+            await self._discord.add_reaction(thread_id, message_id, WARNING_EMOJI)
+        except Exception as exc:
+            log.warning(
+                "could not add the warning reaction",
+                extra={"thread_id": thread_id, "message_id": message_id, "error": repr(exc)},
+            )
+
+    async def _pause(self, seconds: float) -> bool:
+        """Sleep, but wake up when the bridge stops. False if it is stopping."""
+        if self._stopping.is_set():
+            return False
+        try:
+            async with asyncio.timeout(seconds):
+                await self._stopping.wait()
+        except TimeoutError:
+            return True
+        return False
+
+    # --- Muse -> Discord ------------------------------------------------------------------
+
+    def _ensure_subscription(self, mapping: ThreadMapping) -> None:
+        if self._stopping.is_set():
+            return
+        task = self._subscriptions.get(mapping.session_id)
+        if task is not None and not task.done():
+            return
+        self._subscriptions[mapping.session_id] = asyncio.create_task(
+            self._follow(mapping.thread_id, mapping.session_id)
+        )
+
+    async def _follow(self, thread_id: int, session_id: str) -> None:
+        """Keep one subscription to the side chat open, opening it again when it ends."""
+        loop = asyncio.get_running_loop()
+        failures = 0
+        while True:
+            opened_at: float | None = None
+            try:
+                async with self._muse.subscribe(session_id) as events:
+                    opened_at = loop.time()
+                    # Replies already relayed come again in a replay; the store drops them.
+                    assembler = ReplyAssembler(session_id)
+                    async for event in events:
+                        self._record(session_id, event)
+                        for reply in assembler.feed(event):
+                            self._accept_reply(thread_id, reply)
+            except MuseError as exc:
+                reason = str(exc)
+            except Exception as exc:
+                log.exception("muse subscription broke", extra={"session_id": session_id})
+                reason = type(exc).__name__
+            else:
+                reason = "closed"
+            if opened_at is not None and loop.time() - opened_at >= self._timing.healthy_after_s:
+                failures = 0
+            failures += 1
+            delay = self._timing.resubscribe.delay(failures)
+            log.info(
+                "subscribing to the muse chat again",
+                extra={
+                    "session_id": session_id,
+                    "attempt": failures,
+                    "delay_s": round(delay, 3),
+                    "reason": reason,
+                },
+            )
+            if not await self._pause(delay):
+                return
+
+    def _record(self, session_id: str, event: dict[str, Any]) -> None:
+        """Append the raw event to ``record_events_path`` (design 13), if set."""
+        if self._record_events_path is None:
+            return
+        line = json.dumps(
+            {"ts": datetime.now(UTC).isoformat(), "session_id": session_id, "event": event},
+            ensure_ascii=False,
+        )
+        try:
+            if self._record_file is None:
+                path = self._record_events_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                # The events hold conversation text: readable by this account only.
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
+                os.fchmod(fd, 0o600)  # also when the file was there already
+                self._record_file = os.fdopen(fd, "a", encoding="utf-8")
+            self._record_file.write(line + "\n")
+            self._record_file.flush()
+        except OSError as exc:
+            log.warning(
+                "recording muse events failed; stopped recording", extra={"error": repr(exc)}
+            )
+            self._record_events_path = None
+
+    def _accept_reply(self, thread_id: int, reply: AssistantReply) -> None:
+        record = self._store.accept_outbound(reply.message_id, reply.session_id, reply.text)
+        if record is None:
+            return
+        self._outbound.submit(reply.session_id, partial(self._post, thread_id, record))
+
+    async def _post(self, thread_id: int, record: OutboundRecord) -> None:
+        """Post a reply, chunk by chunk, resuming after the chunks already recorded."""
+        assert record.body is not None
+        key = record.muse_message_id
+        chunks = split_for_discord(record.body)
+        posted = len(record.discord_message_ids)
+        fields = {"thread_id": thread_id, "session_id": record.session_id, "muse_message_id": key}
+        while posted < len(chunks):
+            try:
+                message_id = await self._discord.post(
+                    thread_id, chunks[posted], nonce=chunk_nonce(key, posted)
+                )
+            except Exception as exc:
+                if isinstance(exc, DiscordError) and exc.permanent:
+                    self._store.mark_outbound_failed(key, str(exc))
+                    log.warning("discord refused the reply", extra={**fields, "state": "failed"})
+                    return
+                if not isinstance(exc, DiscordError):
+                    # A bug or an error the port did not classify: bounded retries all the same,
+                    # rather than leaving the reply pending until the next start.
+                    log.exception("posting the reply broke", extra=fields)
+                failures = self._store.mark_outbound_retry(key, repr(exc))
+                if failures >= self._timing.post_max_attempts:
+                    self._store.mark_outbound_failed(key, str(exc))
+                    log.warning(
+                        "giving up posting the reply",
+                        extra={**fields, "attempt": failures, "state": "failed"},
+                    )
+                    return
+                delay = self._timing.post_retry.delay(failures)
+                log.info(
+                    "will post the reply again",
+                    extra={**fields, "attempt": failures, "delay_s": round(delay, 3)},
+                )
+                if not await self._pause(delay):
+                    return  # stopping: still pending, posted after the restart
+                continue
+            self._store.record_outbound_chunk(key, message_id)
+            posted += 1
+        self._store.mark_outbound_posted(key)
+        log.info(
+            "relayed to discord",
+            extra={**fields, "state": "posted", "chunks": len(chunks), "length": len(record.body)},
+        )

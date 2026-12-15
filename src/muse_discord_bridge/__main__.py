@@ -6,7 +6,7 @@ import asyncio
 import logging
 import sys
 
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
 
 from muse_discord_bridge import __version__, app
 from muse_discord_bridge.config import ConfigError, load_settings
@@ -16,8 +16,10 @@ log = logging.getLogger("muse_discord_bridge")
 
 
 def main() -> int:
-    # A local .env is for development; values already in the environment win.
-    load_dotenv(override=False)
+    # A .env in the working directory (or above) is for development; values already in the
+    # environment win. Searching from the working directory rather than from this file keeps
+    # a .env next to an installed checkout from being read by the service (#28).
+    load_dotenv(find_dotenv(usecwd=True), override=False)
     try:
         settings = load_settings()
     except ConfigError as exc:

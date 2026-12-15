@@ -314,17 +314,18 @@ class Store:
             message_id, ("sending",), "state = 'unknown', last_error = ?", (_clip(error),)
         )
 
-    def recover_interrupted(self) -> int:
-        """At startup, turn every row left in ``sending`` into ``unknown``. Returns the count.
+    def recover_interrupted(self) -> list[InboundRecord]:
+        """At startup, turn every row left in ``sending`` into ``unknown``; return those rows.
 
-        Such a send may have reached the Muse, and a duplicate is worse than a miss.
+        Such a send may have reached the Muse, and a duplicate is worse than a miss. The rows
+        come back (oldest first) so the bridge can tell their authors.
         """
-        cursor = self._conn.execute(
+        rows = self._conn.execute(
             "UPDATE inbound_messages SET state = 'unknown', last_error = ?, updated_at = ? "
-            "WHERE state = 'sending'",
+            f"WHERE state = 'sending' RETURNING {_INBOUND_COLUMNS}",
             ("interrupted while sending (found at startup)", self._timestamp()),
-        )
-        return cursor.rowcount
+        ).fetchall()
+        return sorted((InboundRecord(*row) for row in rows), key=lambda r: r.message_id)
 
     def pending_inbound(self) -> list[InboundRecord]:
         """Rows waiting to be sent, oldest first (Discord snowflakes are time-ordered)."""

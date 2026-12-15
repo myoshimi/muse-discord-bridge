@@ -1,0 +1,158 @@
+"""app.run: wiring, signals, exit codes. Discord is replaced by a fake client class."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import signal
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import discord
+import pytest
+
+from muse_discord_bridge import app
+from muse_discord_bridge.config import Settings
+from muse_discord_bridge.discord_io.models import ForumMessage
+from muse_discord_bridge.logging_setup import JsonFormatter
+from muse_discord_bridge.store import Store
+from tests.fakes.fake_musegadget import FakeMusegadget
+
+TOKEN = "token-that-must-never-be-logged"
+
+
+class FakeBot:
+    """Stands in for BridgeBot: same constructor, scripted ``start``."""
+
+    instances: list[FakeBot] = []
+    start_error: BaseException | None = None
+    post_on_ready: ForumMessage | None = None
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.closed = asyncio.Event()
+        self.ready = asyncio.Event()
+        FakeBot.instances.append(self)
+
+    async def start(self, token: str) -> None:
+        assert token == TOKEN
+        if FakeBot.start_error is not None:
+            raise FakeBot.start_error
+        # discord.py hands an event handler's exception to on_error and goes on.
+        with contextlib.suppress(Exception):
+            await self.kwargs["on_first_ready"]()
+        if FakeBot.post_on_ready is not None:
+            self.kwargs["on_forum_message"](FakeBot.post_on_ready)
+        self.ready.set()
+        await self.closed.wait()
+
+    async def close(self) -> None:
+        self.closed.set()
+
+    # what DiscordClientPort may call
+    def get_channel(self, channel_id: int) -> None:
+        return None
+
+
+@pytest.fixture(autouse=True)
+def reset_fake_bot() -> None:
+    FakeBot.instances = []
+    FakeBot.start_error = None
+    FakeBot.post_on_ready = None
+
+
+@pytest.fixture
+async def fake() -> AsyncIterator[FakeMusegadget]:
+    async with FakeMusegadget() as server:
+        yield server
+
+
+@pytest.fixture
+def settings(tmp_path: Path, fake: FakeMusegadget) -> Settings:
+    return Settings(
+        discord_bot_token=TOKEN,
+        discord_forum_channel_id=100,
+        musegadget_socket=fake.path,
+        db_path=tmp_path / "bridge.sqlite3",
+        allow_everyone=True,
+    )
+
+
+@pytest.fixture
+def json_logs(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+    caplog.set_level(logging.DEBUG)
+    caplog.handler.setFormatter(JsonFormatter())
+    return caplog
+
+
+async def test_a_rejected_token_exits_2_without_logging_the_token(settings, json_logs):
+    FakeBot.start_error = discord.LoginFailure("Improper token has been passed.")
+
+    code = await app.run(settings, bot_factory=FakeBot)
+
+    assert code == 2
+    assert TOKEN not in json_logs.text
+    assert any(r.getMessage() == "discord login failed" for r in json_logs.records)
+
+
+async def test_missing_privileged_intents_exit_2(settings):
+    FakeBot.start_error = discord.PrivilegedIntentsRequired(None)
+
+    assert await app.run(settings, bot_factory=FakeBot) == 2
+
+
+async def test_an_unexpected_discord_failure_exits_1(settings):
+    FakeBot.start_error = RuntimeError("boom")
+
+    assert await app.run(settings, bot_factory=FakeBot) == 1
+
+
+async def test_sigterm_stops_cleanly_with_exit_0(settings, fake):
+    msg = ForumMessage(
+        guild_id=10,
+        forum_channel_id=100,
+        thread_id=1000,
+        thread_title="質問",
+        message_id=5000,
+        author_id=500,
+        author_name="Alice",
+        content="こんにちは",
+        attachments=(),
+        is_starter=True,
+        created_at=datetime(2026, 1, 2, tzinfo=UTC),
+    )
+    FakeBot.post_on_ready = msg
+    running = asyncio.create_task(app.run(settings, bot_factory=FakeBot))
+    await fake.wait_sent(1)  # the post went through the wiring to the Muse side
+    await asyncio.wait_for(_until(lambda: bool(FakeBot.instances)), 2)
+    await asyncio.wait_for(FakeBot.instances[0].ready.wait(), 2)
+
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert await asyncio.wait_for(running, 5) == 0
+    assert FakeBot.instances[0].closed.is_set()
+    with Store(settings.db_path) as store:  # closed and consistent
+        assert store.get_inbound(5000).state == "sent"
+    # The handlers are removed again.
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+
+
+async def _until(predicate: Any) -> None:
+    while not predicate():  # noqa: ASYNC110 - polls a plain list
+        await asyncio.sleep(0.005)
+
+
+async def test_a_failed_startup_stops_the_app_with_exit_1(settings, monkeypatch):
+    # Running on without subscriptions would look healthy but relay nothing; exit so that
+    # systemd restarts the service.
+    async def broken_start(self) -> None:
+        raise RuntimeError("startup broke")
+
+    monkeypatch.setattr(app.Bridge, "start", broken_start)
+
+    assert await asyncio.wait_for(app.run(settings, bot_factory=FakeBot), 5) == 1
+    assert FakeBot.instances[0].closed.is_set()

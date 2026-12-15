@@ -1,0 +1,110 @@
+"""A stand-in for the bridge's ``DiscordPort``: Discord as the bridge core sees it.
+
+It records posts and reactions, serves messages to re-read, and can be scripted
+to fail or to hold posts back::
+
+    port = FakeDiscordPort()
+    port.messages[msg.message_id] = msg                # what fetch_message returns
+    port.script_post(DiscordError("503", permanent=False))  # next post raises this
+    port.hold_posts()                                  # posts wait until release_posts()
+    await port.wait_posts(2)                           # at least 2 chunks posted
+
+IDs are small fake numbers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any
+
+from muse_discord_bridge.discord_io.models import ForumMessage
+
+
+@dataclass(frozen=True)
+class Post:
+    thread_id: int
+    content: str
+    message_id: int
+    nonce: str = field(default="", compare=False)
+
+
+class FakeDiscordPort:
+    def __init__(self) -> None:
+        self.messages: dict[int, ForumMessage] = {}
+        self.posts: list[Post] = []
+        self.reactions: list[tuple[int, int, str]] = []
+        self.fetches: list[int] = []
+        self.nonces: list[str] = []  # of every post attempt, failed ones included
+        self._post_script: deque[BaseException] = deque()
+        self._fetch_script: deque[BaseException] = deque()
+        self._released = asyncio.Event()
+        self._released.set()
+        self._ids = itertools.count(70000)
+        self._changed = asyncio.Condition()
+        self.posting = 0  # posts waiting in hold_posts()
+
+    # -- scripting
+
+    def script_post(self, *errors: BaseException) -> None:
+        """The next posts raise these, in order (then posts succeed again)."""
+        self._post_script.extend(errors)
+
+    def script_fetch(self, *errors: BaseException) -> None:
+        self._fetch_script.extend(errors)
+
+    def hold_posts(self) -> None:
+        self._released.clear()
+
+    def release_posts(self) -> None:
+        self._released.set()
+
+    # -- DiscordPort
+
+    async def fetch_message(self, thread_id: int, message_id: int) -> ForumMessage | None:
+        self.fetches.append(message_id)
+        if self._fetch_script:
+            raise self._fetch_script.popleft()
+        return self.messages.get(message_id)
+
+    async def post(self, thread_id: int, content: str, *, nonce: str) -> int:
+        self.nonces.append(nonce)
+        self.posting += 1
+        await self._notify()
+        try:
+            await self._released.wait()
+        finally:
+            self.posting -= 1
+        if self._post_script:
+            raise self._post_script.popleft()
+        message_id = next(self._ids)
+        self.posts.append(Post(thread_id, content, message_id, nonce))
+        await self._notify()
+        return message_id
+
+    async def add_reaction(self, thread_id: int, message_id: int, emoji: str) -> None:
+        self.reactions.append((thread_id, message_id, emoji))
+        await self._notify()
+
+    # -- waiting
+
+    async def wait_posts(self, count: int = 1, *, within_s: float = 2.0) -> list[Post]:
+        await self._wait_for(lambda: len(self.posts) >= count, within_s)
+        return self.posts
+
+    async def wait_reactions(self, count: int = 1, *, within_s: float = 2.0) -> list[Any]:
+        await self._wait_for(lambda: len(self.reactions) >= count, within_s)
+        return self.reactions
+
+    async def wait_posting(self, count: int = 1, *, within_s: float = 2.0) -> None:
+        await self._wait_for(lambda: self.posting >= count, within_s)
+
+    async def _wait_for(self, predicate: Any, within_s: float) -> None:
+        async with asyncio.timeout(within_s), self._changed:
+            await self._changed.wait_for(predicate)
+
+    async def _notify(self) -> None:
+        async with self._changed:
+            self._changed.notify_all()
