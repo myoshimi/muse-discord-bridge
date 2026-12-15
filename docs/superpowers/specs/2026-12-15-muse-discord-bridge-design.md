@@ -1,0 +1,470 @@
+# 設計: Discord フォーラムと Muse サイドチャットの双方向連携 Bot
+
+- 日付: 2026-12-15
+- 対象 Issue: #3 (Step 1)
+- 状態: 初版。実機で確かめる項目は「13. 実機でしか確かめられないこと」にまとめた
+
+## 1. 目的
+
+Discord の指定したフォーラムチャンネルに立ったスレッドと、Meta のパーソナル AI エージェント
+「Muse」のサイドチャットを、1 スレッド対 1 サイドチャットで結び、片側で起きたことを
+イベント駆動で反対側へ転送する常駐 Bot を作る。
+
+- Discord のスレッド作成・新規メッセージを受けたら、対応するサイドチャットへ投稿する
+- そのサイドチャットで Muse が返答したら、元のスレッドへ投稿する
+- 中継サーバ (Cloudflare Workers の MuseKnock など) を挟まず、自前の常駐環境だけで完結させる
+
+## 2. ゴール・非ゴール・アンチゴール
+
+**ゴール (MVP)**
+
+- 1 つのフォーラムチャンネル配下のスレッドと、スレッドごとのサイドチャットとの間で、
+  テキストを双方向に転送する
+- 再接続・再起動・再送があっても、同じメッセージを二重に転送しない
+- Bot 自身の投稿を拾い直して無限に往復しない
+- systemd で常駐でき、失敗はリトライし、構造化ログで追える
+
+**非ゴール (MVP では扱わない。後続の Issue で扱う)**
+
+- 画像などの添付ファイルの中身の転送 (MVP では URL とメタデータだけを送る)
+- メッセージの編集・削除の同期
+- Bot が止まっている間に Discord に投稿されたメッセージの取り込み
+- Muse アプリから人がサイドチャットに打ったメッセージの Discord への転送
+- 複数のフォーラムチャンネル
+
+**アンチゴール (動いても、こうなったら失敗)**
+
+- Discord と Muse の間で無限に往復する
+- Muse の返答に含まれる `@everyone` などで、Discord のメンバーに通知が飛ぶ
+- トークンなどの資格情報がログやリポジトリに出る
+- Bot を動かすために、Muse に必要以上の権限 (sudo を持つアカウントでのシェル) を渡す
+
+## 3. Muse Gadget SDK の調査結果
+
+調べた版: `facebookincubator/muse-gadget-sdk` の `main` (2026-12-15 時点)。
+主に `linux/README.md`、`linux/AGENTS.md`、`linux/src/musegadget/service.py`、
+`link_client.py`、`muse_turn.py`、`terminal_chat.py` を読んだ。
+参考実装の `niclydon/muse-mcp` も同じ SDK の上に作られている。
+
+### 3.1 全体像
+
+SDK の Linux Device SDK (`linux/`) は、Linux マシンを「Muse gadget」(Muse Link デバイス) にする。
+
+- `install.sh --sdk-token mgst_…` で `musegadget` サービスが入り、Muse アプリから
+  Bluetooth LE でペアリングする (ペアリング窓は 10 分。スマートフォンの Muse アプリで
+  **Allow community devices** を有効にする必要がある)
+- サービスはペアリング情報とトークンを `/var/lib/musegadget` に root だけが読める形で持ち、
+  利用者の Muse (VM) へ WebSocket + Noise の Link 接続を張り続ける
+- 同じマシン上のプログラムは、**ローカルの Unix ソケット**経由で、資格情報を持たずに
+  Muse とやりとりできる。CLI の `musegadget send-user-msg` と `musegadget chat` も
+  このソケットを使っている
+
+### 3.2 ローカルソケットのプロトコル
+
+- パス: `/run/musegadget/musegadget.sock` (環境変数 `MUSEGADGET_SOCKET` で変えられる)
+- 権限: `0660`。接続できるのは root と、Muse のコマンドを実行するアカウントのグループ
+- 1 接続に 1 リクエスト。リクエストは JSON 1 行 (上限 4 MiB)
+
+| リクエスト | 応答 |
+|---|---|
+| `{"message": "...", "session_id": "...", "image": {...}, "wait": 秒}` | JSON 1 行。成功時は `{"ok": true, "response": {...}}` |
+| `{"op": "subscribe_chat", "session_id": "..."}` | NDJSON のストリーム (下記) |
+| `{"op": "muse_name"}` | `{"ok": true, "muse_name": "..."}` |
+
+**送信**
+
+- `session_id` を付けるとサイドチャットへ、付けないとメインチャットへ投稿する
+- `session_id` は `[A-Za-z0-9-]{1,64}`。**Muse がまだ知らない ID に送ると、そのサイドチャットが作られる**
+- `image` は `{"mime_type", "data_base64", "filename"}`。JPEG / PNG / GIF / WebP、2 MiB まで、1 メッセージに 1 枚
+- `wait` (1〜600 秒) を付けると返答まで接続を保ち、`reply` に返答の本文が入る。
+  同じチャットで `wait` 付きの要求は直列化される
+- 受理の確認 (acknowledgement) は `response` に入る。`response.get("result", response)` の
+  `message_id` (または `reply_to_message_id`) が、投稿したユーザーメッセージの ID。
+  `session_id` も返る
+- 失敗は `{"ok": false, "error": "..."}`、または Muse が拒否したときの `{"ok": false, "status": N}`。
+  `"not connected to the Muse"` と `"the pairing changed before the message went; it was not sent"` は
+  **送られていない**ことが確定している。確認が返る前に接続が切れたときは、送られたかどうか分からない
+
+**購読 (`subscribe_chat`)**
+
+- 応答は NDJSON。`{"type": "ready"}` のあと `{"type": "chat_event", "event": {...}}` が続き、
+  最後に `{"type": "error", "error": "..."}` で終わる
+- 購読は**その時点の Link 接続の上でだけ**生きる。サービスが Muse へ再接続すると購読は
+  `error` で終わるので、クライアントが購読し直す
+- **まだ存在しないサイドチャットは購読できない** (上流は 404。ソケット経由では
+  `"Muse chat subscription failed"` としか返らず、404 と区別できない)。SDK の `send_and_wait` も、
+  新しいサイドチャットでは「先に送ってから購読する」順にしている
+- 購読を開いたとき、過去のイベントが再生 (replay) されることがある (`muse_turn.ReplayScope`)。
+  受信側で ID による重複排除が要る
+- ソケット経由では履歴を取れない (`GET /chat/history` は `LinkSession.request()` 側の機能)
+
+### 3.3 チャットイベントの形
+
+`chat_event` の `event` は次の形の dict。SDK のコードが読んでいるキーから整理した
+(実機の実データでの確認は 13 章)。
+
+```json
+{
+  "type": "event",
+  "event": "message.assistant",
+  "seq": 42,
+  "session_id": "…",
+  "message_id": "…",
+  "payload": {
+    "session_id": "…",
+    "message_id": "…",
+    "role": "assistant",
+    "display_text": "…",
+    "transcript": "… または構造化データ",
+    "content": "…",
+    "reply_to_message_id": "…",
+    "parent_message_id": "…"
+  }
+}
+```
+
+- `session_id` は `payload.session_id` か `event.session_id`、メッセージ ID は
+  `payload.message_id`、`event.message_id`、`payload.id` の順に探す
+- イベント名 (`event`)
+  - `message.user`: ユーザーのメッセージ (Bot が送ったものも、Muse アプリで打ったものも)
+  - `delta.message_start` / `delta.text_append` (`payload.text` が差分) / `delta.message_done`: 返答のストリーミング
+  - `message.assistant`: 確定した返答の行
+  - `agent.status` / `task.status`: 進捗。`task.status` の `completed` / `failed` などが終わりの印
+- 本文は `display_text` → `transcript` (文字列か構造化データ) → `content` の順に取る
+- `seq` は 2 系列ある。`message.user` / `message.assistant` の「行」はチャット自身の通し番号、
+  ライブの差分・状態イベントは別の番号
+- 1 イベントは 256 KiB まで
+
+### 3.4 制約と注意
+
+- **Muse はこのマシンでシェルを持つ。** サービスは `system.run`・`file.read`・`file.write` を
+  Muse に提供し、インストール時に選んだアカウントの権限で実行する。sudo を持つアカウントなら
+  Muse も sudo を使える。Bot を置くホストでは `install.sh --run-as <専用アカウント>` で
+  sudo を持たない専用アカウントを選ぶ (`examples/command_guard` で実行前の検査も足せる)
+- ペアリングはスマートフォンでの操作が要るので、自動化できない
+- Link はチャットの一覧・作成・改名・アーカイブ・削除をできない (`muse-mcp` の README)。
+  サイドチャットは「新しい ID に送る」ことでしか作れず、題名も付けられない
+
+## 4. Muse との接続方式の選定
+
+| 方式 | 受信 (Muse → Discord) | 長所 | 短所 |
+|---|---|---|---|
+| A. CLI を呼ぶ (`musegadget send-user-msg --session-id … --wait`) | `--wait` の戻り値だけ | 最も簡単 | 1 通ごとにプロセスを起こす。待っている間に来た 2 通目は直列化される。Muse から後で届く返答や、`--wait` を過ぎた返答を取れない。イベント駆動にならない |
+| **B. ローカルソケットを直接使う** | `subscribe_chat` の NDJSON | イベント駆動。asyncio でそのまま書ける。資格情報が要らない。`musegadget` パッケージを import しないので、Python の版や venv がサービスと独立する | プロトコルはサービスの docstring にあるだけで、公開 API として版管理されていない |
+| C. SDK を直接使う (`LinkSession` を自プロセスで持つ) | `subscribe_chat` | 履歴 API なども使える | 別のデバイスとしてペアリングが要る。サービスと同じホストで動かすと識別子・Bluetooth がぶつかる。SDK の内部 API に依存する |
+| D. `muse-mcp` を挟む | `events` ツール | チャット管理の道具が揃っている | MCP サーバという中継層が 1 つ増える。Muse 側に bridge 用チャットの準備も要る |
+
+**B を採る。** 要件の「イベント駆動」と「中継サーバを挟まない」を両方満たし、
+Bot は資格情報を持たない (SDK トークンは `musegadget` サービスだけが持つ)。
+プロトコルの変化に備え、ソケットの扱いは `muse/client.py` に閉じ込め、
+テストではプロトコルを模した偽サーバを使う。将来 C に替えるときも、この層だけを差し替える。
+
+このため、当初の案にあった `MUSE_SDK_TOKEN` は **Bot の `.env` には置かない**。
+SDK トークンは `musegadget` のインストール時に渡し、サービスが root だけが読める場所に保存する。
+
+## 5. ルーティング方式の比較
+
+| 方式 | 中身 | 評価 |
+|---|---|---|
+| ハブ＆スポーク | Bot はすべてを Muse の「受付用サイドチャット」へ送り、Muse (エージェント) が `thread_id` ごとに専用サイドチャットを作って振り分ける | 振り分けを LLM の判断に頼るので、取り違え・取りこぼしが起きうる。Link はチャットを作れないので、Muse 側にチャットを操作する仕組み (`muse-mcp` の bridge チャット相当) が別に要る。返答をどのスレッドへ返すかも、Muse の書式に頼ることになる |
+| **直接対応付け** | Bot が `thread_id` ごとに新しい `session_id` (UUID v4) を作り、SQLite に対応を保存して、そのサイドチャットへ直接送る | 新しい ID への送信でサイドチャットが作られるので、Muse 側に準備が要らない。返答はサイドチャットごとの購読で届くので、どのスレッドの返答かが決まっている |
+
+**直接対応付けを採る。** 決定的で、Muse 側の振る舞いに頼らない。
+`session_id` は乱数の UUID v4 にする。スレッド ID から決定的に作る (UUID v5 など) と、
+SQLite を失って作り直したときに既存のサイドチャットへつながり、購読の再生で過去の返答を
+Discord に重複して流してしまう。SQLite は対応表の正本なので、運用手順でバックアップを取る。
+
+## 6. 全体構成
+
+```text
+ Discord Gateway                                         musegadget サービス
+ (discord.py)                                            (Link 接続を保持)
+      │ on_message                                              ▲  │
+      ▼                                                         │  │ NDJSON
+ ┌──────────────┐   ForumMessage   ┌──────────────┐  send       │  │ chat_event
+ │ discord_io   │ ───────────────▶ │   bridge     │ ────────────┘  │
+ │ (filter・変換)│                  │ (送信キュー)  │                 │
+ └──────────────┘                  │              │ ◀───────────────┘
+      ▲                            │ subscription │  subscribe(session_id)
+      │ thread.send                │ manager      │
+      └─────────────────────────── │ (返答の組立)  │
+                                   └──────┬───────┘
+                                          │
+                                       SQLite
+                         (thread_map / inbound_messages / outbound_messages)
+```
+
+## 7. ディレクトリ構成
+
+```text
+.
+├── pyproject.toml            # uv で管理。依存: discord.py, python-dotenv
+├── uv.lock
+├── .python-version
+├── .env.example              # 値を空にした設定の例
+├── .gitignore                # .env, data/, *.sqlite3 などを含める
+├── README.md                 # セットアップ手順 (musegadget の導入、Discord Bot の作り方)
+├── deploy/
+│   └── systemd/muse-discord-bridge.service
+├── docs/
+│   └── superpowers/specs/    # 設計書
+├── src/muse_discord_bridge/
+│   ├── __init__.py
+│   ├── __main__.py           # python -m muse_discord_bridge
+│   ├── app.py                # 部品を組み立てて起動・停止する
+│   ├── config.py             # 環境変数から Settings を作る
+│   ├── logging_setup.py      # JSON 1 行のログ
+│   ├── store.py              # SQLite (スキーマとマイグレーション、リポジトリ)
+│   ├── bridge.py             # 送信キュー、購読の管理、返答の組立と投稿
+│   ├── discord_io/
+│   │   ├── __init__.py
+│   │   ├── bot.py            # discord.Client。イベントを bridge へ渡す
+│   │   ├── filters.py        # 転送対象かどうかの判定
+│   │   ├── models.py         # ForumMessage, Attachment
+│   │   └── formatting.py     # Muse 向けの本文、Discord 向けの分割
+│   └── muse/
+│       ├── __init__.py
+│       ├── client.py         # ローカルソケットのクライアント (send / subscribe / muse_name)
+│       └── events.py         # chat_event の解釈、返答の確定を検出する
+└── tests/
+    ├── fakes/
+    │   ├── fake_musegadget.py  # ソケットのプロトコルを模した偽サーバ
+    │   └── fake_discord.py
+    ├── test_config.py
+    ├── test_store.py
+    ├── test_muse_client.py
+    ├── test_muse_events.py
+    ├── test_discord_filters.py
+    ├── test_formatting.py
+    └── test_bridge.py
+```
+
+`discord_io` という名前は、PyPI の `discord` パッケージと名前がぶつからないようにするため。
+
+## 8. SQLite スキーマ
+
+標準ライブラリの `sqlite3` を使う。WAL モード、`foreign_keys=ON`。版は `PRAGMA user_version` で管理し、
+起動時に順に上げる。Discord の ID (snowflake) は 64 ビット整数なので `INTEGER` で持つ。
+時刻は UTC の ISO 8601 文字列。
+
+```sql
+-- スレッドとサイドチャットの対応 (1 対 1)
+CREATE TABLE thread_map (
+    discord_thread_id   INTEGER PRIMARY KEY,
+    forum_channel_id    INTEGER NOT NULL,
+    guild_id            INTEGER NOT NULL,
+    thread_title        TEXT    NOT NULL,
+    muse_session_id     TEXT    NOT NULL UNIQUE,   -- UUID v4。Bot が作る
+    status              TEXT    NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active', 'archived')),
+    created_at          TEXT    NOT NULL,
+    updated_at          TEXT    NOT NULL
+);
+
+-- Discord → Muse。message_id で冪等にする
+CREATE TABLE inbound_messages (
+    discord_message_id  INTEGER PRIMARY KEY,
+    discord_thread_id   INTEGER NOT NULL REFERENCES thread_map(discord_thread_id),
+    state               TEXT    NOT NULL
+                        CHECK (state IN ('pending', 'sending', 'sent', 'failed', 'unknown')),
+    attempts            INTEGER NOT NULL DEFAULT 0,
+    muse_message_id     TEXT,          -- 受理の確認にあった ID。Muse 側でのエコー判定に使う
+    last_error          TEXT,
+    received_at         TEXT    NOT NULL,
+    updated_at          TEXT    NOT NULL
+);
+CREATE INDEX inbound_messages_state ON inbound_messages(state);
+
+-- Muse → Discord。Muse のメッセージ ID で冪等にする
+CREATE TABLE outbound_messages (
+    muse_message_id     TEXT    PRIMARY KEY,
+    muse_session_id     TEXT    NOT NULL REFERENCES thread_map(muse_session_id),
+    state               TEXT    NOT NULL
+                        CHECK (state IN ('pending', 'posted', 'failed')),
+    attempts            INTEGER NOT NULL DEFAULT 0,
+    body                TEXT,          -- 投稿するまでの本文。posted になったら NULL にする
+    discord_message_ids TEXT,          -- 2000 字で分割して投稿した ID の JSON 配列
+    last_error          TEXT,
+    created_at          TEXT    NOT NULL,
+    updated_at          TEXT    NOT NULL
+);
+CREATE INDEX outbound_messages_state ON outbound_messages(state);
+```
+
+Discord → Muse の本文はデータベースに保存しない。再送が要るときは Discord から読み直せる。
+Muse → Discord の本文は、Muse から読み直す手段がソケットに無いので、投稿し終えるまでだけ `body` に持つ。
+
+**状態の遷移**
+
+- `inbound_messages`: `pending` → `sending` → `sent`。送られていないことが確定した失敗は
+  `pending` に戻して再試行し、上限を超えたら `failed`。送ったかどうか分からなければ `unknown`。
+  起動時に `sending` のまま残っている行は `unknown` にする (二重送信より取りこぼしを選ぶ)
+- `outbound_messages`: `pending` → `posted`。Discord への投稿が恒久的に失敗したら `failed`
+
+## 9. データの流れ
+
+### 9.1 Discord → Muse
+
+1. `on_message` を受ける。次のどれかに当たれば無視する
+   - 作者が Bot (`message.author.bot`)、自分自身、または Webhook
+   - チャンネルが `discord.Thread` でない、または `thread.parent_id` が設定のフォーラムチャンネルでない
+   - システムメッセージ (`message.type` が `default` / `reply` 以外)
+   - 本文も添付も空
+2. `ForumMessage` に変換する: `thread_id`、`thread_title`、`message_id`、`author` (表示名と ID)、
+   `content`、`attachments` (ファイル名・URL・MIME タイプ・サイズ)、`is_starter`
+   (フォーラムの最初の投稿は `message.id == thread.id`)
+3. `inbound_messages` に `pending` で `INSERT OR IGNORE`。挿入できなければ処理済みなので終える
+4. スレッドごとの送信キューに積む。キューはスレッドごとに 1 つのワーカーが順に処理する
+   (スレッド内の順序を保ち、スレッド間は並行)
+5. ワーカーは対応表を引き、無ければ UUID v4 で `session_id` を作って `thread_map` に入れる
+6. `sending` にしてソケットへ送る。受理の確認が返れば `sent` にし、`muse_message_id` を残す
+7. そのサイドチャットの購読が無ければ、購読を始める (新しいサイドチャットは送信の後でないと購読できない)
+
+`on_thread_create` は使わない。フォーラムの最初の投稿も `on_message` で届くので、
+対応表の作成は 5 で一か所にまとめる。
+
+### 9.2 Muse → Discord
+
+1. 購読マネージャは、`status = 'active'` の対応ごとに購読を 1 本持つ。起動時に全件を開き、
+   9.1 の 7 で新しいものを足す
+2. 購読が終わったら (サービスの再接続、ソケットのエラー)、指数バックオフ (1 秒から 60 秒、ゆらぎ付き) で張り直す
+3. 受けたイベントを `muse/events.py` に通し、**確定した返答** (`role` が無いか `assistant` で、
+   `delta.message_done` か `message.assistant` を受けたもの) を取り出す。`message.user` は転送しない
+4. `outbound_messages` に `pending` で本文と一緒に `INSERT OR IGNORE`。既にある行が `posted` なら捨てる
+   (購読の再生による重複はここで止まる)。`pending` のまま残っている行なら投稿をやり直す
+5. 本文を 2000 字以内に分割してスレッドへ投稿し、`posted` にする。
+   投稿は `allowed_mentions=AllowedMentions.none()` で行い、誰にも通知を飛ばさない
+6. サイドチャットごとに投稿は直列に行う (購読 1 本につきワーカー 1 つ)
+
+### 9.3 メッセージの書式
+
+Muse へ送る本文 (Muse が読む文脈になる):
+
+```text
+[Discord] スレッド「<thread_title>」 (thread_id: <id>, message_id: <id>)
+投稿者: <表示名> (<author_id>)
+
+<content>
+
+添付:
+- <filename> (<content_type>, <size> bytes): <url>
+```
+
+スレッドの最初の投稿には、1 行目の後に
+「このサイドチャットは Discord のフォーラムスレッドと連携しています。あなたの返答は、そのスレッドへ投稿されます。」
+を足す。
+
+Discord へは Muse の返答本文をそのまま投稿する。2000 字を超えたら、段落・行・空白の順に区切りを探して分割する。
+
+## 10. 非機能要件
+
+**冪等性**: Discord 側は `inbound_messages` の主キー (message_id)、Muse 側は `outbound_messages` の主キー
+(Muse の message_id) で二重処理を防ぐ。どちらも「先に行を作ってから処理する」。
+
+**無限ループ防止**: 二重にかける。
+
+- Discord 側: Bot・自分自身・Webhook の投稿は転送しない
+- Muse 側: 転送するのは `role = assistant` の返答だけ。Bot が送ったメッセージは `message.user` として
+  戻ってくるが、転送しない
+
+**リトライ**
+
+| 失敗 | 送られたか | 扱い |
+|---|---|---|
+| ソケットにつながらない (サービス停止、ファイル無し) | いいえ | バックオフして再試行 |
+| `"not connected to the Muse"`、`"…it was not sent"` | いいえ | バックオフして再試行 |
+| `{"ok": false, "status": 5xx}` | いいえ | バックオフして再試行 |
+| `{"ok": false, "status": 4xx}`、入力の検証エラー | いいえ | 再試行せず `failed` |
+| 送った後、確認が来ないまま時間切れ・切断 | 分からない | 再試行せず `unknown` |
+
+再試行は既定で 5 回まで (1 秒から 30 秒の指数バックオフ)。`failed` と `unknown` になったら、
+元の Discord メッセージに ⚠️ のリアクションを付けて利用者に知らせる。
+起動時は、`inbound_messages` の `pending` の行を送信キューに積み直し (本文は Discord から読み直す)、
+`outbound_messages` の `pending` の行を `body` から投稿し直す。
+Discord への投稿は discord.py がレート制限 (429) を扱う。5xx は再試行、403 / 404 は `failed`。
+
+**構造化ログ**: 標準ライブラリの `logging` に JSON フォーマッタを付け、1 行 1 レコードで標準出力へ出す
+(systemd なら journald が拾う)。`thread_id`、`message_id`、`session_id`、`muse_message_id`、
+`attempt`、`state` を項目として持つ。本文は INFO 以上に出さない (文字数だけを出す)。
+トークンはどのレベルでも出さない。
+
+**常駐**: systemd のシステムユニットで動かす (`deploy/systemd/`)。`musegadget.service` の後に起動し、
+`Restart=on-failure`。Bot 専用のアカウントで動かし、ソケットのグループ (Muse のコマンドを実行する
+アカウントのグループ) を `SupplementaryGroups` で足す。状態は `StateDirectory` に置く。
+Docker はソケットとグループの受け渡しが増えるので MVP では採らない。
+
+**停止**: SIGTERM で新しい受付を止め、送信中の要求を上限時間付きで待ち、購読を閉じて、データベースを閉じる。
+
+## 11. 設定 (環境変数)
+
+| 変数 | 必須 | 既定値 | 内容 |
+|---|---|---|---|
+| `DISCORD_BOT_TOKEN` | ○ | | Discord Bot のトークン |
+| `DISCORD_FORUM_CHANNEL_ID` | ○ | | 対象のフォーラムチャンネルの ID |
+| `MUSEGADGET_SOCKET` | | `/run/musegadget/musegadget.sock` | `musegadget` サービスのソケット。SDK と同じ変数名 |
+| `BRIDGE_DB_PATH` | | `./data/bridge.sqlite3` | SQLite のファイル |
+| `BRIDGE_SEND_MAX_ATTEMPTS` | | `5` | Muse への送信の再試行の上限 |
+| `MUSE_ACK_TIMEOUT_S` | | `30` | 送信してから受理の確認を待つ時間 |
+| `LOG_LEVEL` | | `INFO` | ログの水準 |
+| `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 設定すると、受けた生イベントをこのファイルに JSONL で追記する (13 章の調査用) |
+
+開発時は `.env` を `python-dotenv` で読む。systemd では `EnvironmentFile=` で読む。
+`.env` は `.gitignore` に入れ、リポジトリには値を空にした `.env.example` だけを置く。
+
+Discord 側の準備: Developer Portal で Bot を作り、**Message Content Intent** を有効にする。
+Gateway の intents は `guilds`、`guild_messages`、`message_content`。
+フォーラムでの権限は「チャンネルを見る」「スレッドでメッセージを送信」「メッセージ履歴を読む」「リアクションの追加」。
+
+## 12. テスト方針
+
+- 単体テストはネットワークも実機も使わない。`pytest` と `pytest-asyncio`
+- `tests/fakes/fake_musegadget.py`: asyncio の Unix ソケットサーバで 3.2 のプロトコルを模す。
+  送信への応答、購読のイベント列、エラー、途中切断を台本で指定できるようにする
+- Discord 側は、判定・変換・分割を純粋関数にしてテストする。`bridge` は `DiscordPoster` という
+  小さな Protocol 越しに投稿するので、偽物を差し込める
+- `bridge` の結合テストで、ループ防止、重複排除 (同じ message_id の 2 回目、購読の再生)、
+  再試行と `unknown` の扱い、スレッド内の順序を確かめる
+- CI (GitHub Actions) で `ruff check`、`ruff format --check`、`pytest` を回す
+- 実機での確認は手順書に従って手で行う (13 章、14 章の Issue)
+
+## 13. 実機でしか確かめられないこと
+
+ペアリング済みの `musegadget` サービスと Discord Bot がそろってから確かめる。
+結果に応じて `muse/events.py` と `bridge.py` を直す。
+
+1. 返答の確定は `delta.message_done` と `message.assistant` のどちらで (あるいは両方で) 届くか。実イベントの形
+2. 新しいサイドチャットに送った直後に購読したとき、最初の返答を再生で受け取れるか (取りこぼさないか)
+3. 購読を開いたときに再生される範囲 (直近だけか、チャット全体か)
+4. `session_id` を付けない購読が、サイドチャットのイベントも含むか
+   (含むなら、購読をスレッドごとに張らず 1 本にまとめられる)
+5. 受理の確認 (`response`) の実際の形
+6. サイドチャットが Muse アプリでどう見えるか (題名は自動で付くか)
+
+調べるために、受けた生イベントを JSONL に書き出すデバッグ用の設定 (`BRIDGE_RECORD_EVENTS_PATH`) を
+用意する。書き出したファイルには会話の中身が入るので、リポジトリに入れない。
+
+## 14. MVP までの実装ステップ
+
+| # | 内容 | 依存 |
+|---|---|---|
+| 1 | 土台: `pyproject.toml` (uv)、パッケージの骨組み、`config.py`、`logging_setup.py`、`.env.example`、`.gitignore`、pytest・ruff、CI | なし |
+| 2 | `store.py`: スキーマ、マイグレーション、リポジトリの操作とテスト | 1 |
+| 3 | `muse/client.py` と偽サーバ: 送信 (失敗の分類つき)、購読、`muse_name` | 1 |
+| 4 | `muse/events.py`: イベントの解釈と、確定した返答の取り出し | 1 |
+| 5 | `discord_io/` の判定・変換・書式・分割 | 1 |
+| 6 | `bridge.py`・`discord_io/bot.py`・`app.py`: 送信キュー、購読マネージャ、投稿、起動と停止 | 2, 3, 4, 5 |
+| 7 | 常駐: systemd ユニット、README のセットアップ手順 | 1 (設定名は 11 章で固定) |
+| 8 | 実機での E2E 確認と 13 章の確認 | 6, 7、`musegadget` のペアリング、Discord Bot |
+
+2〜5 と 7 は互いに独立なので並行して進める。
+
+## 15. 後回しにするもの
+
+- Bot が止まっていた間の Discord の投稿の取り込み (起動時にスレッドの履歴を読む)
+- 画像の添付を `image` で送る
+- Muse が考えている間、Discord に「入力中」を出す (`agent.status`)
+- 確定後に本文が直されたときの、Discord のメッセージの編集
+- Muse アプリから人が打ったメッセージの Discord への転送 (確認の ID でエコーを除く)
+- スレッドのアーカイブ・削除の追従、使われない購読を閉じる
+- Webhook を使い、Muse の名前 (`muse_name`) で投稿する
+- Docker での常駐

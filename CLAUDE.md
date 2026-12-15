@@ -52,28 +52,38 @@ fork やキャッシュに残り、コミット SHA を指定すれば GitHub �
 `gh pr merge <番号> --merge --delete-branch` で両方が消え、手元は `main` に戻って最新になる。
 手元に残るリモート追跡ブランチは `git fetch --prune` で消す。
 
-## 現状 (2026-12-15)
+## 構成 (2026-12-15 決定)
 
-中身は見出しだけの `README.md` しかない。言語・ランタイム・依存・ビルド/テスト/起動の
-コマンドはまだ決まっていない。決めたら、この節を「コマンド」と「構成」の節に置き換える。
-コマンドは実際に動かして確かめたものだけを書く。
+正本は設計書 `docs/superpowers/specs/2026-12-15-muse-discord-bridge-design.md`。
+ここには決めたことと理由だけを置く。
+
+- **言語**: Python (asyncio、discord.py、標準ライブラリの sqlite3)。依存は uv で管理する。
+  Muse Gadget SDK の Linux 版が Python で、Muse とのやりとりも JSON 行なので、asyncio でそのまま書ける
+- **Muse との接続**: `musegadget` サービス (Muse Gadget SDK の Linux 版) のローカル Unix ソケットを
+  直接使う。送信は `{"message", "session_id"}`、受信は `{"op": "subscribe_chat"}` の NDJSON。
+  イベント駆動になり、Bot は SDK トークンを持たずに済む。CLI (`musegadget send-user-msg --wait`) は
+  後から届く返答を受け取れず、SDK の直接利用は別のペアリングが要るので採らない
+- **接続先の Muse**: `musegadget` サービスがペアリングした Muse に決まる。Bot 側の設定はソケットのパスだけ
+- **対応付け**: スレッドとサイドチャットを 1 対 1 で結ぶ。`session_id` は Bot が UUID v4 で作り、
+  対応表は SQLite に持つ。Muse が知らない `session_id` に送るとサイドチャットが作られるので、
+  Muse 側の準備が要らない。Muse 側で振り分ける方式は、振り分けを LLM の判断に頼るので採らない
+- **無限ループの防止**: 二重にかける。Discord 側は Bot・Webhook の投稿を無視し、Muse 側は
+  `role = assistant` の返答だけを転送する
+- **常駐**: systemd。`musegadget` のソケットのグループに入れた専用アカウントで動かす
 
 手元のマシンに固有の前提 (ランタイムの管理方法やシェルの癖など) は、各自のホームの
 `CLAUDE.md` に書く。ここには書き写さない。
 
-## 未決定のこと
+## まだ決まっていないこと
 
-決まったら、理由と一緒にこの節から「構成」へ移す。
-
-- Muse のサイドチャットに外から投稿し、新着を受け取る手段 (API・Webhook・CLI のどれか。
-  そもそも公開されているか)。イベント駆動にできるかはここで決まるので、最初に確かめる
-- 接続先の Muse とその指定方法。個体名や ID はここに書かず、ローカル設定から読む
-- フォーラムの投稿 (スレッド) とサイドチャットの対応付けと、その対応表の保存先
-- Bot が転送したメッセージを反対側で再び拾わない仕組み。双方向なので、無いと無限に往復する
-- 常駐のさせ方 (launchd・Docker・別ホストなど)
+- ビルド・テスト・起動のコマンド。土台の Issue で決め、実際に動かして確かめたものだけを
+  「コマンド」の節に書く
+- 実機でしか確かめられない Muse のイベントの振る舞い (設計書の 13 章)。確かめたら設計書と実装を直す
 
 ## Muse について分かっていること
 
 - superpowers プラグインの Muse 用対応表 (`references/muse-tools.md`) によれば、Muse は
   `bash`・`read_file`・`subagent_spawn` などのツールを持ち、CLI は `muse`、プロジェクト直下の
   `CLAUDE.md` / `AGENTS.md` を読む。このファイルは Muse にも読まれうる
+- `musegadget` サービスを入れたマシンでは、Muse がインストール時に選んだアカウントの権限で
+  シェルを実行できる (`system.run`)。Bot を置くホストでは、sudo を持たない専用アカウントを選ぶ
