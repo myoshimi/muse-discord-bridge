@@ -49,6 +49,9 @@ class Settings:
     allowed_user_ids: frozenset[int] = frozenset()
     allowed_role_ids: frozenset[int] = frozenset()
     allow_everyone: bool = False
+    # Edit the Discord messages of a reply Muse corrected later (#16). Off until the
+    # event behaviour is checked on a real device (design 13).
+    edit_corrections: bool = False
 
     def __repr__(self) -> str:
         # Keep the token out of reprs, tracebacks and debug logs.
@@ -62,7 +65,8 @@ class Settings:
             f"subscription_idle_hours={self.subscription_idle_hours}, "
             f"allowed_user_ids={sorted(self.allowed_user_ids)}, "
             f"allowed_role_ids={sorted(self.allowed_role_ids)}, "
-            f"allow_everyone={self.allow_everyone})"
+            f"allow_everyone={self.allow_everyone}, "
+            f"edit_corrections={self.edit_corrections})"
         )
 
 
@@ -114,11 +118,13 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     if allow_everyone is False and allowed_user_ids == frozenset() == allowed_role_ids:
         problems.append(NO_ALLOWLIST)
 
+    edit_corrections = _flag(text("BRIDGE_EDIT_CORRECTIONS"), "BRIDGE_EDIT_CORRECTIONS", problems)
+
     if problems:
         raise ConfigError(problems)
     assert token is not None and forum_channel_id is not None
     assert allowed_user_ids is not None and allowed_role_ids is not None
-    assert allow_everyone is not None
+    assert allow_everyone is not None and edit_corrections is not None
     return Settings(
         discord_bot_token=token,
         discord_forum_channel_id=forum_channel_id,
@@ -132,6 +138,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         allowed_user_ids=allowed_user_ids,
         allowed_role_ids=allowed_role_ids,
         allow_everyone=allow_everyone,
+        edit_corrections=edit_corrections,
     )
 
 

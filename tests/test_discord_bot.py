@@ -385,3 +385,85 @@ async def test_a_deleted_thread_in_the_forum_is_handed_on(bot, recorder):
     await bot.on_raw_thread_delete(discord.RawThreadDeleteEvent(thread_payload()))
 
     assert recorder.thread_events == [("delete", THREAD_ID, None)]
+
+
+def thread_with_bot_post(monkeypatch, bot) -> tuple[FakeThread, FakeMessage]:
+    thread = FakeThread()
+    posted = FakeMessage(channel=thread, author=FakeMember(id=BOT_USER_ID, bot=True))
+    thread.messages[posted.id] = posted
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+    return thread, posted
+
+
+async def test_edit_message_replaces_the_content_with_mentions_disabled(bot, monkeypatch):
+    _, posted = thread_with_bot_post(monkeypatch, bot)
+
+    found = await DiscordClientPort(bot).edit_message(THREAD_ID, posted.id, "@everyone 直した")
+
+    assert found is True
+    [kwargs] = posted.edits
+    assert kwargs["content"] == "@everyone 直した"
+    mentions = kwargs["allowed_mentions"]
+    assert (mentions.everyone, mentions.users, mentions.roles) == (False, False, False)
+
+
+async def test_edit_message_of_a_deleted_message_is_false(bot, monkeypatch):
+    _, posted = thread_with_bot_post(monkeypatch, bot)
+    posted.deleted = True
+
+    assert await DiscordClientPort(bot).edit_message(THREAD_ID, posted.id, "x") is False
+
+
+async def test_edit_message_in_a_thread_that_is_gone_is_false(bot, monkeypatch):
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: None)
+
+    async def fetch_channel(channel_id: int) -> None:
+        raise http_error(discord.NotFound, 404)
+
+    monkeypatch.setattr(bot, "fetch_channel", fetch_channel)
+
+    assert await DiscordClientPort(bot).edit_message(THREAD_ID, 4242, "x") is False
+
+
+@pytest.mark.parametrize(
+    ("error", "permanent"),
+    [
+        (http_error(discord.Forbidden, 403), True),
+        (http_error(discord.HTTPException, 400), True),
+        (http_error(discord.DiscordServerError, 503), False),
+        (OSError("connection reset"), False),
+    ],
+)
+@pytest.mark.parametrize("operation", ["edit", "delete"])
+async def test_edit_and_delete_failures_are_classified(
+    bot, monkeypatch, error, permanent, operation
+):
+    _, posted = thread_with_bot_post(monkeypatch, bot)
+
+    async def fail(*args: Any, **kwargs: Any) -> None:
+        raise error
+
+    setattr(posted, operation, fail)
+    port = DiscordClientPort(bot)
+
+    with pytest.raises(DiscordError) as caught:
+        if operation == "edit":
+            await port.edit_message(THREAD_ID, posted.id, "x")
+        else:
+            await port.delete_message(THREAD_ID, posted.id)
+    assert caught.value.permanent is permanent
+
+
+async def test_delete_message_deletes_it(bot, monkeypatch):
+    _, posted = thread_with_bot_post(monkeypatch, bot)
+
+    await DiscordClientPort(bot).delete_message(THREAD_ID, posted.id)
+
+    assert posted.deleted is True
+
+
+async def test_delete_message_of_a_message_already_gone_is_not_an_error(bot, monkeypatch):
+    _, posted = thread_with_bot_post(monkeypatch, bot)
+    posted.deleted = True
+
+    await DiscordClientPort(bot).delete_message(THREAD_ID, posted.id)

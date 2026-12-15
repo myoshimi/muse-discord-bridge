@@ -8,6 +8,7 @@ service (design doc 13). Nothing here does I/O.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from collections import OrderedDict
@@ -48,6 +49,34 @@ class AssistantReply:
     message_id: str
     text: str
     parent_message_id: str | None
+
+
+@dataclass(frozen=True)
+class AssistantCorrection:
+    """New final text for an assistant message already returned as an :class:`AssistantReply`.
+
+    It comes from a later ``message.assistant`` row of the same subscription whose
+    cleaned text differs from the text last returned for that message.
+    """
+
+    session_id: str
+    message_id: str
+    text: str
+
+
+_SPACE_RUNS = re.compile("[ \t]+")
+_BLANK_RUNS = re.compile("\n{3,}")
+
+
+def comparable_text(text: str) -> str:
+    """``text`` as compared to tell a real correction from a difference in whitespace.
+
+    Runs of spaces and tabs become one space, spaces at the start and end of each line
+    go, runs of blank lines become one, and blank lines at either end go. Only for
+    comparing: the text relayed keeps its whitespace.
+    """
+    lines = (_SPACE_RUNS.sub(" ", line).strip(" ") for line in text.split("\n"))
+    return _BLANK_RUNS.sub("\n\n", "\n".join(lines)).strip("\n")
 
 
 def _payload(event: dict) -> dict:
@@ -169,11 +198,25 @@ class _InProgress:
         return True
 
 
+class _Final:
+    """An assistant message already returned; ``digest`` is that of its last returned text."""
+
+    __slots__ = ("digest",)
+
+    def __init__(self, text: str) -> None:
+        self.digest = _digest(text)
+
+
+def _digest(text: str) -> bytes:
+    return hashlib.blake2b(comparable_text(text).encode("utf-8"), digest_size=16).digest()
+
+
 class ReplyAssembler:
     """Follows one chat subscription and returns each assistant reply once, when final.
 
     Use one assembler per subscription stream and feed it every ``event`` in
-    order. :meth:`feed` returns the replies that became final with that event:
+    order. :meth:`feed` returns the replies that became final with that event, and the
+    corrections of replies returned before:
 
     * Only ``delta.message_start`` / ``delta.text_append`` / ``delta.message_done`` /
       ``message.assistant`` events whose ``role`` is absent or ``"assistant"`` count.
@@ -193,9 +236,13 @@ class ReplyAssembler:
     * Control characters other than tab and newline, and lone surrogates, are
       removed, and the text is trimmed. Text over :data:`MAX_REPLY_CHARS` is cut
       and ends with a note saying so.
-    * Each message id is returned at most once. A later ``message.assistant`` row
-      for a returned id (a correction) is only logged at DEBUG: editing the
-      relayed post is not supported yet.
+    * Each message id is returned at most once as an :class:`AssistantReply`. A later
+      ``message.assistant`` row for it that is ready and whose final text (cleaned
+      and cut the same way) is non-empty and differs from the text last returned,
+      other than in whitespace (:func:`comparable_text`), gives an
+      :class:`AssistantCorrection`. Other events for it are ignored.
+      Corrections are only seen within one subscription: a new assembler takes a
+      replayed row for the first time and returns it as a reply.
     * ``seq`` repeats are replays and are dropped. Message rows (``message.user``,
       ``message.assistant``) and live events (deltas, statuses) are numbered
       apart, so each is compared only with its own series, as upstream does. A
@@ -213,14 +260,15 @@ class ReplyAssembler:
             raise ValueError("max_tracked must be at least 1")
         self._session_id = session_id
         self._max_tracked = max_tracked
-        # Message id -> its unfinished state, or None once it is final.
-        self._tracked: OrderedDict[str, _InProgress | None] = OrderedDict()
+        # Message id -> its unfinished state, or what was last returned once it is final.
+        self._tracked: OrderedDict[str, _InProgress | _Final] = OrderedDict()
         # Message rows carry the chat's own numbering; live delta and status events
         # carry another. Each is checked only against its own series.
         self._last_seq: dict[str, int] = {}
 
-    def feed(self, event: dict) -> list[AssistantReply]:
-        """Read one chat event; returns the replies that became final with it."""
+    def feed(self, event: dict) -> list[AssistantReply | AssistantCorrection]:
+        """Read one chat event; returns the replies that became final with it, or a
+        correction of a reply returned before."""
         if not isinstance(event, dict) or event.get("type") != "event":
             return []
         payload = event.get("payload")
@@ -233,13 +281,8 @@ class ReplyAssembler:
         if message_id is None:
             return []
         progress = self._progress(message_id)
-        if progress is None:
-            if name == "message.assistant":
-                log.debug(
-                    "ignoring a later row for a reply already final",
-                    extra={"session_id": self._session_id, "muse_message_id": message_id},
-                )
-            return []
+        if isinstance(progress, _Final):
+            return self._correction(name, payload, message_id, progress)
         progress.parent_message_id = _parent_id(payload) or progress.parent_message_id
         if name == "delta.message_start":
             progress.started = True
@@ -265,15 +308,36 @@ class ReplyAssembler:
         text = own_text or progress.row_text or streamed
         if not text:
             return []  # Not final yet: a later event (such as the row) may carry the text.
-        self._tracked[message_id] = None
+        text = self._capped(text, message_id)
+        self._tracked[message_id] = _Final(text)
         return [
             AssistantReply(
                 session_id=self._session_id,
                 message_id=message_id,
-                text=self._capped(text, message_id),
+                text=text,
                 parent_message_id=progress.parent_message_id,
             )
         ]
+
+    def _correction(
+        self, name: str, payload: dict, message_id: str, final: _Final
+    ) -> list[AssistantReply | AssistantCorrection]:
+        """A correction when a ready row brings new non-empty text for a returned reply."""
+        if name != "message.assistant" or payload.get("display_text_ready") is False:
+            return []
+        text = _completed_text(payload, message_id)
+        if not text:
+            return []
+        text = self._capped(text, message_id)
+        digest = _digest(text)
+        if digest == final.digest:
+            return []
+        final.digest = digest
+        log.info(
+            "a reply already final was corrected",
+            extra={"session_id": self._session_id, "muse_message_id": message_id},
+        )
+        return [AssistantCorrection(session_id=self._session_id, message_id=message_id, text=text)]
 
     def _capped(self, text: str, message_id: str) -> str:
         if len(text) <= MAX_REPLY_CHARS:
@@ -307,8 +371,8 @@ class ReplyAssembler:
         self._last_seq[series] = seq
         return False
 
-    def _progress(self, message_id: str) -> _InProgress | None:
-        """The message's unfinished state (new if unseen), or None if it is final."""
+    def _progress(self, message_id: str) -> _InProgress | _Final:
+        """The message's unfinished state (new if unseen), or its :class:`_Final` record."""
         if message_id in self._tracked:
             self._tracked.move_to_end(message_id)
             return self._tracked[message_id]
@@ -316,7 +380,7 @@ class ReplyAssembler:
         self._tracked[message_id] = progress
         while len(self._tracked) > self._max_tracked:
             dropped_id, dropped = self._tracked.popitem(last=False)
-            if dropped is not None:
+            if isinstance(dropped, _InProgress):
                 log.warning(
                     "forgot an unfinished reply to stay within max_tracked",
                     extra={"session_id": self._session_id, "muse_message_id": dropped_id},
