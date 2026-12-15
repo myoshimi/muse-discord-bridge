@@ -46,6 +46,15 @@ def _began(thread: discord.Thread) -> datetime:
     return discord.utils.snowflake_time(thread.id)
 
 
+def still_closed(client: BridgeBot, thread: discord.Thread) -> bool:
+    """Whether the thread is archived or locked now. ``thread`` may be a stale listing or
+    fetch (#48): a live post can have reopened it since, and the cache then holds it open."""
+    if not (thread.archived or thread.locked):
+        return False
+    live = client.get_channel(thread.id)
+    return not (isinstance(live, discord.Thread) and not (live.archived or live.locked))
+
+
 class _GaveUp(Exception):
     """Discord refused (``error.permanent``) or kept failing until the attempts ran out."""
 
@@ -189,7 +198,7 @@ class Backfill:
             # No await from here to the next thread: a time-out never splits a thread's posts.
             self._threads_left -= 1
             handed = sum(1 for post in found.posts if self._on_forum_message(post))
-            if handed and self._still_closed(thread):
+            if handed and still_closed(self._client, thread):
                 # Taking a post makes the mapping active again (a live post unarchives its
                 # thread); this one is still closed, so its side chat is not followed (#18).
                 self._on_thread_update(thread.id, closed=True)
@@ -208,14 +217,6 @@ class Backfill:
             "backfill finished",
             extra={"threads": read, "old_threads": old_threads, "relayed": relayed},
         )
-
-    def _still_closed(self, thread: discord.Thread) -> bool:
-        """Whether the thread is archived or locked now. ``thread`` may be a stale listing
-        (#48): a live post can have reopened it since, and the cache then holds it open."""
-        if not (thread.archived or thread.locked):
-            return False
-        live = self._client.get_channel(thread.id)
-        return not (isinstance(live, discord.Thread) and not (live.archived or live.locked))
 
     async def _archived(self, forum: Any, cutoff: datetime) -> list[discord.Thread]:
         """The forum's threads archived since ``cutoff`` (Discord lists the newest first)."""
@@ -395,7 +396,7 @@ class ThreadStateSync:
                 continue
             if channel.parent_id != self._forum_channel_id:
                 continue
-            if channel.archived or channel.locked:
+            if still_closed(self._client, channel):
                 closed += 1
                 self._on_thread_update(thread_id, closed=True)
         log.info(

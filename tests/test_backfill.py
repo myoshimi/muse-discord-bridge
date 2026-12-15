@@ -953,3 +953,27 @@ async def test_closed_and_deleted_threads_are_not_subscribed_and_failed_at_start
     assert store.get_thread(closed.id).status == "archived"
     assert store.get_thread(GONE_ID).status == "archived"
     assert [r for r in fake.requests if r.get("op") == "subscribe_chat"] == []
+
+
+async def test_a_thread_a_live_post_reopened_during_the_fetch_is_not_reported_closed(
+    bot, forum, channels
+):
+    # The fetched state is older than the live unarchive that arrived while waiting for it.
+    stale = a_thread(forum, archived=True)
+    live = a_thread(forum)
+    live.id = stale.id
+
+    async def fetch_channel(channel_id: int) -> Any:
+        channels.cache[channel_id] = live  # THREAD_UPDATE (unarchived) lands meanwhile
+        return stale
+
+    bot.fetch_channel = fetch_channel  # type: ignore[method-assign]
+    events: list[tuple[int, bool]] = []
+
+    await make_sync(
+        bot,
+        [stale.id],
+        on_thread_update=lambda thread_id, *, closed: events.append((thread_id, closed)),
+    ).run()
+
+    assert events == []
