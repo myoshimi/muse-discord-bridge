@@ -81,7 +81,7 @@ def reply_event(session_id: str, message_id: str, text: str) -> dict[str, Any]:
 
 async def wait_until(predicate: Callable[[], bool], within_s: float = 2.0) -> None:
     async with asyncio.timeout(within_s):
-        while not predicate():
+        while not predicate():  # noqa: ASYNC110 - polls the store, which has no events
             await asyncio.sleep(0.002)
 
 
@@ -107,9 +107,7 @@ def port() -> FakeDiscordPort:
     return FakeDiscordPort()
 
 
-def make_bridge(
-    fake: FakeMusegadget, store: Store, port: FakeDiscordPort, **kwargs: Any
-) -> Bridge:
+def make_bridge(fake: FakeMusegadget, store: Store, port: FakeDiscordPort, **kwargs: Any) -> Bridge:
     muse = MuseClient(fake.path, ack_timeout_s=0.5, connect_timeout_s=0.5, ready_timeout_s=0.5)
     kwargs.setdefault("timing", FAST)
     kwargs.setdefault("send_max_attempts", 3)
