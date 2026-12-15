@@ -188,6 +188,13 @@ class DiscordClientPort:
         except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
 
+    async def read_attachment(self, url: str) -> bytes:
+        # What discord.Attachment.read() does, from the URL kept in ForumMessage.
+        try:
+            return await self._client.http.get_from_cdn(url)
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+
     async def _thread(self, thread_id: int) -> discord.Thread:
         channel = self._client.get_channel(thread_id)
         if channel is None:

@@ -76,6 +76,11 @@ class DiscordPort(Protocol):
     async def add_reaction(self, thread_id: int, message_id: int, emoji: str) -> None:
         """React to a message in the thread."""
 
+    async def read_attachment(self, url: str) -> bytes:
+        """Download an attachment by its URL (they expire: use one read recently).
+
+        Raises :class:`DiscordError` when the download failed."""
+
 
 @dataclass(frozen=True)
 class Backoff:
