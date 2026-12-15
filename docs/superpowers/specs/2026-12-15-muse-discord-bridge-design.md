@@ -329,14 +329,20 @@ Muse → Discord の本文は、Muse から読み直す手段がソケットに�
 
 ### 9.2 Muse → Discord
 
-1. 購読マネージャは、`status = 'active'` の対応ごとに購読を 1 本持つ。起動時に全件を開き、
-   9.1 の 8 で新しいものを足す
+1. 購読マネージャは、`status = 'active'` の対応ごとに購読を 1 本持つ。起動時に
+   `Store.subscribable_threads` の全件 (`sent` か `unknown` の送信が 1 件以上ある対応) を開き、
+   9.1 の 8 で新しいものを足す。対応表は送信の前に作るので、Muse がまだ知らないサイドチャットの
+   対応もありうる。それを購読すると失敗し続けるので開かない
 2. 購読が終わったら (サービスの再接続、ソケットのエラー)、指数バックオフ (1 秒から 60 秒、ゆらぎ付き) で張り直す
 3. 受けたイベントを `muse/events.py` に通し、**確定した返答** (`role` が無いか `assistant` で、
    `delta.message_done` か `message.assistant` を受けたもの) を取り出す。`message.user` は転送しない
-4. `outbound_messages` に `pending` で本文と一緒に `INSERT OR IGNORE`。既にある行が `posted` なら捨てる
-   (購読の再生による重複はここで止まる)。`pending` のまま残っている行なら投稿をやり直す
-5. 本文を 2000 字以内に分割してスレッドへ投稿し、`posted` にする。
+4. `outbound_messages` に `pending` で本文と一緒に `INSERT OR IGNORE`。既にある行なら、状態によらず捨てる
+   (購読の再生による重複はここで止まる)。`pending` の行はワーカーが投稿している最中かもしれず、
+   やり直すと二重に投稿する。`pending` の行をやり直すのは、起動時 (`Store.pending_outbound`) と
+   ワーカー自身の再試行だけにする
+5. 本文を 2000 字以内に分割してスレッドへ投稿し、`posted` にする。分割した 1 通を投稿するたびに
+   その ID を記録する (`Store.record_outbound_chunk`)。途中で止まったら、記録した数の次の 1 通から再開する
+   (分割は同じ本文から同じ結果になる)。
    投稿は `allowed_mentions=AllowedMentions.none()` で行い、誰にも通知を飛ばさない
 6. サイドチャットごとに投稿は直列に行う (購読 1 本につきワーカー 1 つ)
 

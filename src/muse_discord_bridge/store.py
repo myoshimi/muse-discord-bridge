@@ -183,6 +183,8 @@ class Store:
         """Return the mapping of ``thread_id``, creating it with a new UUID v4 session if absent.
 
         An existing mapping keeps its session and status; only a changed title is updated.
+        An archived mapping stays archived: Discord unarchives a thread when someone posts in
+        it, so the bridge calls ``set_thread_status(thread_id, 'active')`` itself.
         """
         with self._transaction():
             existing = self.get_thread(thread_id)
@@ -214,6 +216,21 @@ class Store:
     def active_threads(self) -> list[ThreadMapping]:
         rows = self._conn.execute(
             f"SELECT {_THREAD_COLUMNS} FROM thread_map WHERE status = 'active' "
+            "ORDER BY discord_thread_id"
+        )
+        return [ThreadMapping(*row) for row in rows]
+
+    def subscribable_threads(self) -> list[ThreadMapping]:
+        """Active threads whose session the Muse may know: some message to it is ``sent`` or
+        ``unknown``.
+
+        A mapping is made before the first send, so a session whose sends all failed (or never
+        happened) does not exist on the Muse side, and subscribing to it would fail forever.
+        """
+        rows = self._conn.execute(
+            f"SELECT {_THREAD_COLUMNS} FROM thread_map AS t WHERE status = 'active' "
+            "AND EXISTS (SELECT 1 FROM inbound_messages AS i "
+            "WHERE i.discord_thread_id = t.discord_thread_id AND i.state IN ('sent', 'unknown')) "
             "ORDER BY discord_thread_id"
         )
         return [ThreadMapping(*row) for row in rows]
@@ -334,24 +351,27 @@ class Store:
     def accept_outbound(
         self, muse_message_id: str, session_id: str, body: str
     ) -> OutboundRecord | None:
-        """Record a Muse reply as ``pending`` with its body, and return what is to be posted.
+        """Record a new Muse reply as ``pending`` with its body and return it to be posted.
 
-        A reply already recorded is returned while it is still ``pending`` (an earlier try did
-        not finish; the stored body wins) and dropped (``None``) once ``posted`` or ``failed``,
-        which is how a replayed subscription is de-duplicated. The session must be mapped;
-        otherwise the foreign key raises :class:`sqlite3.IntegrityError`.
+        A reply already recorded, in any state, gives ``None``: that is how a replayed
+        subscription is de-duplicated, and a ``pending`` one may be in a worker's hands right
+        now. Pending replies are taken up again only through :meth:`pending_outbound` (at
+        startup) or by the worker's own retries. The session must be mapped; otherwise the
+        foreign key raises :class:`sqlite3.IntegrityError`.
         """
         with self._transaction():
             now = self._timestamp()
-            self._conn.execute(
+            cursor = self._conn.execute(
                 "INSERT OR IGNORE INTO outbound_messages "
                 "(muse_message_id, muse_session_id, state, body, created_at, updated_at) "
                 "VALUES (?, ?, 'pending', ?, ?, ?)",
                 (muse_message_id, session_id, body, now, now),
             )
+            if cursor.rowcount == 0:
+                return None
             record = self.get_outbound(muse_message_id)
         assert record is not None
-        return record if record.state == "pending" else None
+        return record
 
     def get_outbound(self, muse_message_id: str) -> OutboundRecord | None:
         row = self._conn.execute(
@@ -360,13 +380,45 @@ class Store:
         ).fetchone()
         return None if row is None else _outbound_record(row)
 
-    def mark_outbound_posted(self, muse_message_id: str, discord_message_ids: list[int]) -> None:
-        """Keep the IDs of the Discord messages the reply was split into; drop the body."""
+    def record_outbound_chunk(self, muse_message_id: str, discord_message_id: int) -> None:
+        """Append the ID of one posted chunk of a split reply, while it is ``pending``.
+
+        After an interruption, ``len(record.discord_message_ids)`` is the number of chunks
+        already posted, so the bridge resumes with the next one.
+        """
         self._outbound_transition(
             muse_message_id,
-            "state = 'posted', body = NULL, discord_message_ids = ?",
-            (json.dumps(list(discord_message_ids)),),
+            "discord_message_ids = json_insert(COALESCE(discord_message_ids, '[]'), '$[#]', ?)",
+            (discord_message_id,),
         )
+
+    def mark_outbound_posted(
+        self, muse_message_id: str, discord_message_ids: list[int] | None = None
+    ) -> None:
+        """Finish the reply and drop its body.
+
+        Without ``discord_message_ids`` the chunks recorded so far are kept. With it, the list
+        must start with the recorded chunks (it may add the rest); otherwise :class:`ValueError`
+        is raised and nothing changes.
+        """
+        with self._transaction():
+            record = self.get_outbound(muse_message_id)
+            recorded = [] if record is None else record.discord_message_ids
+            ids = recorded if discord_message_ids is None else list(discord_message_ids)
+            # Only a pending row is checked; any other row is refused by the transition below.
+            if (
+                record is not None
+                and record.state == "pending"
+                and ids[: len(recorded)] != recorded
+            ):
+                raise ValueError(
+                    f"discord_message_ids {ids} do not start with the recorded chunks {recorded}"
+                )
+            self._outbound_transition(
+                muse_message_id,
+                "state = 'posted', body = NULL, discord_message_ids = ?",
+                (json.dumps(ids),),
+            )
 
     def mark_outbound_retry(self, muse_message_id: str, error: str) -> int:
         """Count a failed try; the reply stays ``pending``. Returns the number of failed tries."""
@@ -381,10 +433,10 @@ class Store:
         )
 
     def pending_outbound(self) -> list[OutboundRecord]:
-        """Replies still to be posted, in the order they were accepted."""
+        """Replies still to be posted, oldest first (by ``created_at``, then arrival)."""
         rows = self._conn.execute(
             f"SELECT {_OUTBOUND_COLUMNS} FROM outbound_messages WHERE state = 'pending' "
-            "ORDER BY rowid"
+            "ORDER BY created_at, rowid"
         )
         return [_outbound_record(row) for row in rows]
 

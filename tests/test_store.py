@@ -444,11 +444,13 @@ def test_accept_outbound_for_an_unmapped_session_violates_the_foreign_key(store)
         store.accept_outbound("muse-1", "no-such-session", "hello")
 
 
-def test_accept_outbound_returns_a_still_pending_reply_for_another_try(store, thread):
+def test_accept_outbound_drops_a_reply_that_is_still_pending(store, thread):
+    # A worker may be posting it right now; handing it out again would post it twice.
     store.accept_outbound("muse-1", thread.session_id, "hello")
     store.mark_outbound_retry("muse-1", "503")
-    again = store.accept_outbound("muse-1", thread.session_id, "hello (replayed)")
-    assert (again.state, again.attempts, again.body) == ("pending", 1, "hello")
+    assert store.accept_outbound("muse-1", thread.session_id, "hello (replayed)") is None
+    record = store.get_outbound("muse-1")
+    assert (record.state, record.attempts, record.body) == ("pending", 1, "hello")
 
 
 def test_accept_outbound_drops_a_posted_reply(store, thread):
@@ -493,6 +495,8 @@ def test_failed_drops_the_body(store, thread):
     "change",
     [
         lambda s: s.mark_outbound_posted("muse-1", [1]),
+        lambda s: s.mark_outbound_posted("muse-1"),
+        lambda s: s.record_outbound_chunk("muse-1", 1),
         lambda s: s.mark_outbound_retry("muse-1", "e"),
         lambda s: s.mark_outbound_failed("muse-1", "e"),
     ],
@@ -510,6 +514,54 @@ def test_invalid_outbound_transitions_raise(store, thread, finish, change):
     assert store.get_outbound("muse-1") == before
 
 
+def test_recorded_chunks_show_how_far_a_split_reply_got(store, thread):
+    store.accept_outbound("muse-1", thread.session_id, "long reply")
+    store.record_outbound_chunk("muse-1", 501)
+    store.record_outbound_chunk("muse-1", 502)
+    store.mark_outbound_retry("muse-1", "503")
+    record = store.pending_outbound()[0]
+    assert (record.state, record.body, record.discord_message_ids) == (
+        "pending",
+        "long reply",
+        [501, 502],
+    )
+
+
+def test_posted_without_ids_keeps_the_recorded_chunks(store, thread):
+    big = 2**63 - 1
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    store.record_outbound_chunk("muse-1", 501)
+    store.record_outbound_chunk("muse-1", big)
+    store.mark_outbound_posted("muse-1")
+    record = store.get_outbound("muse-1")
+    assert (record.state, record.body, record.discord_message_ids) == ("posted", None, [501, big])
+
+
+def test_posted_with_ids_that_extend_the_recorded_chunks(store, thread):
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    store.record_outbound_chunk("muse-1", 501)
+    store.mark_outbound_posted("muse-1", [501, 502])
+    assert store.get_outbound("muse-1").discord_message_ids == [501, 502]
+
+
+def test_posted_with_ids_that_contradict_the_recorded_chunks_raises(store, thread):
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    store.record_outbound_chunk("muse-1", 501)
+    before = store.get_outbound("muse-1")
+    with pytest.raises(ValueError):
+        store.mark_outbound_posted("muse-1", [999, 502])
+    assert store.get_outbound("muse-1") == before
+
+
+def test_pending_outbound_is_ordered_by_creation_time(store, clock):
+    thread = add_thread(store)
+    clock.advance(10)
+    store.accept_outbound("later", thread.session_id, "2")
+    clock.advance(-5)  # the wall clock stepped back
+    store.accept_outbound("earlier", thread.session_id, "1")
+    assert [r.muse_message_id for r in store.pending_outbound()] == ["earlier", "later"]
+
+
 def test_pending_outbound_is_in_arrival_order(store):
     a = add_thread(store, 1)
     b = add_thread(store, 2)
@@ -524,3 +576,38 @@ def test_pending_outbound_is_in_arrival_order(store):
         ("a", "2"),
         ("m", "3"),
     ]
+
+
+# --- subscribable threads ----------------------------------------------------
+
+
+def test_subscribable_threads_need_a_message_that_may_have_reached_the_muse(store):
+    states = {
+        1: [],
+        2: ["pending"],
+        3: ["failed"],
+        4: ["sending"],
+        5: ["sent"],
+        6: ["unknown"],
+        7: ["failed", "sent", "sent"],
+    }
+    message_id = 1000
+    for thread_id, wanted in states.items():
+        add_thread(store, thread_id)
+        for state in wanted:
+            message_id += 1
+            store.accept_inbound(message_id, thread_id)
+            if state == "pending":
+                continue
+            if state == "failed":
+                store.mark_inbound_failed(message_id, "e")
+                continue
+            store.mark_inbound_sending(message_id)
+            if state == "sent":
+                store.mark_inbound_sent(message_id, "m")
+            elif state == "unknown":
+                store.mark_inbound_unknown(message_id, "e")
+    assert [m.thread_id for m in store.subscribable_threads()] == [5, 6, 7]
+    store.set_thread_status(6, "archived")
+    assert [m.thread_id for m in store.subscribable_threads()] == [5, 7]
+    assert store.subscribable_threads()[0] == store.get_thread(5)
