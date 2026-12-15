@@ -124,12 +124,15 @@ class Bridge:
 
     def handle_message(self, msg: ForumMessage) -> bool:
         """Take a post from the bridged forum; False if it was seen before."""
-        self._store.ensure_thread(
+        mapping = self._store.ensure_thread(
             thread_id=msg.thread_id,
             forum_channel_id=msg.forum_channel_id,
             guild_id=msg.guild_id,
             title=msg.thread_title,
         )
+        if mapping.status != "active":
+            # Discord unarchives a thread when someone posts in it.
+            self._store.set_thread_status(msg.thread_id, "active")
         if not self._store.accept_inbound(msg.message_id, msg.thread_id):
             return False
         self._inbound.submit(msg.thread_id, lambda: self._deliver(msg))
@@ -154,14 +157,40 @@ class Bridge:
         )
 
     async def _follow(self, thread_id: int, session_id: str) -> None:
-        try:
-            async with self._muse.subscribe(session_id) as events:
-                assembler = ReplyAssembler(session_id)
-                async for event in events:
-                    for reply in assembler.feed(event):
-                        self._accept_reply(thread_id, reply)
-        except MuseError:
-            pass
+        """Keep one subscription to the side chat open, opening it again when it ends."""
+        loop = asyncio.get_running_loop()
+        failures = 0
+        while True:
+            opened_at: float | None = None
+            try:
+                async with self._muse.subscribe(session_id) as events:
+                    opened_at = loop.time()
+                    # Replies already relayed come again in a replay; the store drops them.
+                    assembler = ReplyAssembler(session_id)
+                    async for event in events:
+                        for reply in assembler.feed(event):
+                            self._accept_reply(thread_id, reply)
+            except MuseError as exc:
+                reason = str(exc)
+            except Exception as exc:
+                log.exception("muse subscription broke", extra={"session_id": session_id})
+                reason = type(exc).__name__
+            else:
+                reason = "closed"
+            if opened_at is not None and loop.time() - opened_at >= self._timing.healthy_after_s:
+                failures = 0
+            failures += 1
+            delay = self._timing.resubscribe.delay(failures)
+            log.info(
+                "subscribing to the muse chat again",
+                extra={
+                    "session_id": session_id,
+                    "attempt": failures,
+                    "delay_s": round(delay, 3),
+                    "reason": reason,
+                },
+            )
+            await asyncio.sleep(delay)
 
     def _accept_reply(self, thread_id: int, reply: AssistantReply) -> None:
         record = self._store.accept_outbound(reply.message_id, reply.session_id, reply.text)

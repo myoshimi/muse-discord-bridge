@@ -17,6 +17,7 @@ from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import MuseClient
 from muse_discord_bridge.store import Store
 from tests.fakes.fake_musegadget import FakeMusegadget
+from tests.fakes.fake_musegadget import SubscribeScript as FakeSubscribeScript
 from tests.fakes.fake_port import FakeDiscordPort, Post
 
 GUILD_ID = 10
@@ -166,3 +167,79 @@ async def test_a_new_thread_is_sent_then_subscribed_and_the_reply_posted_back(
     assert posts == [Post(THREAD_ID, "お返事です", posts[0].message_id)]
     await wait_until(lambda: store.get_outbound("a-1").state == "posted")
     assert store.get_outbound("a-1").discord_message_ids == [posts[0].message_id]
+
+
+async def test_a_second_post_in_the_thread_reuses_its_side_chat(fake, store, port, bridge):
+    bridge.handle_message(forum_message(is_starter=True))
+    await fake.wait_sent(1)
+    session = session_of(store)
+    await fake.wait_subscribed(session)
+
+    bridge.handle_message(forum_message(content="2 通目"))
+
+    sent = await fake.wait_sent(2)
+    assert sent[1]["session_id"] == session
+    await asyncio.sleep(0.02)
+    # Still one subscription: the second send does not open another.
+    assert len(fake.subscriptions(session)) == 1
+    assert [r.get("op") for r in fake.requests].count("subscribe_chat") == 1
+
+
+async def test_the_same_discord_message_is_sent_once(fake, store, port, bridge):
+    msg = forum_message()
+    assert bridge.handle_message(msg) is True
+    await fake.wait_sent(1)
+
+    assert bridge.handle_message(msg) is False
+
+    await asyncio.sleep(0.02)
+    assert len(fake.sent) == 1
+
+
+async def test_a_post_in_an_archived_thread_makes_its_mapping_active_again(
+    fake, store, port, bridge
+):
+    bridge.handle_message(forum_message())
+    await fake.wait_sent(1)
+    store.set_thread_status(THREAD_ID, "archived")
+
+    bridge.handle_message(forum_message())
+
+    assert store.get_thread(THREAD_ID).status == "active"
+    await fake.wait_sent(2)
+
+
+async def test_replayed_events_do_not_post_a_reply_twice(fake, store, port, bridge):
+    bridge.handle_message(forum_message())
+    await fake.wait_sent(1)
+    session = session_of(store)
+    sub = await fake.wait_subscribed(session)
+    event = reply_event(session, "a-1", "一度だけ")
+    await sub.push(event)
+    await port.wait_posts(1)
+
+    # The service reconnects; the new subscription replays the same reply.
+    fake.script_subscribe(session, FakeSubscribeScript(replay=(event,)))
+    await fake.end_subscriptions(session)
+    await wait_until(lambda: [r.get("op") for r in fake.requests].count("subscribe_chat") == 2)
+    await fake.wait_subscribed(session)
+    await asyncio.sleep(0.02)
+
+    assert [p.content for p in port.posts] == ["一度だけ"]
+
+
+async def test_user_messages_echoed_by_the_side_chat_are_not_posted(fake, store, port, bridge):
+    bridge.handle_message(forum_message())
+    await fake.wait_sent(1)
+    session = session_of(store)
+    sub = await fake.wait_subscribed(session)
+    echo = reply_event(session, "u-1", "[Discord] ...")
+    echo["event"] = "message.user"
+    echo["payload"]["role"] = "user"
+
+    await sub.push(echo)
+    await sub.push(reply_event(session, "a-2", "返答"))
+
+    await port.wait_posts(1)
+    await asyncio.sleep(0.02)
+    assert [p.content for p in port.posts] == ["返答"]
