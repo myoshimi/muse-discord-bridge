@@ -1,7 +1,14 @@
 import dataclasses
+import random
 from datetime import UTC, datetime
 
-from muse_discord_bridge.discord_io.formatting import STARTER_NOTE, format_for_muse
+import pytest
+
+from muse_discord_bridge.discord_io.formatting import (
+    STARTER_NOTE,
+    format_for_muse,
+    split_for_discord,
+)
 from muse_discord_bridge.discord_io.models import Attachment, ForumMessage
 
 BASE = ForumMessage(
@@ -95,3 +102,144 @@ def test_content_is_kept_verbatim_including_markdown():
     message = dataclasses.replace(BASE, content=content)
 
     assert format_for_muse(message).endswith("\n\n" + content)
+
+
+# --- split_for_discord ----------------------------------------------------
+
+
+def assert_valid_chunks(chunks: list[str], limit: int) -> None:
+    assert chunks, "expected at least one chunk"
+    for chunk in chunks:
+        assert chunk.strip(), f"empty chunk in {chunks!r}"
+        assert len(chunk) <= limit, f"{len(chunk)} > {limit}: {chunk!r}"
+
+
+@pytest.mark.parametrize("text", ["", " ", "\n\n", " \t\n "])
+def test_split_empty_or_blank_text_gives_no_chunks(text):
+    assert split_for_discord(text) == []
+
+
+def test_split_short_text_is_one_chunk():
+    assert split_for_discord("こんにちは") == ["こんにちは"]
+
+
+def test_split_default_limit_is_discords_2000_characters():
+    assert split_for_discord("a" * 2000) == ["a" * 2000]
+    assert split_for_discord("a" * 2001) == ["a" * 2000, "a"]
+
+
+def test_split_text_of_exactly_the_limit_is_kept_whole():
+    text = "word " * 3 + "end"  # 18 characters
+
+    assert split_for_discord(text, limit=18) == [text]
+
+
+def test_split_long_single_word_is_hard_cut():
+    word = "x" * 4500
+
+    chunks = split_for_discord(word)
+
+    assert [len(c) for c in chunks] == [2000, 2000, 500]
+    assert "".join(chunks) == word
+
+
+def test_split_prefers_a_blank_line_over_a_later_newline_or_space():
+    text = "first para\n\nsecond line\nthird words here"
+
+    assert split_for_discord(text, limit=30) == ["first para", "second line\nthird words here"]
+
+
+def test_split_falls_back_to_the_last_newline():
+    text = "line one\nline two\nline three"
+
+    assert split_for_discord(text, limit=20) == ["line one\nline two", "line three"]
+
+
+def test_split_falls_back_to_the_last_space():
+    text = "alpha beta gamma delta"
+
+    assert split_for_discord(text, limit=12) == ["alpha beta", "gamma delta"]
+
+
+def test_split_boundary_right_after_the_limit_still_counts():
+    text = "a" * 10 + " " + "b"
+
+    assert split_for_discord(text, limit=10) == ["a" * 10, "b"]
+
+
+def test_split_many_paragraphs_packs_whole_paragraphs():
+    paragraphs = [f"段落 {i} の本文です。" + "あ" * (i % 40) for i in range(400)]
+    text = "\n\n".join(paragraphs)
+
+    chunks = split_for_discord(text)
+
+    assert_valid_chunks(chunks, 2000)
+    assert "\n\n".join(chunks) == text
+    # Packed greedily: adding the next paragraph would have gone over the limit.
+    for chunk, following in zip(chunks, chunks[1:], strict=False):
+        assert len(chunk) + 2 + len(following.split("\n\n")[0]) > 2000
+
+
+def test_split_keeps_indentation_after_a_line_break():
+    text = "def f():\n    return 1\n    # done"
+
+    assert split_for_discord(text, limit=22) == ["def f():\n    return 1", "    # done"]
+
+
+def test_split_cjk_without_spaces_cuts_after_a_sentence_end():
+    text = "これは一つ目の文です。これは二つ目の文です。"
+
+    assert split_for_discord(text, limit=15) == ["これは一つ目の文です。", "これは二つ目の文です。"]
+
+
+def test_split_cjk_without_any_boundary_is_hard_cut_by_characters():
+    text = "あ" * 2500
+
+    chunks = split_for_discord(text)
+
+    assert [len(c) for c in chunks] == [2000, 500]
+    assert "".join(chunks) == text
+
+
+def test_split_counts_astral_characters_as_one_each_and_never_splits_them():
+    text = "😀" * 2500
+
+    chunks = split_for_discord(text)
+
+    assert chunks == ["😀" * 2000, "😀" * 500]
+
+
+def test_split_drops_only_the_whitespace_at_the_cut():
+    text = "one two  three\n\n\n\nfour"
+
+    chunks = split_for_discord(text, limit=9)
+
+    assert_valid_chunks(chunks, 9)
+    assert chunks == ["one two", "three", "four"]
+
+
+def test_split_never_returns_blank_chunks_for_long_whitespace_runs():
+    text = "a" + " " * 50 + "b"
+
+    assert split_for_discord(text, limit=10) == ["a", "b"]
+
+
+def test_split_random_texts_stay_within_the_limit_and_keep_every_word():
+    rng = random.Random(9)
+    pieces = ["word", "語", "😀", " ", "  ", "\n", "\n\n", "。", "x" * 30]
+    for _ in range(200):
+        text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 120)))
+        limit = rng.randint(5, 60)
+
+        chunks = split_for_discord(text, limit=limit)
+
+        if not text.strip():
+            assert chunks == []
+            continue
+        assert_valid_chunks(chunks, limit)
+        assert "".join("".join(chunks).split()) == "".join(text.split())
+
+
+def test_split_rejects_a_non_positive_limit():
+    with pytest.raises(ValueError):
+        split_for_discord("text", limit=0)
