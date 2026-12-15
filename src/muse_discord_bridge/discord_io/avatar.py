@@ -62,15 +62,25 @@ async def download_image(
 ) -> bytes:
     """The body at ``url``, at most ``max_bytes`` of it.
 
-    A short-lived aiohttp session of its own: discord.py's is private to it. Proxies set
-    in the environment (``HTTPS_PROXY``) are used.
+    A short-lived aiohttp session of its own: discord.py's is private to it. With
+    ``trust_env=True`` it uses the proxies set in the environment (``HTTPS_PROXY``), and it
+    also reads ``~/.netrc`` (or ``NETRC``) and sends the login found there for the host.
+
+    Redirects are not followed: aiohttp would follow one from ``https://`` to ``http://``
+    and read the image in the clear. A redirect is an :class:`AvatarError`; the URL it
+    leads to is what to set instead.
     """
     try:
         async with (
             asyncio.timeout(timeout_s),
             aiohttp.ClientSession(trust_env=True) as session,
-            session.get(url) as response,
+            session.get(url, allow_redirects=False) as response,
         ):
+            if 300 <= response.status < 400:
+                # Where it leads is not told: its query may be a signature too.
+                raise AvatarError(
+                    f"the avatar URL redirects (HTTP {response.status}); use the URL it leads to"
+                )
             if response.status != 200:
                 raise AvatarError(f"the image server answered HTTP {response.status}")
             if response.content_length is not None and response.content_length > max_bytes:

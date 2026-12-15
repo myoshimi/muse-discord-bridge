@@ -31,7 +31,7 @@ import discord
 from muse_discord_bridge.bridge import DiscordError
 from muse_discord_bridge.config import avatar_source_for_logs
 from muse_discord_bridge.discord_io.avatar import AvatarError, load_avatar
-from muse_discord_bridge.discord_io.bot import _NETWORK_ERRORS
+from muse_discord_bridge.discord_io.bot import NETWORK_ERRORS
 from muse_discord_bridge.discord_io.webhook_poster import bot_username
 from muse_discord_bridge.muse.client import MuseError
 
@@ -172,15 +172,21 @@ class ProfileSync:
     async def _edit(self, change: Callable[[], Awaitable[Any]], *, target: str, what: str) -> bool:
         """Await ``change`` within the time limit. False (with a WARNING) if it failed."""
         fields: dict[str, Any] = {"target": target, "what": what}
+        limit = asyncio.timeout(self._edit_timeout_s)
         try:
-            async with asyncio.timeout(self._edit_timeout_s):
+            async with limit:
                 await change()
         except TimeoutError:
-            log.warning(
-                "discord held the profile change back too long (a rate limit?); "
-                "the next start tries again",
-                extra={**fields, "timeout_s": self._edit_timeout_s},
-            )
+            if limit.expired():
+                log.warning(
+                    "discord held the profile change back too long (a rate limit?); "
+                    "the next start tries again",
+                    extra={**fields, "timeout_s": self._edit_timeout_s},
+                )
+            else:  # a time limit of discord.py or aiohttp, inside ours
+                log.warning(
+                    "could not change the profile", extra={**fields, "error": "TimeoutError"}
+                )
         except discord.RateLimited as exc:
             log.warning(
                 "discord rate limited the profile change; the next start tries again",
@@ -195,7 +201,7 @@ class ProfileSync:
             log.warning(message, extra={**fields, "status": exc.status, "code": exc.code})
         except DiscordError as exc:
             log.warning("could not change the profile", extra={**fields, "error": str(exc)})
-        except (ValueError, *_NETWORK_ERRORS) as exc:
+        except (ValueError, *NETWORK_ERRORS) as exc:
             log.warning(
                 "could not change the profile", extra={**fields, "error": type(exc).__name__}
             )

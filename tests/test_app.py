@@ -595,6 +595,38 @@ async def test_a_held_back_profile_change_does_not_hold_up_the_bridge(
     assert FakeBot.instances[0].user.edits == []
 
 
+class LateReadyBot(ProfileBot):
+    """A ProfileBot whose READY comes only while the app is shutting down."""
+
+    async def start(self, token: str) -> None:
+        self.ready.set()
+        await self.closed.wait()
+
+    async def close(self) -> None:
+        # discord.py may run on_ready while the client is being closed.
+        with contextlib.suppress(Exception):
+            await self.kwargs["on_first_ready"]()
+        await super().close()
+
+
+async def test_a_ready_after_sigterm_does_not_start_the_profile_change(
+    avatar_settings, fake, json_logs
+):
+    fake.muse_name = "Mira"
+    running = asyncio.create_task(app.run(avatar_settings, bot_factory=LateReadyBot))
+    await asyncio.wait_for(_until(lambda: bool(FakeBot.instances)), 2)
+    await asyncio.wait_for(FakeBot.instances[0].ready.wait(), 2)
+
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert await asyncio.wait_for(running, 5) == 0
+    left = [t for t in asyncio.all_tasks() if "ProfileSync.run" in repr(t.get_coro())]
+    await asyncio.gather(*left, return_exceptions=True)
+    assert left == []  # nothing goes on after the app returned
+    assert FakeBot.instances[0].user.edits == []
+    assert not [r for r in json_logs.records if r.levelno >= logging.ERROR]
+
+
 async def test_with_webhooks_on_the_webhook_gets_the_avatar(avatar_settings, fake):
     fake.muse_name = "Mira"
     settings = replace(avatar_settings, post_via_webhook=True)
