@@ -68,12 +68,24 @@ class MuseSendUnknown(MuseError):
     """The message may have reached Muse; sending it again could post it twice."""
 
 
-class MuseSubscriptionError(MuseError):
-    """A chat subscription could not open, or it ended; subscribe again to go on."""
+# The service's error record when it will not open a subscription, as for a side chat
+# that does not exist.
+SUBSCRIPTION_REFUSED = "Muse chat subscription failed"
 
-    def __init__(self, reason: str) -> None:
+
+class MuseSubscriptionError(MuseError):
+    """A chat subscription could not open, or it ended; subscribe again to go on.
+
+    ``refused``: the service was reached and refused to open it with its generic error
+    (``SUBSCRIPTION_REFUSED``), which is its answer for a side chat that does not exist.
+    False for any outage: no connection, no ``ready`` in time, other errors, a closed stream,
+    and anything after ``ready``.
+    """
+
+    def __init__(self, reason: str, *, refused: bool = False) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.refused = refused
 
 
 @dataclass(frozen=True)
@@ -311,7 +323,10 @@ class Subscription:
     async def _until_ready(self) -> None:
         record = await self._next_record()
         if record.get("type") == "error":
-            raise self._fail(str(record.get("error") or "the subscription failed"))
+            error = record.get("error")
+            raise self._fail(
+                str(error or "the subscription failed"), refused=error == SUBSCRIPTION_REFUSED
+            )
         if record.get("type") != "ready":
             raise self._fail(f"expected ready, got {str(record.get('type'))[:40]!r}")
 
@@ -342,12 +357,12 @@ class Subscription:
             if isinstance(record, dict):
                 return record
 
-    def _fail(self, reason: str) -> MuseSubscriptionError:
+    def _fail(self, reason: str, *, refused: bool = False) -> MuseSubscriptionError:
         log.warning(
             "muse subscription did not open",
             extra={"session_id": self.session_id, "reason": reason},
         )
-        return MuseSubscriptionError(reason)
+        return MuseSubscriptionError(reason, refused=refused)
 
     def _end(self, reason: str) -> MuseSubscriptionError:
         self._ended = MuseSubscriptionError(reason)
