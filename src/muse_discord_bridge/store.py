@@ -6,6 +6,7 @@ The schema is section 8 of the design document. The version lives in
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -62,6 +63,8 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         """,
         "CREATE INDEX outbound_messages_state ON outbound_messages(state)",
     ),
+    # 2: a hash of the text the posted messages show, to tell a real correction (#16).
+    ("ALTER TABLE outbound_messages ADD COLUMN text_sha256 TEXT",),
 )
 
 SCHEMA_VERSION = len(_MIGRATIONS)
@@ -79,7 +82,8 @@ _INBOUND_COLUMNS = (
     "discord_message_id, discord_thread_id, state, attempts, muse_message_id, last_error"
 )
 _OUTBOUND_COLUMNS = (
-    "muse_message_id, muse_session_id, state, attempts, body, discord_message_ids, last_error"
+    "muse_message_id, muse_session_id, state, attempts, body, discord_message_ids, last_error, "
+    "text_sha256"
 )
 
 
@@ -125,6 +129,13 @@ class OutboundRecord:
     body: str | None
     discord_message_ids: list[int]
     last_error: str | None
+    text_sha256: str | None = None
+    """:func:`text_sha256` of the text the posted messages show; None until posted."""
+
+
+def text_sha256(text: str) -> str:
+    """The hex SHA-256 of ``text`` in UTF-8: what a posted reply keeps of its text."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _utc_now() -> datetime:
@@ -132,9 +143,9 @@ def _utc_now() -> datetime:
 
 
 def _outbound_record(row: tuple) -> OutboundRecord:
-    *head, discord_message_ids, last_error = row
+    *head, discord_message_ids, last_error, digest = row
     ids = [] if discord_message_ids is None else json.loads(discord_message_ids)
-    return OutboundRecord(*head, discord_message_ids=ids, last_error=last_error)
+    return OutboundRecord(*head, discord_message_ids=ids, last_error=last_error, text_sha256=digest)
 
 
 def _clip(error: str) -> str:
@@ -396,7 +407,7 @@ class Store:
     def mark_outbound_posted(
         self, muse_message_id: str, discord_message_ids: list[int] | None = None
     ) -> None:
-        """Finish the reply and drop its body.
+        """Finish the reply and drop its body, keeping its :func:`text_sha256`.
 
         Without ``discord_message_ids`` the chunks recorded so far are kept. With it, the list
         must start with the recorded chunks (it may add the rest); otherwise :class:`ValueError`
@@ -415,11 +426,29 @@ class Store:
                 raise ValueError(
                     f"discord_message_ids {ids} do not start with the recorded chunks {recorded}"
                 )
+            digest = None if record is None or record.body is None else text_sha256(record.body)
             self._outbound_transition(
                 muse_message_id,
-                "state = 'posted', body = NULL, discord_message_ids = ?",
-                (json.dumps(ids),),
+                "state = 'posted', body = NULL, discord_message_ids = ?, text_sha256 = ?",
+                (json.dumps(ids), digest),
             )
+
+    def record_outbound_edit(
+        self, muse_message_id: str, discord_message_ids: list[int], digest: str | None
+    ) -> None:
+        """Set the chunks of a ``posted`` reply and the :func:`text_sha256` they now show.
+
+        An edit in progress passes the old hash with the chunks so far, so a correction cut
+        short is not taken as done. Only a ``posted`` reply can be edited.
+        """
+        self._transition(
+            "outbound_messages",
+            "muse_message_id",
+            muse_message_id,
+            ("posted",),
+            "discord_message_ids = ?, text_sha256 = ?",
+            (json.dumps(list(discord_message_ids)), digest),
+        )
 
     def mark_outbound_retry(self, muse_message_id: str, error: str) -> int:
         """Count a failed try; the reply stays ``pending``. Returns the number of failed tries."""
