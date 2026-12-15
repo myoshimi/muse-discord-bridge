@@ -19,7 +19,8 @@ def test_required_only_uses_defaults():
     assert settings.musegadget_socket == DEFAULT_MUSEGADGET_SOCKET
     assert settings.db_path == DEFAULT_DB_PATH
     assert settings.send_max_attempts == 5
-    assert settings.muse_ack_timeout_s == 30.0
+    # upstream's own request timeout is 60 s; a shorter wait marks slow sends unknown
+    assert settings.muse_ack_timeout_s == 65.0
     assert settings.log_level == "INFO"
     assert settings.record_events_path is None
 

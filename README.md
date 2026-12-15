@@ -128,7 +128,7 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
 | `MUSEGADGET_SOCKET` | | `/run/musegadget/musegadget.sock` | `musegadget` サービスのソケット |
 | `BRIDGE_DB_PATH` | | `./data/bridge.sqlite3` (ユニットでは `/var/lib/muse-discord-bridge/bridge.sqlite3`) | SQLite のファイル |
 | `BRIDGE_SEND_MAX_ATTEMPTS` | | `5` | Muse への送信の再試行の上限 |
-| `MUSE_ACK_TIMEOUT_S` | | `30` | 送信してから受理の確認を待つ秒数 |
+| `MUSE_ACK_TIMEOUT_S` | | `65` | 送信してから受理の確認を待つ秒数 |
 | `LOG_LEVEL` | | `INFO` | ログの水準 (`DEBUG`・`INFO`・`WARNING`・`ERROR`・`CRITICAL`) |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 調査用。受けた生のイベントを、このファイルに JSONL で追記する |
 

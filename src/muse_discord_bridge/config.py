@@ -32,7 +32,7 @@ class Settings:
     musegadget_socket: Path = DEFAULT_MUSEGADGET_SOCKET
     db_path: Path = DEFAULT_DB_PATH
     send_max_attempts: int = 5
-    muse_ack_timeout_s: float = 30.0
+    muse_ack_timeout_s: float = 65.0
     log_level: str = "INFO"
     record_events_path: Path | None = None
 
@@ -71,7 +71,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         text("BRIDGE_SEND_MAX_ATTEMPTS"), "BRIDGE_SEND_MAX_ATTEMPTS", problems, default=5
     )
     ack_timeout = _positive_float(
-        text("MUSE_ACK_TIMEOUT_S"), "MUSE_ACK_TIMEOUT_S", problems, default=30.0
+        text("MUSE_ACK_TIMEOUT_S"), "MUSE_ACK_TIMEOUT_S", problems, default=65.0
     )
 
     log_level = (text("LOG_LEVEL") or "INFO").upper()
@@ -91,7 +91,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         musegadget_socket=Path(socket_path) if socket_path else DEFAULT_MUSEGADGET_SOCKET,
         db_path=Path(db_path) if db_path else DEFAULT_DB_PATH,
         send_max_attempts=send_max_attempts or 5,
-        muse_ack_timeout_s=ack_timeout or 30.0,
+        muse_ack_timeout_s=ack_timeout or 65.0,
         log_level=log_level,
         record_events_path=Path(record_events_path) if record_events_path else None,
     )
