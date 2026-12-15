@@ -220,6 +220,7 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
 │   │   ├── __init__.py
 │   │   ├── bot.py            # discord.Client。イベントを bridge へ渡す
 │   │   ├── filters.py        # 転送対象かどうかの判定
+│   │   ├── access.py         # 転送してよい投稿者の許可リスト
 │   │   ├── models.py         # ForumMessage, Attachment
 │   │   └── formatting.py     # Muse 向けの本文、Discord 向けの分割
 │   └── muse/
@@ -235,6 +236,7 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
     ├── test_muse_client.py
     ├── test_muse_events.py
     ├── test_discord_filters.py
+    ├── test_access.py
     ├── test_formatting.py
     └── test_bridge.py
 ```
@@ -310,6 +312,10 @@ Muse → Discord の本文は、Muse から読み直す手段がソケットに�
    - チャンネルが `discord.Thread` でない、または `thread.parent_id` が設定のフォーラムチャンネルでない
    - システムメッセージ (`message.type` が `default` / `reply` 以外)
    - 本文も添付も空
+   - 作者が許可リストに無い (11 章の `BRIDGE_ALLOWED_USER_IDS`・`BRIDGE_ALLOWED_ROLE_IDS`。
+     `BRIDGE_ALLOW_EVERYONE=true` なら全員を通す)。Muse はこのホストでシェルを持つので (3.4)、
+     フォーラムに書ける人をそのまま通さない。捨てた投稿は INFO で作者の ID と理由
+     (`author_not_allowed`) だけをログに出し、本文は出さない
 2. `ForumMessage` に変換する: `thread_id`、`thread_title`、`message_id`、`author` (表示名と ID)、
    `content`、`attachments` (ファイル名・URL・MIME タイプ・サイズ)、`is_starter`
    (フォーラムの最初の投稿は `message.id == thread.id`)
@@ -411,12 +417,21 @@ Docker はソケットとグループの受け渡しが増えるので MVP で�
 |---|---|---|---|
 | `DISCORD_BOT_TOKEN` | ○ | | Discord Bot のトークン |
 | `DISCORD_FORUM_CHANNEL_ID` | ○ | | 対象のフォーラムチャンネルの ID |
+| `BRIDGE_ALLOWED_USER_IDS` | △ | (空) | 転送してよい投稿者のユーザー ID。カンマ区切り (空白と空の項目は無視) |
+| `BRIDGE_ALLOWED_ROLE_IDS` | △ | (空) | 転送してよい投稿者のロール ID。カンマ区切り。どれか 1 つを持つメンバーを通す |
+| `BRIDGE_ALLOW_EVERYONE` | △ | `false` | `true` なら全員を通す。`true`/`false`/`1`/`0`/`yes`/`no` (大文字小文字を問わない) |
 | `MUSEGADGET_SOCKET` | | `/run/musegadget/musegadget.sock` | `musegadget` サービスのソケット。SDK と同じ変数名 |
 | `BRIDGE_DB_PATH` | | `./data/bridge.sqlite3` | SQLite のファイル |
 | `BRIDGE_SEND_MAX_ATTEMPTS` | | `5` | Muse への送信の再試行の上限 |
 | `MUSE_ACK_TIMEOUT_S` | | `65` | 送信してから受理の確認を待つ時間。サービス側が Muse の応答を待つ上限 (60 秒) より長くする |
 | `LOG_LEVEL` | | `INFO` | ログの水準 |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 設定すると、受けた生イベントをこのファイルに JSONL で追記する (13 章の調査用) |
+
+△ の 3 つは少なくとも 1 つが要る。2 つのリストがどちらも空で、`BRIDGE_ALLOW_EVERYONE` も
+`true` でなければ、設定の誤りとして起動しない (終了コード 2)。誰でも通すことは明示したときだけ許す。
+ロールで判定できるのは、作者がメンバー (`discord.Member`) として届いたときだけで、
+メンバーの情報が無い `discord.User` はユーザー ID でしか通さない。
+判定は `discord_io/access.py` の `AccessPolicy` が持つ。
 
 開発時は `.env` を `python-dotenv` で読む。systemd では `EnvironmentFile=` で読む。
 `.env` は `.gitignore` に入れ、リポジトリには値を空にした `.env.example` だけを置く。
