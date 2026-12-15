@@ -2,7 +2,8 @@
 
 Opt-in (``BRIDGE_POST_VIA_WEBHOOK=true``). :class:`WebhookPort` is the bridge's
 :class:`~muse_discord_bridge.bridge.DiscordPort`: it posts through one webhook the bot owns
-on the forum channel and leaves reading and reacting to the bot (``inner``).
+on the forum channel and leaves the rest of the port (reading, reacting) to the bot
+(``inner``).
 
 The bot needs **Manage Webhooks** on the forum channel to find or make the webhook.
 
@@ -132,6 +133,13 @@ class WebhookPort:
 
     async def add_reaction(self, thread_id: int, message_id: int, emoji: str) -> None:
         await self._inner.add_reaction(thread_id, message_id, emoji)
+
+    def __getattr__(self, name: str) -> Any:
+        # Only for what is not defined here: the rest of the port (reading, reacting, and
+        # whatever DiscordPort gains later) stays with the bot.
+        if name.startswith("_"):
+            raise AttributeError(name)  # also ``_inner`` itself before __init__ set it
+        return getattr(self._inner, name)
 
     async def post(self, thread_id: int, content: str, *, nonce: str) -> int:
         # ``nonce`` is not used: webhooks do not take one (see the module docstring).

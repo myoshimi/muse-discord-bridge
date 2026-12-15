@@ -382,6 +382,18 @@ async def test_reading_and_reacting_go_through_the_bot(bot, inner, clock):
     assert inner.reactions == [(THREAD_ID, 1, "x")]
 
 
+async def test_what_the_port_does_not_post_itself_goes_to_the_bot(bot, inner, clock):
+    # Other parts of the port (added later to DiscordPort) keep working with webhooks on.
+    inner.read_attachment = lambda url: f"read {url}"
+    port = make_port(bot, inner, Names("Mira"), clock)
+
+    assert port.read_attachment("u") == "read u"
+    with pytest.raises(AttributeError):
+        port.no_such_method  # noqa: B018
+    with pytest.raises(AttributeError):  # not a RecursionError (copy and pickle do this)
+        WebhookPort.__new__(WebhookPort).post_anything  # noqa: B018
+
+
 async def test_the_webhook_token_and_the_body_are_never_logged(bot, forum, inner, clock, caplog):
     caplog.set_level(logging.DEBUG)
     caplog.handler.setFormatter(JsonFormatter())
