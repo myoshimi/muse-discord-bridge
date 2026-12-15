@@ -74,8 +74,9 @@ class Backfill:
     ``cursors`` maps a thread to the newest message recorded for it
     (``Store.last_inbound_ids``). Take it before Discord starts: a post that arrives live
     before ``on_ready`` would otherwise move the cursor past the posts missed while down.
-    Transient Discord errors are retried with ``retry`` up to ``max_attempts`` times; setting
-    ``stopping`` ends the work, waits included.
+    ``on_thread_update`` is the bot's: a closed (archived or locked) thread whose posts were
+    handed over is reported closed after them. Transient Discord errors are retried with
+    ``retry`` up to ``max_attempts`` times; setting ``stopping`` ends the work, waits included.
     """
 
     def __init__(
@@ -85,6 +86,7 @@ class Backfill:
         forum_channel_id: int,
         cursors: Mapping[int, int],
         on_forum_message: Callable[[ForumMessage], object],
+        on_thread_update: Callable[..., object],
         max_messages: int,
         max_age: timedelta,
         retry: Backoff,
@@ -97,6 +99,7 @@ class Backfill:
         self._forum_channel_id = forum_channel_id
         self._cursors = dict(cursors)
         self._on_forum_message = on_forum_message
+        self._on_thread_update = on_thread_update
         self._max_messages = max_messages
         self._max_age = max_age
         self._retry = retry
@@ -186,6 +189,10 @@ class Backfill:
             # No await from here to the next thread: a time-out never splits a thread's posts.
             self._threads_left -= 1
             handed = sum(1 for post in found.posts if self._on_forum_message(post))
+            if handed and (thread.archived or thread.locked):
+                # Taking a post makes the mapping active again (a live post unarchives its
+                # thread); this one is still closed, so its side chat is not followed (#18).
+                self._on_thread_update(thread.id, closed=True)
             log.info(
                 "read a thread back",
                 extra={

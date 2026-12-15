@@ -93,6 +93,9 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         forum_channel_id=settings.discord_forum_channel_id,
         cursors=store.last_inbound_ids(),
         on_forum_message=lambda msg: bridge.handle_message(msg),
+        on_thread_update=lambda thread_id, *, closed: bridge.handle_thread_update(
+            thread_id, closed=closed
+        ),
         max_messages=settings.backfill_max_messages,
         max_age=timedelta(hours=settings.backfill_max_age_hours),
         retry=Timing().send_retry,

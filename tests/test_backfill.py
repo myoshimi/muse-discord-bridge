@@ -65,6 +65,8 @@ class HistoryThread(FakeThread):
         self.history_errors: deque[BaseException] = deque()
         self.history_reads = 0
         self.hang: asyncio.Event | None = None  # reading waits until it is set
+        self.archived = False
+        self.locked = False
 
     def post(
         self, hours_ago: float, *, author: FakeMember | None = None, content: str = "こんにちは"
@@ -130,6 +132,7 @@ class FakeForum:
             self.threads.append(thread)
         else:
             thread.archive_timestamp = archived_at
+            thread.archived = True
             self.archived.append(thread)
             self.archived.sort(key=lambda t: t.archive_timestamp, reverse=True)
         return thread
@@ -211,6 +214,7 @@ def make_backfill(
     kwargs.setdefault("retry", Backoff(0.001, 0.002))
     kwargs.setdefault("max_attempts", 3)
     kwargs.setdefault("timeout_s", 60.0)
+    kwargs.setdefault("on_thread_update", lambda thread_id, *, closed: None)
     kwargs.setdefault("now", lambda: NOW)
     return Backfill(bot, forum_channel_id=FORUM_CHANNEL_ID, on_forum_message=received, **kwargs)
 
@@ -554,42 +558,141 @@ async def test_a_backfill_that_takes_too_long_is_cut_short(bot, forum, received,
     assert warning.threads_left == 2
 
 
-async def test_posts_handed_over_before_a_time_out_go_after_the_pending_ones(bot, forum, tmp_path):
+@pytest.fixture
+async def store(tmp_path) -> AsyncIterator[Store]:
+    with Store(tmp_path / "bridge.sqlite3") as s:
+        yield s
+
+
+@pytest.fixture
+async def real_bridge(store) -> AsyncIterator[tuple[Bridge, FakeMusegadget, FakeDiscordPort]]:
+    """The bridge core over a fake Muse service and a fake DiscordPort; stopped at the end."""
+    port = FakeDiscordPort()
+    async with FakeMusegadget() as fake:
+        muse = MuseClient(fake.path, ack_timeout_s=0.5, connect_timeout_s=0.5, ready_timeout_s=0.5)
+        fast = Timing(
+            send_retry=Backoff(0.001, 0.002),
+            resubscribe=Backoff(0.001, 0.002),
+            shutdown_grace_s=0.5,
+        )
+        bridge = Bridge(store, muse, port, send_max_attempts=3, timing=fast)
+        try:
+            yield bridge, fake, port
+        finally:
+            await bridge.stop()
+
+
+async def test_posts_handed_over_before_a_time_out_go_after_the_pending_ones(
+    bot, forum, store, real_bridge
+):
     # What was handed over stays held, and start() sends it after the last run's rows.
+    bridge, fake, port = real_bridge
     thread = forum.add_thread(created=at(10))
     left_over = thread.post(9, content="前回の残り")
     missed = thread.post(2, content="止まっていた間の投稿")
     slow = forum.add_thread(created=at(5))
     slow.starter()
     slow.hang = asyncio.Event()
-    port = FakeDiscordPort()
     port.messages[left_over.id] = to_forum_message(left_over)  # read again by start()
-    fast = Timing(send_retry=Backoff(0.001, 0.002), shutdown_grace_s=0.5)
-    async with FakeMusegadget() as fake:
-        with Store(tmp_path / "bridge.sqlite3") as store:
-            store.ensure_thread(
-                thread_id=thread.id,
-                forum_channel_id=FORUM_CHANNEL_ID,
-                guild_id=thread.guild.id,
-                title=thread.name,
-            )
-            store.accept_inbound(left_over.id, thread.id)
-            muse = MuseClient(
-                fake.path, ack_timeout_s=0.5, connect_timeout_s=0.5, ready_timeout_s=0.5
-            )
-            bridge = Bridge(store, muse, port, send_max_attempts=3, timing=fast)
-            backfill = make_backfill(
-                bot, bridge.handle_message, cursors=store.last_inbound_ids(), timeout_s=0.05
-            )
+    store.ensure_thread(
+        thread_id=thread.id,
+        forum_channel_id=FORUM_CHANNEL_ID,
+        guild_id=thread.guild.id,
+        title=thread.name,
+    )
+    store.accept_inbound(left_over.id, thread.id)
+    backfill = make_backfill(
+        bot, bridge.handle_message, cursors=store.last_inbound_ids(), timeout_s=0.05
+    )
 
-            await backfill.run()
-            await bridge.start()
-            try:
-                sent = await fake.wait_sent(2)
-                assert [r["message"].rsplit("\n", 1)[-1] for r in sent] == [
-                    "前回の残り",
-                    "止まっていた間の投稿",
-                ]
-                assert store.get_inbound(missed.id) is not None
-            finally:
-                await bridge.stop()
+    await backfill.run()
+    await bridge.start()
+
+    sent = await fake.wait_sent(2)
+    assert [r["message"].rsplit("\n", 1)[-1] for r in sent] == [
+        "前回の残り",
+        "止まっていた間の投稿",
+    ]
+    assert store.get_inbound(missed.id) is not None
+
+
+# --- closed threads ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("closed_by", ["archived", "locked"])
+async def test_posts_of_a_closed_thread_are_handed_over_then_the_thread_reported_closed(
+    bot, forum, received, closed_by
+):
+    # As live (#18): a reply in a closed thread is not followed. The post still goes.
+    if closed_by == "archived":
+        thread = forum.add_thread(created=at(10), archived_at=at(1))
+    else:
+        thread = forum.add_thread(created=at(10))
+        thread.locked = True
+    starter = thread.starter()
+    open_thread = forum.add_thread(created=at(9))
+    open_thread.starter()
+    events: list[tuple[str, int, bool]] = []
+
+    def on_thread_update(thread_id: int, *, closed: bool) -> None:
+        events.append(("update", thread_id, closed))
+
+    def on_forum_message(msg: ForumMessage) -> bool:
+        events.append(("post", msg.message_id, False))
+        return received(msg)
+
+    await make_backfill(bot, on_forum_message, on_thread_update=on_thread_update).run()
+
+    assert ("post", starter.id, False) in events
+    updates = [e for e in events if e[0] == "update"]
+    assert updates == [("update", thread.id, True)]
+    assert events.index(("post", starter.id, False)) < events.index(updates[0])
+
+
+async def test_a_closed_thread_with_nothing_new_is_not_reported(bot, forum, received):
+    thread = forum.add_thread(created=at(10), archived_at=at(1))
+    seen = thread.post(9)
+    events: list[int] = []
+
+    await make_backfill(
+        bot,
+        received,
+        cursors={thread.id: seen.id},
+        on_thread_update=lambda thread_id, *, closed: events.append(thread_id),
+    ).run()
+
+    assert events == []
+
+
+async def test_a_post_read_back_from_an_archived_thread_is_sent_but_not_followed(
+    bot, forum, store, real_bridge
+):
+    bridge, fake, _ = real_bridge
+    thread = forum.add_thread(created=at(10), archived_at=at(1))
+    missed = thread.post(2, content="アーカイブ前の投稿")
+    store.ensure_thread(
+        thread_id=thread.id,
+        forum_channel_id=FORUM_CHANNEL_ID,
+        guild_id=thread.guild.id,
+        title=thread.name,
+    )
+    store.accept_inbound(thread.post(9).id, thread.id)
+    store.set_thread_status(thread.id, "archived")
+    backfill = make_backfill(
+        bot,
+        bridge.handle_message,
+        cursors=store.last_inbound_ids(),
+        on_thread_update=bridge.handle_thread_update,
+    )
+
+    await backfill.run()
+    await bridge.start()
+
+    [sent] = await fake.wait_sent(1)
+    assert sent["message"].rsplit("\n", 1)[-1] == "アーカイブ前の投稿"
+    async with asyncio.timeout(2):
+        while store.get_inbound(missed.id).state != "sent":  # noqa: ASYNC110 - polls the store
+            await asyncio.sleep(0.002)
+    await asyncio.sleep(0.02)
+    assert store.get_thread(thread.id).status == "archived"
+    assert [r for r in fake.requests if r.get("op") == "subscribe_chat"] == []
