@@ -102,6 +102,9 @@ class Backfill:
         self._max_attempts = max_attempts
         self._stopping = stopping or asyncio.Event()
         self._now = now
+        # Authors looked up during this run (each lookup is a request without the members
+        # intent); None for one who left the server.
+        self._members: dict[int, Any] = {}
 
     async def run(self) -> None:
         """Hand over the posts missed while down. Never raises: a failure here must not keep
@@ -209,7 +212,7 @@ class Backfill:
             if message.created_at < cutoff:
                 found.too_old += 1
                 continue
-            reason = await self._client.refusal(message)
+            reason = await self._client.refusal(message, members=self._members)
             if reason is not None:
                 # Filter skips (the bridge's own replies among them) are routine; a refused
                 # author is worth seeing, as on_message logs it.

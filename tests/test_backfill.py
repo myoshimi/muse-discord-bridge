@@ -23,15 +23,18 @@ from muse_discord_bridge.discord_io.models import ForumMessage
 from tests.fakes.fake_discord import (
     BOT_USER_ID,
     FORUM_CHANNEL_ID,
+    ROLE_ID,
     USER_ID,
     FakeGuild,
     FakeMember,
     FakeMessage,
+    FakeRole,
     FakeThread,
 )
 
 NOW = datetime(2026, 1, 3, 12, tzinfo=UTC)
 SECRET_BODY = "本文はログに出さない"
+ROLE_MEMBER_ID = 503  # allowed by a role: checking a post needs the member looked up
 
 _offsets = itertools.count()
 
@@ -72,11 +75,11 @@ class HistoryThread(FakeThread):
         self.messages[message.id] = message
         return message
 
-    def starter(self, content: str = "最初の投稿") -> FakeMessage:
+    def starter(self, content: str = "最初の投稿", *, author_id: int = USER_ID) -> FakeMessage:
         """The thread's first post: a forum thread has the ID of its first message."""
         message = FakeMessage(
             channel=self,
-            author=FakeMember(id=USER_ID),
+            author=FakeMember(id=author_id),
             content=content,
             created_at=discord.utils.snowflake_time(self.id),
             id=self.id,
@@ -153,7 +156,12 @@ class Received:
 
 @pytest.fixture
 def guild() -> FakeGuild:
-    return FakeGuild(members={USER_ID: FakeMember(id=USER_ID, roles=[])})
+    return FakeGuild(
+        members={
+            USER_ID: FakeMember(id=USER_ID, roles=[]),
+            ROLE_MEMBER_ID: FakeMember(id=ROLE_MEMBER_ID, roles=[FakeRole(ROLE_ID)]),
+        }
+    )
 
 
 @pytest.fixture
@@ -173,7 +181,7 @@ async def bot(forum, received, monkeypatch) -> AsyncIterator[BridgeBot]:
 
     client = BridgeBot(
         forum_channel_id=FORUM_CHANNEL_ID,
-        policy=AccessPolicy(user_ids=frozenset({USER_ID})),
+        policy=AccessPolicy(user_ids=frozenset({USER_ID}), role_ids=frozenset({ROLE_ID})),
         on_forum_message=received,
         on_first_ready=nothing,
         on_thread_update=lambda thread_id, *, closed: None,
@@ -289,6 +297,21 @@ async def test_posts_read_back_pass_the_same_checks_as_live_ones(
     assert SECRET_BODY not in caplog.text
 
 
+async def test_each_author_is_looked_up_once_per_run(bot, forum, guild, received):
+    # Without the members intent every lookup is a request; a busy thread has few authors.
+    author = FakeMember(id=ROLE_MEMBER_ID)
+    for created in (at(6), at(5)):
+        thread = forum.add_thread(created=created)
+        thread.starter(author_id=ROLE_MEMBER_ID)
+        thread.post(4, author=author)
+        thread.post(3, author=FakeMember(id=USER_ID))  # allowed by ID: not looked up
+
+    await make_backfill(bot, received).run()
+
+    assert len(received.ids) == 6
+    assert guild.fetched == [ROLE_MEMBER_ID]
+
+
 # --- which threads ----------------------------------------------------------------------------
 
 
@@ -389,7 +412,7 @@ async def test_a_transient_error_while_checking_the_author_is_retried(
     bot, forum, guild, received, monkeypatch
 ):
     thread = forum.add_thread(created=at(5))
-    first = thread.starter()
+    first = thread.starter(author_id=ROLE_MEMBER_ID)
     lookup = guild.fetch_member
     errors = [http_error(discord.DiscordServerError, 500)]
 

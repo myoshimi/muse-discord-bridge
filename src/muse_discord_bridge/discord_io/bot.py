@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import aiohttp
 import discord
 
 from muse_discord_bridge.bridge import DiscordError, Refused
-from muse_discord_bridge.discord_io.access import AccessPolicy
+from muse_discord_bridge.discord_io.access import AUTHOR_NOT_ALLOWED, AccessPolicy
 from muse_discord_bridge.discord_io.filters import skip_reason
 from muse_discord_bridge.discord_io.models import ForumMessage, to_forum_message
 
@@ -122,25 +123,43 @@ class BridgeBot(discord.Client):
         log.info("forum thread deleted", extra={"thread_id": payload.thread_id})
         self._on_thread_delete(payload.thread_id)
 
-    async def refusal(self, message: discord.Message) -> str | None:
+    async def refusal(
+        self, message: discord.Message, *, members: dict[int, Any] | None = None
+    ) -> str | None:
         """Why a message read back through the REST API is not relayed, or None.
 
         The same checks as :meth:`on_message`. REST gives the author as a plain ``User``
-        without roles, so the member is looked up first; one who left the server is refused.
-        Lookup errors other than 404 propagate.
+        without roles, so when the author's roles decide, the member is looked up; one who
+        left the server is refused. An author allowed by user ID (or everyone allowed) is not
+        looked up, nor is anyone when no role is allowed. ``members`` keeps the lookups
+        (``None`` for one who left) for the next call. Lookup errors other than 404 propagate.
         """
         reason = self._skip_reason(message)
         if reason is not None:
             return reason
-        guild = message.channel.guild
         author_id = message.author.id
-        member = guild.get_member(author_id)
+        if self._policy.allows_by_id(author_id):
+            return None
+        if not self._policy.role_ids:
+            return AUTHOR_NOT_ALLOWED
+        members = {} if members is None else members
+        if author_id not in members:
+            members[author_id] = await self._member(message.channel.guild, author_id)
+        member = members[author_id]
         if member is None:
-            try:
-                member = await guild.fetch_member(author_id)
-            except discord.NotFound:
-                return AUTHOR_LEFT
+            return AUTHOR_LEFT
         return self._policy.denial_reason(member)
+
+    @staticmethod
+    async def _member(guild: discord.Guild, user_id: int) -> discord.Member | None:
+        """The member, or None if they left the server."""
+        member = guild.get_member(user_id)
+        if member is not None:
+            return member
+        try:
+            return await guild.fetch_member(user_id)
+        except discord.NotFound:
+            return None
 
     def _skip_reason(self, message: discord.Message) -> str | None:
         return skip_reason(
