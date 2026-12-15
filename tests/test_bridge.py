@@ -1353,3 +1353,81 @@ async def test_a_stuck_typing_request_does_not_hold_up_the_reply(
     posts = await port.wait_posts(1)
     assert [p.content for p in posts] == ["お返事です"]
     assert not indicator.active
+
+
+async def test_archiving_the_thread_stops_typing(fake, store, port, typing_clock, typing_bridge):
+    bridge, indicator = typing_bridge
+    sub, session = await subscribed(fake, store, bridge)
+    await sub.push(working_event(session))
+    await port.wait_typings(1)
+
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    await sub.wait_closed()
+
+    await wait_until(lambda: not indicator.active)
+    await typing_clock.advance(8.0)
+    assert port.typings == [THREAD_ID]
+
+
+class SlowToClose:
+    """A MuseClient whose first subscription, once closed, waits for ``release`` before its
+    task can finish: the window in which the thread may be followed again."""
+
+    def __init__(self, muse: MuseClient, release: asyncio.Event) -> None:
+        self._muse = muse
+        self._release = release
+        self._held = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._muse, name)
+
+    def subscribe(self, session_id: str | None = None) -> Any:
+        inner = self._muse.subscribe(session_id)
+        hold, self._held = not self._held, True
+        release = self._release
+
+        class _Subscription:
+            async def __aenter__(self) -> Any:
+                return await inner.__aenter__()
+
+            async def __aexit__(self, *exc_info: object) -> None:
+                await inner.__aexit__(*exc_info)
+                if hold:
+                    await release.wait()
+
+        return _Subscription()
+
+
+async def test_the_closing_subscription_does_not_stop_typing_of_the_one_that_replaced_it(
+    fake, store, port, typing_clock
+):
+    release = asyncio.Event()
+    muse = MuseClient(fake.path, ack_timeout_s=0.5, connect_timeout_s=0.5, ready_timeout_s=0.5)
+    indicator = TypingIndicator(port, clock=typing_clock, sleep=typing_clock.sleep)
+    bridge = Bridge(
+        store,
+        SlowToClose(muse, release),  # type: ignore[arg-type]
+        port,
+        timing=FAST,
+        send_max_attempts=3,
+        typing_indicator=indicator,
+    )
+    await bridge.start()
+    try:
+        old, session = await subscribed(fake, store, bridge)
+        await old.push(working_event(session))
+        await port.wait_typings(1)  # the old subscription is open and read
+        bridge.handle_thread_update(THREAD_ID, closed=True)
+        await old.wait_closed()  # its task is still finishing
+        bridge.handle_thread_update(THREAD_ID, closed=False)
+        new = await fake.wait_subscribed(session)
+        await new.push(working_event(session))  # Muse is still at work on the side chat
+        await asyncio.sleep(0.02)
+
+        release.set()  # the old task finishes now
+        await asyncio.sleep(0.02)
+
+        assert indicator.active == {session}
+    finally:
+        release.set()
+        await bridge.stop()

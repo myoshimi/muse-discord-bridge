@@ -555,7 +555,10 @@ class Bridge:
             else:
                 reason = "closed"
             finally:
-                self._typing.stop(session_id)
+                # Once closed, a newer subscription may follow the side chat (the thread was
+                # unarchived); typing is its business then.
+                if self._subscriptions.get(session_id) in (None, asyncio.current_task()):
+                    self._typing.stop(session_id)
             if opened_at is None:
                 if refused:
                     refusals += 1
