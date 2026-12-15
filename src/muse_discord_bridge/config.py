@@ -16,6 +16,7 @@ from pathlib import Path
 DEFAULT_MUSEGADGET_SOCKET = Path("/run/musegadget/musegadget.sock")
 DEFAULT_DB_PATH = Path("data/bridge.sqlite3")
 DEFAULT_SUBSCRIPTION_IDLE_HOURS = 168.0  # 7 days
+BACKFILL_MAX_AGE_LIMIT_HOURS = 720.0  # 30 days; far more would overflow a timedelta
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 _TRUE = frozenset({"true", "1", "yes"})
 _FALSE = frozenset({"false", "0", "no"})
@@ -128,6 +129,10 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         problems,
         default=24.0,
     )
+    if backfill_max_age_hours > BACKFILL_MAX_AGE_LIMIT_HOURS:
+        problems.append(
+            f"BRIDGE_BACKFILL_MAX_AGE_HOURS must be at most {BACKFILL_MAX_AGE_LIMIT_HOURS:g}"
+        )
 
     if problems:
         raise ConfigError(problems)

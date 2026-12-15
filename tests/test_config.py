@@ -214,6 +214,19 @@ def test_invalid_backfill_bounds_are_reported():
     ]
 
 
+def test_backfill_max_age_can_be_30_days():
+    settings = load_settings({**REQUIRED, "BRIDGE_BACKFILL_MAX_AGE_HOURS": "720"})
+    assert settings.backfill_max_age_hours == 720.0
+
+
+@pytest.mark.parametrize("raw", ["720.5", "1e300"])
+def test_a_backfill_max_age_over_30_days_is_reported(raw):
+    # A huge value would overflow the timedelta made from it at startup.
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_BACKFILL_MAX_AGE_HOURS": raw})
+    assert caught.value.problems == ["BRIDGE_BACKFILL_MAX_AGE_HOURS must be at most 720"]
+
+
 def test_repr_shows_the_backfill_bounds():
     text = repr(load_settings(REQUIRED))
     assert "backfill_max_messages=50" in text

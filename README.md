@@ -132,7 +132,7 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
 | `LOG_LEVEL` | | `INFO` | ログの水準 (`DEBUG`・`INFO`・`WARNING`・`ERROR`・`CRITICAL`) |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 調査用。受けた生のイベントを、このファイルに JSONL で追記する |
 | `BRIDGE_BACKFILL_MAX_MESSAGES` | | `50` | 起動したとき、Bot が止まっていた間の投稿をスレッドごとに読み直す件数の上限。新しい方から数える。`0` で読み直さない |
-| `BRIDGE_BACKFILL_MAX_AGE_HOURS` | | `24` | 起動したときに読み直す投稿の古さの上限 (時間)。これより古い投稿は転送しない |
+| `BRIDGE_BACKFILL_MAX_AGE_HOURS` | | `24` | 起動したときに読み直す投稿の古さの上限 (時間)。これより古い投稿は転送しない。`720` (30 日) まで |
 | `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` (7 日) | 投稿も返答もこの時間ないスレッドの、Muse の購読を閉じる。次の投稿で購読し直すが、閉じている間に Muse が自分から送った返答はそれまで届かない。`0` なら閉じない |
 
 - △ の 3 つは、少なくとも 1 つを設定します。Muse はこのホストでシェルを実行できるので、
