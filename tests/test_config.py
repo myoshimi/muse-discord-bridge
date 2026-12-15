@@ -9,7 +9,11 @@ from muse_discord_bridge.config import (
     load_settings,
 )
 
-REQUIRED = {"DISCORD_BOT_TOKEN": "token-value", "DISCORD_FORUM_CHANNEL_ID": "123456789012345678"}
+REQUIRED = {
+    "DISCORD_BOT_TOKEN": "token-value",
+    "DISCORD_FORUM_CHANNEL_ID": "123456789012345678",
+    "BRIDGE_ALLOWED_USER_IDS": "500",
+}
 
 
 def test_required_only_uses_defaults():
@@ -72,7 +76,15 @@ def test_all_problems_are_reported_together():
 def test_errors_never_echo_values():
     secret = "super-secret-token-should-not-leak"
     with pytest.raises(ConfigError) as caught:
-        load_settings({"DISCORD_BOT_TOKEN": secret, "DISCORD_FORUM_CHANNEL_ID": secret})
+        load_settings(
+            {
+                "DISCORD_BOT_TOKEN": secret,
+                "DISCORD_FORUM_CHANNEL_ID": secret,
+                "BRIDGE_ALLOWED_USER_IDS": secret,
+                "BRIDGE_ALLOWED_ROLE_IDS": secret,
+                "BRIDGE_ALLOW_EVERYONE": secret,
+            }
+        )
     assert secret not in str(caught.value)
 
 
@@ -80,3 +92,79 @@ def test_repr_redacts_the_token():
     settings = load_settings(REQUIRED)
     assert "token-value" not in repr(settings)
     assert "<redacted>" in repr(settings)
+
+
+def without_allowlist() -> dict[str, str]:
+    return {k: v for k, v in REQUIRED.items() if k != "BRIDGE_ALLOWED_USER_IDS"}
+
+
+def test_allowlists_are_comma_separated_with_blanks_and_spaces_ignored():
+    settings = load_settings(
+        {
+            **without_allowlist(),
+            "BRIDGE_ALLOWED_USER_IDS": " 500 , 501,,",
+            "BRIDGE_ALLOWED_ROLE_IDS": "300",
+        }
+    )
+    assert settings.allowed_user_ids == frozenset({500, 501})
+    assert settings.allowed_role_ids == frozenset({300})
+    assert settings.allow_everyone is False
+
+
+def test_role_list_alone_is_enough():
+    settings = load_settings({**without_allowlist(), "BRIDGE_ALLOWED_ROLE_IDS": "300"})
+    assert settings.allowed_user_ids == frozenset()
+    assert settings.allowed_role_ids == frozenset({300})
+
+
+@pytest.mark.parametrize("raw", ["true", "TRUE", "1", "yes", " Yes "])
+def test_allow_everyone_true_values(raw):
+    settings = load_settings({**without_allowlist(), "BRIDGE_ALLOW_EVERYONE": raw})
+    assert settings.allow_everyone is True
+
+
+@pytest.mark.parametrize("raw", ["false", "False", "0", "no", ""])
+def test_allow_everyone_false_values(raw):
+    settings = load_settings({**REQUIRED, "BRIDGE_ALLOW_EVERYONE": raw})
+    assert settings.allow_everyone is False
+
+
+def test_no_allowlist_is_a_configuration_error():
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**without_allowlist(), "BRIDGE_ALLOWED_USER_IDS": " , "})
+    assert caught.value.problems == [
+        "set BRIDGE_ALLOWED_USER_IDS or BRIDGE_ALLOWED_ROLE_IDS, or BRIDGE_ALLOW_EVERYONE=true"
+    ]
+
+
+def test_allow_everyone_false_with_no_lists_is_a_configuration_error():
+    with pytest.raises(ConfigError):
+        load_settings({**without_allowlist(), "BRIDGE_ALLOW_EVERYONE": "false"})
+
+
+def test_invalid_allowlist_values_are_reported():
+    with pytest.raises(ConfigError) as caught:
+        load_settings(
+            {
+                **without_allowlist(),
+                "BRIDGE_ALLOWED_USER_IDS": "500,abc",
+                "BRIDGE_ALLOWED_ROLE_IDS": "0",
+                "BRIDGE_ALLOW_EVERYONE": "maybe",
+            }
+        )
+    assert caught.value.problems == [
+        "BRIDGE_ALLOWED_USER_IDS must be a comma-separated list of positive integers",
+        "BRIDGE_ALLOWED_ROLE_IDS must be a comma-separated list of positive integers",
+        "BRIDGE_ALLOW_EVERYONE must be true or false",
+    ]
+
+
+def test_repr_shows_the_allowlists():
+    settings = load_settings(
+        {**REQUIRED, "BRIDGE_ALLOWED_ROLE_IDS": "300", "BRIDGE_ALLOW_EVERYONE": "no"}
+    )
+    text = repr(settings)
+    assert "allowed_user_ids=[500]" in text
+    assert "allowed_role_ids=[300]" in text
+    assert "allow_everyone=False" in text
+    assert "token-value" not in text

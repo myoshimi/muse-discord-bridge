@@ -24,6 +24,7 @@ OTHER_CHANNEL_ID = 200
 THREAD_ID = 1000
 BOT_USER_ID = 900
 USER_ID = 500
+ROLE_ID = 300
 CREATED_AT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 _message_ids = itertools.count(5000)
@@ -35,13 +36,23 @@ class FakeGuild:
 
 
 @dataclass
+class FakeRole:
+    id: int = ROLE_ID
+
+
+@dataclass
 class FakeMember:
-    """Stands in for discord.Member / discord.User."""
+    """Stands in for discord.Member / discord.User.
+
+    `roles=None` (the default) models a plain `discord.User`, which has no
+    member information; give a list of roles to model a `discord.Member`.
+    """
 
     id: int = USER_ID
     display_name: str = "Alice"
     name: str = "alice"
     bot: bool = False
+    roles: list[FakeRole] | None = None
 
 
 @dataclass

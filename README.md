@@ -125,6 +125,9 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
 |---|---|---|---|
 | `DISCORD_BOT_TOKEN` | ○ | | Discord Bot のトークン |
 | `DISCORD_FORUM_CHANNEL_ID` | ○ | | 対象のフォーラムチャンネルの ID |
+| `BRIDGE_ALLOWED_USER_IDS` | △ | (空) | Muse へ転送してよい投稿者のユーザー ID。カンマ区切り |
+| `BRIDGE_ALLOWED_ROLE_IDS` | △ | (空) | Muse へ転送してよい投稿者のロール ID。カンマ区切り。どれか 1 つを持っていれば転送する |
+| `BRIDGE_ALLOW_EVERYONE` | △ | `false` | `true` にすると、フォーラムに投稿できる人なら誰の投稿でも転送する |
 | `MUSEGADGET_SOCKET` | | `/run/musegadget/musegadget.sock` | `musegadget` サービスのソケット |
 | `BRIDGE_DB_PATH` | | `./data/bridge.sqlite3` (ユニットでは `/var/lib/muse-discord-bridge/bridge.sqlite3`) | SQLite のファイル |
 | `BRIDGE_SEND_MAX_ATTEMPTS` | | `5` | Muse への送信の再試行の上限 |
@@ -132,6 +135,13 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
 | `LOG_LEVEL` | | `INFO` | ログの水準 (`DEBUG`・`INFO`・`WARNING`・`ERROR`・`CRITICAL`) |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 調査用。受けた生のイベントを、このファイルに JSONL で追記する |
 
+- △ の 3 つは、少なくとも 1 つを設定します。Muse はこのホストでシェルを実行できるので、
+  フォーラムに書ける人をそのまま通すと、その人がホストを操作できます。2 つのリストがどちらも空で
+  `BRIDGE_ALLOW_EVERYONE` も `true` でなければ、起動せずに終了コード 2 で止まります。
+  ID は、開発者モードでユーザーやロールを右クリックしてコピーします
+- 許可されていない投稿は転送しません。ログには投稿者の ID と理由 (`author_not_allowed`) だけを出し、
+  本文は出しません
+- `BRIDGE_ALLOW_EVERYONE` に書けるのは `true`・`false`・`1`・`0`・`yes`・`no` (大文字小文字は問いません)
 - Muse の資格情報は要りません。ペアリングと SDK トークンは musegadget が持っています
 - `BRIDGE_DB_PATH` はユニットが設定するので、env ファイルには書きません
 - サービスが書き込めるのは `/var/lib/muse-discord-bridge/` の下だけです。
