@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from muse_discord_bridge.muse.events import (
+    MAX_REPLY_CHARS,
     MAX_TEXT_BYTES,
     AssistantReply,
     ReplyAssembler,
@@ -166,22 +167,6 @@ def test_done_after_row_for_the_same_message_is_not_emitted_again():
     assert [r.text for r in replies] == ["row"]
 
 
-def test_session_id_falls_back_to_the_assemblers_when_the_event_has_none():
-    assembler = ReplyAssembler(SESSION)
-    [reply] = assembler.feed(ev("message.assistant", message_id="m1", display_text="x"))
-    assert reply.session_id == SESSION
-
-
-def test_assembler_without_session_takes_the_events_session():
-    assembler = ReplyAssembler()
-    [reply] = assembler.feed(
-        ev("message.assistant", session_id=OTHER_SESSION, message_id="m1", display_text="x")
-    )
-    assert reply.session_id == OTHER_SESSION
-    [reply] = assembler.feed(ev("message.assistant", message_id="m2", display_text="y"))
-    assert reply.session_id is None
-
-
 # --- ReplyAssembler: what is never relayed -------------------------------------
 
 
@@ -260,6 +245,7 @@ def test_user_role_deltas_do_not_feed_an_assistant_message():
     replies = feed_all(
         assembler,
         [
+            ev("delta.message_start", session_id=SESSION, message_id="m1"),
             ev("delta.text_append", session_id=SESSION, message_id="m1", text="good"),
             ev("delta.text_append", session_id=SESSION, message_id="m1", role="user", text="bad"),
             ev("delta.message_done", session_id=SESSION, message_id="m1"),
@@ -273,6 +259,7 @@ def test_status_event_naming_a_message_does_not_finalise_it():
     replies = feed_all(
         assembler,
         [
+            ev("delta.message_start", 0, session_id=SESSION, message_id="m1"),
             ev("delta.text_append", 1, session_id=SESSION, message_id="m1", text="part"),
             ev("task.status", 2, session_id=SESSION, message_id="m1", status="completed"),
             ev("delta.text_append", 3, session_id=SESSION, message_id="m1", text="ial"),
@@ -301,7 +288,7 @@ def test_replayed_delta_with_an_old_seq_is_dropped():
     assert [r.text for r in replies] == ["ab"]
 
 
-def test_row_with_an_old_seq_is_dropped_even_with_a_new_id():
+def test_row_with_an_older_seq_is_dropped_but_an_equal_seq_is_not():
     assembler = ReplyAssembler(SESSION)
     replies = feed_all(
         assembler,
@@ -312,7 +299,7 @@ def test_row_with_an_old_seq_is_dropped_even_with_a_new_id():
             ev("message.assistant", 11, session_id=SESSION, message_id="m3", display_text="new"),
         ],
     )
-    assert [r.message_id for r in replies] == ["m1", "m3"]
+    assert [r.message_id for r in replies] == ["m1", "m2", "m3"]
 
 
 def test_user_rows_share_the_row_sequence():
@@ -333,6 +320,7 @@ def test_status_events_share_the_live_sequence():
     replies = feed_all(
         assembler,
         [
+            ev("delta.message_start", 1, session_id=SESSION, message_id="m1"),
             ev("agent.status", 10, session_id=SESSION, activity_code="thinking"),
             ev("delta.text_append", 9, session_id=SESSION, message_id="m1", text="old"),
             ev("delta.text_append", 11, session_id=SESSION, message_id="m1", text="new"),
@@ -407,6 +395,7 @@ def final_text(**payload: Any) -> str:
     replies = feed_all(
         assembler,
         [
+            ev("delta.message_start", session_id=SESSION, message_id="m1"),
             ev("delta.text_append", session_id=SESSION, message_id="m1", text="streamed"),
             ev("delta.message_done", session_id=SESSION, message_id="m1", **payload),
         ],
@@ -504,6 +493,7 @@ def test_row_not_ready_does_not_finalise_but_its_text_is_kept():
     replies = feed_all(
         assembler,
         [
+            ev("delta.message_start", 0, session_id=SESSION, message_id="m1"),
             ev("delta.text_append", 1, session_id=SESSION, message_id="m1", text="stre"),
             ev(
                 "message.assistant",
@@ -537,6 +527,7 @@ def test_control_characters_are_stripped_from_streamed_text():
     replies = feed_all(
         assembler,
         [
+            ev("delta.message_start", session_id=SESSION, message_id="m1"),
             ev("delta.text_append", session_id=SESSION, message_id="m1", text="\x1b[31mred\x1b[0m"),
             ev("delta.text_append", session_id=SESSION, message_id="m1", text="\ta\x00b\x7fc\x85d"),
             ev(
@@ -564,17 +555,18 @@ def test_final_text_is_trimmed():
 
 
 @pytest.mark.parametrize("text", ["", "   \n\t", "\x00\x1b", "\ud800"])
-def test_empty_final_is_not_emitted_and_a_later_duplicate_is_not_either(text):
+def test_empty_final_is_not_emitted_and_a_later_event_with_text_is(text):
     assembler = ReplyAssembler(SESSION)
     replies = feed_all(
         assembler,
         [
+            ev("delta.message_start", session_id=SESSION, message_id="m1"),
             ev("delta.text_append", session_id=SESSION, message_id="m1", text=text),
             ev("delta.message_done", session_id=SESSION, message_id="m1", display_text=text),
             final_row(display_text="late text"),
         ],
     )
-    assert replies == []
+    assert [r.text for r in replies] == ["late text"]
 
 
 def test_interleaved_messages_are_assembled_separately():
@@ -608,6 +600,7 @@ def test_deltas_after_done_are_ignored():
     replies = feed_all(
         assembler,
         [
+            ev("delta.message_start", 0, session_id=SESSION, message_id="m1"),
             ev("delta.text_append", 1, session_id=SESSION, message_id="m1", text="a"),
             ev("delta.message_done", 2, session_id=SESSION, message_id="m1"),
             ev("delta.text_append", 3, session_id=SESSION, message_id="m1", text="b"),
@@ -622,25 +615,27 @@ def test_deltas_after_done_are_ignored():
 
 def test_streamed_text_is_capped_per_message(caplog):
     assembler = ReplyAssembler(SESSION)
-    chunk = "あ" * 1000  # 3000 UTF-8 bytes
-    events = [
+    chunk = "\U0001f600" * 1000  # 4000 UTF-8 bytes; 64 KiB of them is under MAX_REPLY_CHARS
+    events = [ev("delta.message_start", session_id=SESSION, message_id="m1")]
+    events += [
         ev("delta.text_append", session_id=SESSION, message_id="m1", text=chunk)
-        for _ in range(MAX_TEXT_BYTES // 3000 + 5)
+        for _ in range(MAX_TEXT_BYTES // 4000 + 5)
     ]
     events.append(ev("delta.message_done", session_id=SESSION, message_id="m1"))
     with caplog.at_level(logging.WARNING, logger="muse_discord_bridge.muse.events"):
         [reply] = feed_all(assembler, events)
-    assert MAX_TEXT_BYTES - 3 < len(reply.text.encode("utf-8")) <= MAX_TEXT_BYTES
-    assert set(reply.text) == {"あ"}
+    assert len(reply.text.encode("utf-8")) == MAX_TEXT_BYTES
+    assert set(reply.text) == {"\U0001f600"}
     assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
 
 
 def test_not_ready_row_text_is_capped_too():
     assembler = ReplyAssembler(SESSION)
-    long_text = "x" * (MAX_TEXT_BYTES + 10)
+    long_text = "\U0001f600" * (MAX_TEXT_BYTES // 4 + 10)
+    assembler.feed(ev("delta.message_start", session_id=SESSION, message_id="m1"))
     assembler.feed(final_row(display_text=long_text, display_text_ready=False))
     [reply] = assembler.feed(ev("delta.message_done", session_id=SESSION, message_id="m1"))
-    assert reply.text == "x" * MAX_TEXT_BYTES
+    assert reply.text == "\U0001f600" * (MAX_TEXT_BYTES // 4)
 
 
 def test_emitted_ids_are_forgotten_least_recently_used_first():
@@ -660,6 +655,7 @@ def test_emitted_ids_are_forgotten_least_recently_used_first():
 
 def test_in_progress_messages_count_towards_the_bound(caplog):
     assembler = ReplyAssembler(SESSION, max_tracked=2)
+    assembler.feed(ev("delta.message_start", session_id=SESSION, message_id="m1"))
     assembler.feed(ev("delta.text_append", session_id=SESSION, message_id="m1", text="lost"))
     assembler.feed(final_row(message_id="m2"))
     with caplog.at_level(logging.WARNING, logger="muse_discord_bridge.muse.events"):
@@ -683,3 +679,88 @@ def test_a_correction_after_emitting_is_logged_not_emitted(caplog):
     assert record.levelno == logging.DEBUG
     assert record.muse_message_id == "m1"
     assert "corrected" not in record.getMessage()
+
+
+# --- review of #23: no truncated or lost replies ---------------------------------
+
+
+def test_done_without_a_seen_start_waits_for_the_row():
+    """Subscribed mid-stream: the local deltas are only the tail of the reply."""
+    assembler = ReplyAssembler(SESSION)
+    replies = feed_all(
+        assembler,
+        [
+            ev("delta.text_append", 5, session_id=SESSION, message_id="m1", text="tail"),
+            ev("delta.message_done", 6, session_id=SESSION, message_id="m1"),
+        ],
+    )
+    assert replies == []
+    [reply] = assembler.feed(final_row(display_text="the whole reply"))
+    assert reply.text == "the whole reply"
+
+
+def test_done_without_a_seen_start_still_uses_its_own_text():
+    assembler = ReplyAssembler(SESSION)
+    done = ev("delta.message_done", session_id=SESSION, message_id="m1", display_text="full")
+    assert [r.text for r in assembler.feed(done)] == ["full"]
+
+
+def test_done_with_no_text_waits_for_the_row():
+    assembler = ReplyAssembler(SESSION)
+    replies = feed_all(
+        assembler,
+        [
+            ev("delta.message_start", 1, session_id=SESSION, message_id="m1"),
+            ev("delta.message_done", 2, session_id=SESSION, message_id="m1"),
+            final_row(display_text="real text"),
+        ],
+    )
+    assert [r.text for r in replies] == ["real text"]
+
+
+def test_empty_row_does_not_mark_the_reply_done():
+    assembler = ReplyAssembler(SESSION)
+    assert assembler.feed(final_row(display_text="")) == []
+    assert [r.text for r in assembler.feed(final_row(display_text="later"))] == ["later"]
+
+
+def test_row_resent_with_the_same_seq_gets_through():
+    assembler = ReplyAssembler(SESSION)
+    not_ready = ev(
+        "message.assistant",
+        5,
+        session_id=SESSION,
+        message_id="m1",
+        display_text="draft",
+        display_text_ready=False,
+    )
+    ready = ev("message.assistant", 5, session_id=SESSION, message_id="m1", display_text="ready")
+    assert [r.text for r in feed_all(assembler, [not_ready, ready])] == ["ready"]
+
+
+def test_session_id_is_required():
+    with pytest.raises(TypeError):
+        ReplyAssembler()  # type: ignore[call-arg]
+
+
+def test_reply_carries_the_assemblers_session():
+    assembler = ReplyAssembler(SESSION)
+    [reply] = assembler.feed(ev("message.assistant", message_id="m1", display_text="x"))
+    assert reply.session_id == SESSION
+
+
+def test_long_final_text_is_cut_with_a_note(caplog):
+    body = "字" * (MAX_REPLY_CHARS + 1)
+    with caplog.at_level(logging.WARNING, logger="muse_discord_bridge.muse.events"):
+        [reply] = ReplyAssembler(SESSION).feed(final_row(display_text=body))
+    assert reply.text == "字" * MAX_REPLY_CHARS + "\n…(長すぎるため省略)"
+    [record] = caplog.records
+    assert "字" not in record.getMessage()
+
+
+def test_final_text_at_the_limit_is_kept_whole(caplog):
+    body = "x" * MAX_REPLY_CHARS
+    with caplog.at_level(logging.WARNING, logger="muse_discord_bridge.muse.events"):
+        [reply] = ReplyAssembler(SESSION).feed(final_row(display_text=body))
+    assert reply.text == body
+    assert caplog.records == []

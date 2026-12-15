@@ -20,6 +20,10 @@ MAX_ID_LENGTH = 512
 """Longest session or message id accepted, in characters."""
 
 MAX_TEXT_BYTES = 64 * 1024
+MAX_REPLY_CHARS = 20000
+"""Longest final reply text returned, in characters; longer text is cut with a note."""
+
+_CUT_NOTE = "\n…(長すぎるため省略)"
 """Most UTF-8 bytes of not-yet-final text kept per message; the rest is dropped."""
 
 # C0 and C1 control characters except tab and newline, so relayed text cannot carry
@@ -36,11 +40,11 @@ _ROW_EVENTS = frozenset(("message.user", "message.assistant"))
 class AssistantReply:
     """One assistant message of a side chat, with its final text.
 
-    ``session_id`` is the event's chat, else the assembler's. ``parent_message_id``
+    ``session_id`` is the assembler's side chat. ``parent_message_id``
     is the ``reply_to_message_id`` or ``parent_message_id`` of the message's events.
     """
 
-    session_id: str | None
+    session_id: str
     message_id: str
     text: str
     parent_message_id: str | None
@@ -146,6 +150,7 @@ class _InProgress:
     """An assistant message seen but not final yet."""
 
     def __init__(self) -> None:
+        self.started = False  # This assembler saw the message's delta.message_start.
         self.streamed = ""
         self.streamed_bytes = 0
         self.truncated = False
@@ -175,20 +180,27 @@ class ReplyAssembler:
       ``message.user`` never does: the bridge's own posts come back as user
       messages, and relaying them would loop. Status events, events of another
       chat (when both sides name one), and malformed events are ignored.
-    * ``delta.text_append`` texts are joined per message id. A message is final on
-      ``delta.message_done`` or on a ``message.assistant`` row (unless the row says
-      ``display_text_ready: false``), whichever comes first. Its text is the first
-      non-empty of ``display_text``, ``transcript`` (see :func:`transcript_text`),
-      ``content``, a not-ready row's text, and the joined deltas.
+    * ``delta.text_append`` texts are joined per message id. The final text is the
+      first non-empty of the final event's ``display_text``, ``transcript`` (see
+      :func:`transcript_text`) and ``content``, a not-ready row's text, and the
+      joined deltas. The deltas count only when this assembler saw the message's
+      ``delta.message_start``: a subscription opened mid-stream holds just a tail.
+    * A message is final on a ``message.assistant`` row (unless the row says
+      ``display_text_ready: false``), or on ``delta.message_done`` when the done
+      event carries text or the start was seen, whichever comes first, and only
+      if the final text is non-empty. Otherwise the assembler keeps waiting, so a
+      later row with the text is still returned.
     * Control characters other than tab and newline, and lone surrogates, are
-      removed, and the text is trimmed. A final message with no text left is not
-      returned, but still counts as final.
+      removed, and the text is trimmed. Text over :data:`MAX_REPLY_CHARS` is cut
+      and ends with a note saying so.
     * Each message id is returned at most once. A later ``message.assistant`` row
       for a returned id (a correction) is only logged at DEBUG: editing the
       relayed post is not supported yet.
     * ``seq`` repeats are replays and are dropped. Message rows (``message.user``,
       ``message.assistant``) and live events (deltas, statuses) are numbered
-      apart, so each is compared only with its own series, as upstream does.
+      apart, so each is compared only with its own series, as upstream does. A
+      row may come again with the same ``seq`` when it changes, so only a lower
+      row ``seq`` is a replay.
 
     Memory is bounded: at most ``max_tracked`` message ids (final or not) are
     remembered, least recently seen forgotten first, and at most
@@ -196,7 +208,7 @@ class ReplyAssembler:
     id can be returned again; the store's dedupe on message id catches that.
     """
 
-    def __init__(self, session_id: str | None = None, *, max_tracked: int = 1024) -> None:
+    def __init__(self, session_id: str, *, max_tracked: int = 1024) -> None:
         if max_tracked < 1:
             raise ValueError("max_tracked must be at least 1")
         self._session_id = session_id
@@ -229,6 +241,8 @@ class ReplyAssembler:
                 )
             return []
         progress.parent_message_id = _parent_id(payload) or progress.parent_message_id
+        if name == "delta.message_start":
+            progress.started = True
         if name == "delta.text_append" and isinstance(payload.get("text"), str):
             first_cut = progress.append(_strip_controls(payload["text"]))
             if first_cut:
@@ -243,20 +257,33 @@ class ReplyAssembler:
             return []
         if name not in _FINAL_EVENTS:
             return []
-        self._tracked[message_id] = None
-        text = (
-            _completed_text(payload, message_id) or progress.row_text or _clean(progress.streamed)
-        )
+        own_text = _completed_text(payload, message_id)
+        if name == "delta.message_done" and not own_text and not progress.started:
+            return []  # Subscribed mid-stream: the deltas are a tail; wait for the row.
+        # Deltas are the whole reply only when this assembler saw the message start.
+        streamed = _clean(progress.streamed) if progress.started else ""
+        text = own_text or progress.row_text or streamed
         if not text:
-            return []  # Nothing to relay; the id stays final so a later duplicate is dropped too.
+            return []  # Not final yet: a later event (such as the row) may carry the text.
+        self._tracked[message_id] = None
         return [
             AssistantReply(
-                session_id=event_session_id(event) or self._session_id,
+                session_id=self._session_id,
                 message_id=message_id,
-                text=text,
+                text=self._capped(text, message_id),
                 parent_message_id=progress.parent_message_id,
             )
         ]
+
+    def _capped(self, text: str, message_id: str) -> str:
+        if len(text) <= MAX_REPLY_CHARS:
+            return text
+        log.warning(
+            "reply over %d characters was cut",
+            MAX_REPLY_CHARS,
+            extra={"session_id": self._session_id, "muse_message_id": message_id},
+        )
+        return text[:MAX_REPLY_CHARS] + _CUT_NOTE
 
     def _in_session(self, event: dict) -> bool:
         if not _raw_session_id(event):
@@ -264,7 +291,7 @@ class ReplyAssembler:
         session = event_session_id(event)
         if session is None:
             return False  # Malformed: it cannot be shown to belong here.
-        return self._session_id is None or session == self._session_id
+        return session == self._session_id
 
     def _replayed(self, event: dict) -> bool:
         """True when ``seq`` is not past the last one of its series; else records it."""
@@ -273,7 +300,9 @@ class ReplyAssembler:
             return False
         series = "row" if event_name(event) in _ROW_EVENTS else "live"
         last = self._last_seq.get(series)
-        if last is not None and seq <= last:
+        # A row may be re-sent with the same seq when it changes (not ready -> ready);
+        # duplicates are caught by message id. Live events never repeat a seq.
+        if last is not None and (seq < last if series == "row" else seq <= last):
             return True
         self._last_seq[series] = seq
         return False
