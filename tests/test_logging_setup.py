@@ -45,3 +45,22 @@ def test_non_json_values_are_stringified_and_unicode_kept():
     [record] = _records(stream)
     assert record["msg"] == "日本語"
     assert isinstance(record["obj"], str)
+
+
+def test_without_an_instance_name_records_have_no_instance_field():
+    stream = io.StringIO()
+    setup_logging("INFO", stream)
+    logging.getLogger("muse_discord_bridge.test").info("hello")
+    [record] = _records(stream)
+    assert "instance" not in record
+
+
+def test_an_instance_name_is_on_every_record():
+    # Two bridges side by side write to one log store; this tells their lines apart (#54).
+    stream = io.StringIO()
+    setup_logging("INFO", stream, instance="muse-b")
+    logging.getLogger("muse_discord_bridge.test").info("one", extra={"thread_id": 1})
+    logging.getLogger("discord.gateway").warning("two")
+    records = _records(stream)
+    assert [r["instance"] for r in records] == ["muse-b", "muse-b"]
+    assert records[0]["thread_id"] == 1

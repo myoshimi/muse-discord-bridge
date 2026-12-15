@@ -319,6 +319,36 @@ def test_invalid_relay_muse_user_messages_is_reported():
     assert caught.value.problems == ["BRIDGE_RELAY_MUSE_USER_MESSAGES must be true or false"]
 
 
+def test_instance_name_is_unset_by_default():
+    assert load_settings(REQUIRED).instance_name is None
+
+
+@pytest.mark.parametrize("name", ["b", "muse-b", "home_2", "0", "a" * 32])
+def test_instance_name_is_read(name):
+    settings = load_settings({**REQUIRED, "BRIDGE_INSTANCE_NAME": name})
+    assert settings.instance_name == name
+    assert f"instance_name={name!r}" in repr(settings)
+
+
+@pytest.mark.parametrize("name", ["Muse", "muse b", "-b", "_b", "a" * 33, "b/c", "b.c"])
+def test_invalid_instance_name_is_reported(name):
+    # The name labels the logs and can name the systemd instance and the compose project,
+    # so it keeps to what all three take.
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_INSTANCE_NAME": name})
+    assert caught.value.problems == [
+        "BRIDGE_INSTANCE_NAME must be 1 to 32 lowercase letters, digits, '-' or '_', "
+        "starting with a letter or digit"
+    ]
+
+
+def test_instance_name_does_not_change_the_default_paths():
+    # Adding a name to a running setup must not move it to a new, empty database.
+    settings = load_settings({**REQUIRED, "BRIDGE_INSTANCE_NAME": "b"})
+    assert settings.db_path == DEFAULT_DB_PATH
+    assert settings.musegadget_socket == DEFAULT_MUSEGADGET_SOCKET
+
+
 def test_the_bot_profile_settings_default_to_off():
     settings = load_settings(REQUIRED)
     assert settings.bot_avatar is None  # the avatar is left as it is

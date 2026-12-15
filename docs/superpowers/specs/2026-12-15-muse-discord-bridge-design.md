@@ -812,6 +812,7 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 | `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` | 投稿も返答もこの時間ないスレッドの購読を閉じる (9.4)。小数も書ける。`0` なら閉じない。上限は `8760` (365 日) |
 | `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` なら、確定後に直された返答を Discord の編集で反映する (9.2 の 7)。`BRIDGE_POST_VIA_WEBHOOK=true` なら Webhook から編集する (9.2 の 5)。13 章の 9 を実機で確かめるまで既定は `false` |
 | `BRIDGE_RELAY_MUSE_USER_MESSAGES` | | `false` | `true` なら、Muse アプリで人が打ったメッセージを引用の形でスレッドへ投稿する (9.2 の 9)。エコーと区別できないときは投稿しない。13 章の 11 を実機で確かめるまで既定は `false` |
+| `BRIDGE_INSTANCE_NAME` | | (無し) | 複数のブリッジを並べるときの名前 (#54)。すべてのログの行に `instance` として付く。小文字・数字・`-`・`_` の 1〜32 文字。パスは変えない |
 | `BRIDGE_BOT_AVATAR` | | (無し) | Bot のアイコンにする画像。ファイルのパスか `https://` の URL (PNG・JPEG・GIF・WebP、10 MiB まで)。前回反映した画像と違うときだけ反映する (10 章、#65)。Webhook モードでは Webhook のアイコンにもする。無ければアイコンに触れない |
 | `BRIDGE_BOT_NAME_FROM_MUSE` | | `false` | `true` なら、Bot のユーザー名を Muse の名前に合わせる (違うときだけ。10 章、#65) |
 

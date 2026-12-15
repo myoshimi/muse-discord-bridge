@@ -1,4 +1,5 @@
 import json
+import logging
 
 from muse_discord_bridge import __main__ as entry
 
@@ -27,3 +28,22 @@ def test_a_dotenv_in_the_working_directory_is_read(monkeypatch, capsys, tmp_path
 
     record = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert any(problem.startswith("LOG_LEVEL") for problem in record["problems"])
+
+
+def test_the_instance_name_is_on_the_log_lines(monkeypatch, capsys, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "token-value")
+    monkeypatch.setenv("DISCORD_FORUM_CHANNEL_ID", "123")
+    monkeypatch.setenv("BRIDGE_ALLOWED_USER_IDS", "500")
+    monkeypatch.setenv("BRIDGE_INSTANCE_NAME", "muse-b")
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
+
+    async def run(settings):
+        logging.getLogger("muse_discord_bridge.app").info("ran")
+        return 0
+
+    monkeypatch.setattr(entry.app, "run", run)
+    assert entry.main() == 0
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [r["msg"] for r in records] == ["starting", "ran"]
+    assert all(r["instance"] == "muse-b" for r in records)
