@@ -54,8 +54,11 @@ RUN apt-get update \
 # connects anyway but warns. Deselect them, with the commands from "Root CAs"
 # in the SDK's linux/README.md. (The two compromised roots musegadget refuses
 # are already gone from Debian 12 and later.)
+# Fails the build if Debian renames them, rather than leaving them trusted.
 RUN sed -i -e 's|^mozilla/emSign_Root_CA_-_C1\.crt$|!&|' \
         -e 's|^mozilla/emSign_ECC_Root_CA_-_C3\.crt$|!&|' /etc/ca-certificates.conf \
+    && grep -qx '!mozilla/emSign_Root_CA_-_C1\.crt' /etc/ca-certificates.conf \
+    && grep -qx '!mozilla/emSign_ECC_Root_CA_-_C3\.crt' /etc/ca-certificates.conf \
     && update-ca-certificates --fresh > /dev/null
 # The account Muse's commands run as (MUSEGADGET_RUN_AS). No sudo in the
 # image, so it stays unprivileged. Its GID is also the group of the socket
@@ -63,6 +66,8 @@ RUN sed -i -e 's|^mozilla/emSign_Root_CA_-_C1\.crt$|!&|' \
 # this GID to reach the socket (compose.yaml: group_add). The home is 0755,
 # not 0700: musegadget starts each command in it as root before dropping to
 # this account, and root here has no CAP_DAC_OVERRIDE / CAP_DAC_READ_SEARCH.
+# The same goes for a `cwd` Muse names: a 0700 directory Muse made itself
+# can't be a command's working directory (cd inside the command instead).
 RUN groupadd --gid 10002 muse \
     && useradd --uid 10002 --gid muse --create-home --home-dir /home/muse \
         --shell /bin/bash muse \

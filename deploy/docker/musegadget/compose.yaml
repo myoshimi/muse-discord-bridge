@@ -9,9 +9,11 @@
 # not the host's. They still share its network: see "守れないもの" in the
 # research note.
 #
-# Use this file instead of ../compose.yaml, not together with it, and not while
-# musegadget also runs on the host with the same pairing: only one process may
-# use a pairing at a time.
+# Use this file instead of ../compose.yaml, not together with it: the bridge
+# here has the same container name, so Docker refuses to create it while that
+# one exists (run `docker compose down` in .. first). Stop musegadget on the
+# host too (README.md): only one process may use a pairing at a time, and a
+# host gadget left running keeps Muse's shell on the host.
 
 name: muse-discord-bridge-contained
 
@@ -50,7 +52,8 @@ services:
     security_opt:
       - no-new-privileges:true
     # Muse can start any process as muse; keep a runaway command from taking
-    # the host down with it. Adjust to what you let Muse do.
+    # the host down with it. The limits cover musegadget and every command it
+    # runs together (one cgroup). Adjust to what you let Muse do.
     pids_limit: 512
     mem_limit: 1g
     cpus: 2
@@ -71,7 +74,12 @@ services:
     build:
       context: ../../..
       dockerfile: deploy/docker/Dockerfile
+    # The same tag as ../compose.yaml: building here rebuilds that image too.
     image: muse-discord-bridge:local
+    # The same name as ../compose.yaml's bridge, on purpose: two bridges with
+    # one token and one database would forward every post twice, and Docker
+    # won't create a second container with this name.
+    container_name: muse-discord-bridge
     depends_on:
       - musegadget
     # The settings and the bot token, as in ../compose.yaml (README.md "設定").
@@ -112,7 +120,10 @@ volumes:
   musegadget-state:
   musegadget-socket:
   muse-home:
-  # The same volume ../compose.yaml uses, so the thread <-> side chat mapping
-  # carries over. Stop that project first (`docker compose down` there).
+  # The database volume ../compose.yaml made (its default project name), so
+  # the bot keeps its thread <-> side chat mapping. Whether the side chats
+  # still answer depends on the gadget: README.md, "3. ペアリングする". New
+  # setup: create it first with `docker volume create muse-discord-bridge_bridge-data`.
   bridge-data:
+    external: true
     name: muse-discord-bridge_bridge-data
