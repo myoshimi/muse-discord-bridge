@@ -7,6 +7,7 @@ to fail or to hold posts back::
     port.messages[msg.message_id] = msg                # what fetch_message returns
     port.script_post(DiscordError("503", permanent=False))  # next post raises this
     port.hold_posts()                                  # posts wait until release_posts()
+    port.attachments[url] = b"..."                     # what read_attachment returns
     await port.wait_posts(2)                           # at least 2 chunks posted
     port.gone.add(message_id)                          # deleted by a moderator: edits miss it
     port.shown[message_id]                             # what a posted message shows now
@@ -22,6 +23,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
+from muse_discord_bridge.bridge import DiscordError
 from muse_discord_bridge.discord_io.models import ForumMessage
 
 
@@ -43,6 +45,10 @@ class FakeDiscordPort:
         self.deletes: list[int] = []
         self.shown: dict[int, str] = {}  # message ID -> what it shows, after edits and deletes
         self.gone: set[int] = set()  # messages someone else deleted
+        # read_attachment serves these by URL (an exception is raised instead);
+        # an unknown URL is a 404.
+        self.attachments: dict[str, bytes | BaseException] = {}
+        self.attachment_reads: list[str] = []
         self.nonces: list[str] = []  # of every post attempt, failed ones included
         self._post_script: deque[BaseException] = deque()
         self._fetch_script: deque[BaseException] = deque()
@@ -119,6 +125,15 @@ class FakeDiscordPort:
     async def add_reaction(self, thread_id: int, message_id: int, emoji: str) -> None:
         self.reactions.append((thread_id, message_id, emoji))
         await self._notify()
+
+    async def read_attachment(self, url: str) -> bytes:
+        self.attachment_reads.append(url)
+        found = self.attachments.get(url)
+        if found is None:
+            raise DiscordError("discord answered HTTP 404 (NotFound)", permanent=True)
+        if isinstance(found, BaseException):
+            raise found
+        return found
 
     # -- waiting
 

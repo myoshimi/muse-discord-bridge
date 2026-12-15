@@ -214,6 +214,17 @@ class DiscordClientPort:
         except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
 
+    async def read_attachment(self, url: str) -> bytes:
+        # What discord.Attachment.read() does, from the URL kept in ForumMessage. It reads
+        # the whole body: get_from_cdn has no size limit, and the session under it is private
+        # to discord.py. A second aiohttp session would have to copy discord.py's proxy
+        # settings and be closed with the bot. Only attachments that Discord says are at most
+        # 2 MiB are read, and the size is checked again after reading (discord_io/images.py).
+        try:
+            return await self._client.http.get_from_cdn(url)
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+
     async def edit_message(self, thread_id: int, message_id: int, content: str) -> bool:
         try:
             thread = await self._thread(thread_id)

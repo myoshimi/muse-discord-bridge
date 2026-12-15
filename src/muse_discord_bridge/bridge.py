@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Protocol, TextIO
 
 from muse_discord_bridge.discord_io.formatting import format_for_muse, split_for_discord
+from muse_discord_bridge.discord_io.images import load_image
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import (
     MuseClient,
@@ -76,6 +77,11 @@ class DiscordPort(Protocol):
 
     async def add_reaction(self, thread_id: int, message_id: int, emoji: str) -> None:
         """React to a message in the thread."""
+
+    async def read_attachment(self, url: str) -> bytes:
+        """Download an attachment by its URL (they expire: use one read recently).
+
+        Raises :class:`DiscordError` when the download failed."""
 
     async def edit_message(self, thread_id: int, message_id: int, content: str) -> bool:
         """Replace the content of a message the bot posted, with every mention disabled.
@@ -354,6 +360,13 @@ class Bridge:
         mapping = self._store.get_thread(msg.thread_id)
         assert mapping is not None
         text = format_for_muse(msg)
+        # Downloaded now, as attachment URLs expire; before "sending", so that a download
+        # cut short by a stop leaves the row pending. A failed download sends text only.
+        image = await load_image(msg, self._discord.read_attachment)
+        if self._stopping.is_set():
+            # A send begun now could be cut off by the stop and taken for "unknown";
+            # the row is pending, and the next start reads the post again and sends it.
+            return
         fields = {
             "thread_id": msg.thread_id,
             "message_id": msg.message_id,
@@ -374,7 +387,7 @@ class Bridge:
             # than a MuseError (a bug, or cancellation at shutdown) leaves it there, and the
             # next start turns it into "unknown": the send may have gone out.
             try:
-                ack = await self._muse.send(text, mapping.session_id)
+                ack = await self._muse.send(text, mapping.session_id, image=image)
             except MuseNotSent as exc:
                 if attempt >= self._send_max_attempts:
                     self._store.mark_inbound_failed(msg.message_id, str(exc))
@@ -394,6 +407,15 @@ class Bridge:
                     return  # stopping: the row is pending and is sent after the restart
                 continue
             except MuseRejected as exc:
+                if image is not None:
+                    # Refused means not sent: the text alone cannot post the message twice.
+                    log.warning(
+                        "muse refused the message with its image; sending it without",
+                        extra={**fields, "attempt": attempt, "reason": str(exc)},
+                    )
+                    self._store.mark_inbound_retry(msg.message_id, str(exc))
+                    image = None
+                    continue
                 self._store.mark_inbound_failed(msg.message_id, str(exc))
                 log.warning(
                     "muse refused the message",
