@@ -272,6 +272,32 @@ class Store:
         ).fetchone()
         return row is not None
 
+    def is_own_muse_message(self, session_id: str, muse_message_id: str) -> bool:
+        """Whether ``muse_message_id`` is the Muse's id for a message this bridge sent to the
+        side chat ``session_id`` (the id its acknowledgement named): then a ``message.user``
+        row with that id is the echo of our own post (#17)."""
+        row = self._conn.execute(
+            "SELECT 1 FROM inbound_messages i JOIN thread_map t "
+            "ON t.discord_thread_id = i.discord_thread_id "
+            "WHERE t.muse_session_id = ? AND i.muse_message_id = ? LIMIT 1",
+            (session_id, muse_message_id),
+        ).fetchone()
+        return row is not None
+
+    def has_unidentified_send(self, session_id: str) -> bool:
+        """Whether some message sent to the side chat may have reached the Muse without its
+        Muse message id being known: one still ``sending``, one ``unknown``, or one ``sent``
+        whose acknowledgement named no id. Its echo cannot be told from a person's message by
+        id, so a ``message.user`` row is not relayed while this is true (#17)."""
+        row = self._conn.execute(
+            "SELECT 1 FROM inbound_messages i JOIN thread_map t "
+            "ON t.discord_thread_id = i.discord_thread_id "
+            "WHERE t.muse_session_id = ? AND (i.state IN ('sending', 'unknown') "
+            "OR (i.state = 'sent' AND i.muse_message_id IS NULL)) LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        return row is not None
+
     def _subscribable_condition(
         self, idle_after: timedelta | None
     ) -> tuple[str, tuple[object, ...]]:

@@ -17,6 +17,7 @@ from muse_discord_bridge.muse.events import (
     AssistantCorrection,
     AssistantReply,
     ReplyAssembler,
+    UserMessage,
     comparable_text,
     event_message_id,
     event_name,
@@ -858,3 +859,59 @@ def test_final_text_at_the_limit_is_kept_whole(caplog):
         [reply] = ReplyAssembler(SESSION).feed(final_row(display_text=body))
     assert reply.text == body
     assert caplog.records == []
+
+
+# --- user messages (#17) -------------------------------------------------------------------
+
+
+def relaying() -> ReplyAssembler:
+    return ReplyAssembler(SESSION, relay_user_messages=True)
+
+
+def test_a_user_row_is_returned_once_as_a_user_message_when_enabled():
+    row = ev("message.user", 1, session_id=SESSION, message_id="u1", display_text="  hi \x07 ")
+    assembler = relaying()
+    assert assembler.feed(row) == [UserMessage(SESSION, "u1", "hi")]
+    assert (
+        assembler.feed(ev("message.user", 1, session_id=SESSION, message_id="u1", content="x"))
+        == []
+    )
+
+
+def test_user_rows_are_not_returned_by_default():
+    row = ev("message.user", 1, session_id=SESSION, message_id="u1", display_text="hi")
+    assert ReplyAssembler(SESSION).feed(row) == []
+
+
+def test_a_user_row_comes_again_in_a_fresh_assembler_as_a_replay():
+    row = ev("message.user", 1, session_id=SESSION, message_id="u1", content="hi")
+    assert relaying().feed(row) == [UserMessage(SESSION, "u1", "hi")]
+    assert relaying().feed(row) == [UserMessage(SESSION, "u1", "hi")]  # the store drops it
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        ev("message.user", 1, session_id=SESSION, message_id="u1", display_text="  "),
+        ev("message.user", 1, session_id=SESSION, message_id="u1"),
+        ev("message.user", 1, session_id=SESSION, display_text="no id"),
+        ev("message.user", 1, session_id=SESSION, message_id="u1", role="assistant", content="x"),
+        ev("message.user", 1, session_id=OTHER_SESSION, message_id="u1", content="x"),
+    ],
+)
+def test_user_rows_that_are_not_a_message_are_ignored(row):
+    assert relaying().feed(row) == []
+
+
+def test_user_messages_and_replies_come_in_arrival_order():
+    events = [
+        ev("message.user", 1, session_id=SESSION, message_id="u1", content="q"),
+        ev("message.assistant", 2, session_id=SESSION, message_id="m1", display_text="a"),
+        ev("message.user", 3, session_id=SESSION, message_id="u2", content="q2"),
+    ]
+    got = feed_all(relaying(), events)
+    assert [(type(r).__name__, r.message_id) for r in got] == [
+        ("UserMessage", "u1"),
+        ("AssistantReply", "m1"),
+        ("UserMessage", "u2"),
+    ]

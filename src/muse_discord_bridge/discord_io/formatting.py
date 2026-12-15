@@ -33,6 +33,19 @@ def format_for_muse(msg: ForumMessage) -> str:
     return "\n".join(lines)
 
 
+MUSE_USER_HEADER = "**\N{MOBILE PHONE} Muse アプリのユーザーが送ったメッセージ**"
+
+
+def format_muse_user_message(text: str) -> str:
+    """Render a message a person typed in the Muse app for the Discord thread.
+
+    A header names where it came from, and the text is quoted so it cannot be mistaken
+    for a Muse reply. Mentions are disabled when it is posted, whatever the text says.
+    """
+    quoted = "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
+    return f"{MUSE_USER_HEADER}\n{quoted}"
+
+
 def _attachment_line(attachment: Attachment) -> str:
     details = f"{attachment.size} bytes"
     if attachment.content_type:

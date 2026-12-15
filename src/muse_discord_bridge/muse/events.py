@@ -64,6 +64,20 @@ class AssistantCorrection:
     text: str
 
 
+@dataclass(frozen=True)
+class UserMessage:
+    """One ``message.user`` row of a side chat: a message some user put in the chat.
+
+    The bridge's own relayed posts come back as such rows too, so the bridge must still
+    tell them apart (by message id, then by text) before it posts one to Discord (#17).
+    Only produced by an assembler built with ``relay_user_messages=True``.
+    """
+
+    session_id: str
+    message_id: str
+    text: str
+
+
 _SPACE_RUNS = re.compile("[ \t]+")
 _BLANK_RUNS = re.compile("\n{3,}")
 
@@ -219,9 +233,12 @@ class ReplyAssembler:
     corrections of replies returned before:
 
     * Only ``delta.message_start`` / ``delta.text_append`` / ``delta.message_done`` /
-      ``message.assistant`` events whose ``role`` is absent or ``"assistant"`` count.
-      ``message.user`` never does: the bridge's own posts come back as user
-      messages, and relaying them would loop. Status events, events of another
+      ``message.assistant`` events whose ``role`` is absent or ``"assistant"`` give
+      replies. ``message.user`` never does: the bridge's own posts come back as user
+      messages, and relaying them would loop. With ``relay_user_messages=True`` a
+      ``message.user`` row (role absent or ``"user"``) with text gives one
+      :class:`UserMessage` per message id; it is the bridge that must tell the echoes of
+      its own posts from messages a person typed (#17). Status events, events of another
       chat (when both sides name one), and malformed events are ignored.
     * ``delta.text_append`` texts are joined per message id. The final text is the
       first non-empty of the final event's ``display_text``, ``transcript`` (see
@@ -255,10 +272,13 @@ class ReplyAssembler:
     id can be returned again; the store's dedupe on message id catches that.
     """
 
-    def __init__(self, session_id: str, *, max_tracked: int = 1024) -> None:
+    def __init__(
+        self, session_id: str, *, max_tracked: int = 1024, relay_user_messages: bool = False
+    ) -> None:
         if max_tracked < 1:
             raise ValueError("max_tracked must be at least 1")
         self._session_id = session_id
+        self._relay_user_messages = relay_user_messages
         self._max_tracked = max_tracked
         # Message id -> its unfinished state, or what was last returned once it is final.
         self._tracked: OrderedDict[str, _InProgress | _Final] = OrderedDict()
@@ -266,15 +286,18 @@ class ReplyAssembler:
         # carry another. Each is checked only against its own series.
         self._last_seq: dict[str, int] = {}
 
-    def feed(self, event: dict) -> list[AssistantReply | AssistantCorrection]:
+    def feed(self, event: dict) -> list[AssistantReply | AssistantCorrection | UserMessage]:
         """Read one chat event; returns the replies that became final with it, or a
-        correction of a reply returned before."""
+        correction of a reply returned before, or (``relay_user_messages`` only) a
+        :class:`UserMessage`."""
         if not isinstance(event, dict) or event.get("type") != "event":
             return []
         payload = event.get("payload")
         if not isinstance(payload, dict) or not self._in_session(event) or self._replayed(event):
             return []
         name = event_name(event)
+        if name == "message.user":
+            return self._user_message(payload, event)
         if name not in _REPLY_EVENTS or payload.get("role") not in (None, "assistant"):
             return []
         message_id = event_message_id(event)
@@ -316,6 +339,33 @@ class ReplyAssembler:
                 message_id=message_id,
                 text=text,
                 parent_message_id=progress.parent_message_id,
+            )
+        ]
+
+    def _user_message(
+        self, payload: dict, event: dict
+    ) -> list[AssistantReply | AssistantCorrection | UserMessage]:
+        """A ``message.user`` row as a :class:`UserMessage`, once per message id."""
+        if not self._relay_user_messages or payload.get("role") not in (None, "user"):
+            return []
+        message_id = event_message_id(event)
+        if message_id is None or message_id in self._tracked:
+            return []  # a row that comes again as it changes is not a new message
+        text = ""
+        for candidate in (payload.get("display_text"), payload.get("content"), payload.get("text")):
+            if isinstance(candidate, str) and (text := _clean(candidate)):
+                break
+        if not text:
+            return []
+        self._tracked[message_id] = _Final(text)
+        self._tracked.move_to_end(message_id)
+        while len(self._tracked) > self._max_tracked:
+            self._tracked.popitem(last=False)
+        return [
+            UserMessage(
+                session_id=self._session_id,
+                message_id=message_id,
+                text=self._capped(text, message_id),
             )
         ]
 

@@ -474,6 +474,20 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
      「終わり」を受けるまで Discord に聞き直さない。ログに本文は出さない (`thread_id`・`session_id`・理由だけ)
    - 送信や返答から 5 分以内に購読が張り直され、古い作業中の状態が再生されると (13 章の 3)、
      最長 120 秒、余計に入力中が出る
+9. `BRIDGE_RELAY_MUSE_USER_MESSAGES=true` のときだけ、Muse アプリで人が打った `message.user` 行を
+   スレッドへ投稿する (#17。既定は `false`。13 章の 11 を実機で確かめるまで)。ループと二重投稿を
+   防ぐため、次のどれかに当たる行は自分の送信のエコーとみなして投稿しない (DEBUG で記録する)
+   - `message_id` が、受理の確認で得た `inbound_messages.muse_message_id` と同じ
+   - 整えた本文 (`comparable_text`) が、そのサイドチャットへ最近送った本文 (メモリ上に 64 件) と同じ。
+     確認の ID と行の ID が食い違う場合の保険
+   - そのサイドチャットに、Muse の ID が分からない送信がある (`sending`・`unknown`、
+     または確認に ID が無かった `sent`)。エコーと人の入力を区別できないので投稿しない。
+     `unknown` はずっと残るので、そのスレッドでは人の入力を転送しない
+   - 投稿は、Muse の返答と同じスレッドごとのワーカーに積む (届いた順)。引用と見出し
+     (`format_muse_user_message`) で出どころを示し、メンションは付けない
+   - 重複排除と再起動後の再投稿は、`outbound_messages` を `user:<message_id>` の鍵で使う。
+     スキーマを変えずに済み、`pending` の拾い直しや分割投稿の再開もそのまま効く。
+     返答の訂正 (9.2 の 7) は `user:` の行を対象にしない
 
 ### 9.3 メッセージの書式
 
@@ -660,6 +674,7 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 | `BRIDGE_BACKFILL_MAX_AGE_HOURS` | | `24` | 起動時に読み直す投稿の古さの上限 (時間)。`720` (30 日) まで |
 | `BRIDGE_BACKFILL_TIMEOUT_S` | | `90` | 起動時の読み直しにかける時間の上限 (秒)。超えたら残りを読まずに起動の処理へ進む |
 | `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` | 投稿も返答もこの時間ないスレッドの購読を閉じる (9.4)。小数も書ける。`0` なら閉じない。上限は `8760` (365 日) |
+| `BRIDGE_RELAY_MUSE_USER_MESSAGES` | | `false` | `true` なら、Muse アプリで人が打ったメッセージを引用の形でスレッドへ投稿する (9.2 の 9)。エコーと区別できないときは投稿しない。13 章の 11 を実機で確かめるまで既定は `false` |
 | `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` なら、確定後に直された返答を Discord の編集で反映する (9.2 の 7)。13 章の 9 を実機で確かめるまで既定は `false` |
 
 △ の 3 つは少なくとも 1 つが要る。2 つのリストがどちらも空で、`BRIDGE_ALLOW_EVERYONE` も
@@ -713,6 +728,9 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
    既定で `false` にし、訂正を見つけた INFO のログの数で頻度を見る
 10. `agent.status` / `task.status` がサイドチャットの購読に届くか、その `activity_code` / `status` の実際の値と順序
     (入力中が返答の確定や `task.status` の終わりで止まるか。9.2 の 8)
+11. Muse アプリで人が打ったメッセージが `message.user` として購読に届くか。受理の確認の `message_id` が、
+    同じ送信の `message.user` 行の ID と一致するか (一致しないと本文の一致だけが頼りになる)。
+    エコーの本文は送った本文そのままか。人の入力の `role` と本文のキー (`display_text` / `content`)
 
 調べるために、受けた生イベントを JSONL に書き出すデバッグ用の設定 (`BRIDGE_RECORD_EVENTS_PATH`) を
 用意する。1 行は `{"ts": 受けた時刻, "session_id": 購読したサイドチャット, "event": 生のイベント}`。
@@ -739,5 +757,5 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
 - Bot が止まっていた間のスレッドのアーカイブ・削除の反映 (起動時に対応表とスレッドの状態を突き合わせる)
 - 画像の添付を `image` で送る → #14 で足した (9.1、9.3)
 - ~~Muse が考えている間、Discord に「入力中」を出す (`agent.status`)~~ → #15 で実装した (9.2 の 8)
-- Muse アプリから人が打ったメッセージの Discord への転送 (確認の ID でエコーを除く)
+- ~~Muse アプリから人が打ったメッセージの Discord への転送 (確認の ID でエコーを除く)~~ → #17 で実装した (9.2 の 9)
 - Webhook を使い、Muse の名前 (`muse_name`) で投稿する

@@ -29,6 +29,7 @@ def test_required_only_uses_defaults():
     assert settings.record_events_path is None
     assert settings.subscription_idle_hours == 168.0  # 7 days
     assert settings.edit_corrections is False  # opt-in until checked on a real device
+    assert settings.relay_muse_user_messages is False  # opt-in too (#17)
 
 
 def test_optional_values_are_read():
@@ -43,6 +44,7 @@ def test_optional_values_are_read():
             "BRIDGE_RECORD_EVENTS_PATH": "/tmp/events.jsonl",
             "BRIDGE_SUBSCRIPTION_IDLE_HOURS": "1.5",
             "BRIDGE_EDIT_CORRECTIONS": "true",
+            "BRIDGE_RELAY_MUSE_USER_MESSAGES": "true",
         }
     )
     assert settings.musegadget_socket == Path("/tmp/mg.sock")
@@ -53,6 +55,7 @@ def test_optional_values_are_read():
     assert settings.record_events_path == Path("/tmp/events.jsonl")
     assert settings.subscription_idle_hours == 1.5
     assert settings.edit_corrections is True
+    assert settings.relay_muse_user_messages is True
 
 
 def test_blank_values_count_as_unset():
@@ -291,3 +294,9 @@ def test_subscription_idle_hours_over_a_year_are_reported(raw):
     with pytest.raises(ConfigError) as caught:
         load_settings({**REQUIRED, "BRIDGE_SUBSCRIPTION_IDLE_HOURS": raw})
     assert caught.value.problems == ["BRIDGE_SUBSCRIPTION_IDLE_HOURS must be at most 8760"]
+
+
+def test_invalid_relay_muse_user_messages_is_reported():
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_RELAY_MUSE_USER_MESSAGES": "maybe"})
+    assert caught.value.problems == ["BRIDGE_RELAY_MUSE_USER_MESSAGES must be true or false"]
