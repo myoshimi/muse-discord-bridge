@@ -1347,7 +1347,8 @@ async def test_a_stuck_typing_request_does_not_hold_up_the_reply(
     sub, session = await subscribed(fake, store, bridge)
 
     await sub.push(working_event(session))
-    await stuck.wait()
+    async with asyncio.timeout(2.0):
+        await stuck.wait()
     await sub.push(reply_event(session, "a-1", "お返事です"))
 
     posts = await port.wait_posts(1)
@@ -1431,3 +1432,38 @@ async def test_the_closing_subscription_does_not_stop_typing_of_the_one_that_rep
     finally:
         release.set()
         await bridge.stop()
+
+
+async def test_old_statuses_replayed_at_startup_do_not_show_typing(fake, store, port, typing_clock):
+    session = seed_thread(store)
+    store.accept_inbound(5993, THREAD_ID)
+    store.mark_inbound_sending(5993)
+    store.mark_inbound_sent(5993, "m")
+    fake.known_sessions.add(session)
+    indicator = TypingIndicator(port, clock=typing_clock, sleep=typing_clock.sleep)
+    bridge = make_bridge(fake, store, port, typing_indicator=indicator)
+
+    await bridge.start()
+    try:
+        sub = await fake.wait_subscribed(session)
+        await sub.push(working_event(session))  # from before this run: nothing was sent since
+        await asyncio.sleep(0.02)
+
+        assert port.typings == []
+    finally:
+        await bridge.stop()
+
+
+async def test_muse_working_again_after_a_reply_shows_typing(
+    fake, store, port, typing_clock, typing_bridge
+):
+    bridge, indicator = typing_bridge
+    sub, session = await subscribed(fake, store, bridge)
+    await typing_clock.advance(250.0)
+    await sub.push(reply_event(session, "a-1", "途中経過です"))
+    await port.wait_posts(1)
+    await typing_clock.advance(150.0)  # 400 s after the send, 150 s after the reply
+
+    await sub.push(working_event(session))
+
+    assert await port.wait_typings(1) == [THREAD_ID]

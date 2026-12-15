@@ -83,9 +83,14 @@ class TypingIndicator:
 
     Feed it every event of each subscription with :meth:`observe`; it never waits, so the
     subscription reader is never held up. Muse counts as working from a busy event (see
-    :func:`muse_activity`) until an idle one, :meth:`stop` (a reply became final, or the
-    subscription ended), or ``idle_after_s`` without any busy event. While it works, a
-    task per side chat triggers the indicator at once and then every ``refresh_s``.
+    :func:`muse_activity`) until an idle one, :meth:`stop` / :meth:`replied`, or
+    ``idle_after_s`` without any busy event. While it works, a task per side chat
+    triggers the indicator at once and then every ``refresh_s``.
+
+    Typing only starts within ``start_within_s`` of :meth:`expect` (a post was sent to the
+    side chat) or :meth:`replied` (Muse may go on working after a reply): a subscription
+    opened at startup replays old statuses, which must not show typing. Busy events of a
+    side chat already typing keep it going whenever they come.
 
     A failed trigger is logged at DEBUG and left to the next one. One that would fail the
     same way again (``permanent``) stops typing for that side chat until Muse is seen to
@@ -98,16 +103,19 @@ class TypingIndicator:
         *,
         refresh_s: float = 8.0,
         idle_after_s: float = 120.0,
+        start_within_s: float = 300.0,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._port = port
         self._refresh_s = refresh_s
         self._idle_after_s = idle_after_s
+        self._start_within_s = start_within_s
         self._clock = clock
         self._sleep = sleep
         self._working: dict[str, _Working] = {}
         self._refused: set[str] = set()  # side chats whose thread refused typing for good
+        self._expected: dict[str, float] = {}  # side chat -> when Muse was last given work
         self._closed = False
 
     @property
@@ -128,9 +136,22 @@ class TypingIndicator:
         if working is not None:
             working.last_activity = self._clock()
             return
+        expected_at = self._expected.get(session_id)
+        if expected_at is None or self._clock() - expected_at > self._start_within_s:
+            self._expected.pop(session_id, None)
+            return
         working = self._working[session_id] = _Working(thread_id, self._clock())
         working.task = asyncio.create_task(self._run(session_id, working))
         log.debug("muse is working", extra={"thread_id": thread_id, "session_id": session_id})
+
+    def expect(self, session_id: str) -> None:
+        """Muse was given work on ``session_id``: typing may start for a while."""
+        self._expected[session_id] = self._clock()
+
+    def replied(self, session_id: str) -> None:
+        """A reply of ``session_id`` became final: stop typing, but Muse may go on working."""
+        self.stop(session_id)
+        self.expect(session_id)
 
     def stop(self, session_id: str) -> None:
         """Stop typing for ``session_id`` until Muse is seen working again."""

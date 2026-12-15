@@ -401,6 +401,7 @@ class Bridge:
                     extra={**fields, "attempt": attempt, "state": "unknown"},
                 )
                 # The side chat may exist now, so follow it like a sent one.
+                self._typing.expect(mapping.session_id)
                 self._ensure_subscription(msg.thread_id)
                 await self._warn(msg.thread_id, msg.message_id)
                 return
@@ -414,6 +415,7 @@ class Bridge:
                     "muse_message_id": ack.message_id,
                 },
             )
+            self._typing.expect(mapping.session_id)
             self._ensure_subscription(msg.thread_id)
             return
 
@@ -544,7 +546,7 @@ class Bridge:
                         self._record(session_id, event)
                         self._typing.observe(thread_id, session_id, event)
                         for reply in assembler.feed(event):
-                            self._typing.stop(session_id)
+                            self._typing.replied(session_id)
                             self._accept_reply(thread_id, reply)
             except MuseError as exc:
                 reason = str(exc)

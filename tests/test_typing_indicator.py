@@ -101,6 +101,9 @@ async def indicator(port, clock):
     typing = TypingIndicator(
         port, refresh_s=8.0, idle_after_s=120.0, clock=clock, sleep=clock.sleep
     )
+    # Both side chats were just sent a post, so Muse working on them is expected.
+    typing.expect(SESSION)
+    typing.expect(OTHER_SESSION)
     yield typing
     await typing.close()
 
@@ -242,7 +245,8 @@ async def test_a_trigger_stuck_in_discord_is_cancelled_by_stop(port, clock, indi
 
     port.typing = stuck  # type: ignore[method-assign]
     indicator.observe(THREAD_ID, SESSION, WORKING)
-    await started.wait()
+    async with asyncio.timeout(2.0):
+        await started.wait()
 
     indicator.stop(SESSION)
     await settle()
@@ -266,3 +270,63 @@ async def test_close_stops_every_thread_and_later_events_are_ignored(port, clock
     assert sorted(port.typings) == [THREAD_ID, OTHER_THREAD_ID]
     assert not indicator.active
     assert clock.sleeping == 0
+
+
+# --- only for work the bridge gave Muse ----------------------------------------------------
+
+QUIET_SESSION = "side-chat-3"
+QUIET_WORKING = status("agent.status", QUIET_SESSION, activity_code="working")
+
+
+async def test_a_side_chat_nothing_was_sent_to_does_not_start_typing(port, indicator):
+    # Such as an old status replayed when a subscription opens at startup.
+    indicator.observe(THREAD_ID, QUIET_SESSION, QUIET_WORKING)
+    await settle()
+
+    assert port.typings == []
+    assert not indicator.active
+
+
+async def test_typing_starts_only_within_five_minutes_of_a_send(port, clock, indicator):
+    indicator.expect(QUIET_SESSION)
+    await clock.advance(300.5)
+
+    indicator.observe(THREAD_ID, QUIET_SESSION, QUIET_WORKING)
+    await settle()
+    assert port.typings == []
+
+    indicator.expect(QUIET_SESSION)
+    indicator.observe(THREAD_ID, QUIET_SESSION, QUIET_WORKING)
+    await settle()
+    assert port.typings == [THREAD_ID]
+
+
+async def test_a_final_reply_stops_typing_and_lets_muse_start_again_for_a_while(
+    port, clock, indicator
+):
+    indicator.expect(QUIET_SESSION)
+    indicator.observe(THREAD_ID, QUIET_SESSION, QUIET_WORKING)
+    await settle()
+    await clock.advance(290.0)
+    indicator.observe(THREAD_ID, QUIET_SESSION, status("delta.text_append", QUIET_SESSION))
+
+    indicator.replied(QUIET_SESSION)
+    assert not indicator.active
+    await clock.advance(200.0)  # 490 s after the send, 200 s after the reply
+    typed = len(port.typings)
+    indicator.observe(THREAD_ID, QUIET_SESSION, QUIET_WORKING)
+    await settle()
+
+    assert len(port.typings) == typed + 1
+
+
+async def test_typing_already_shown_outlives_the_start_window(port, clock, indicator):
+    indicator.expect(QUIET_SESSION)
+    indicator.observe(THREAD_ID, QUIET_SESSION, QUIET_WORKING)
+    await settle()
+
+    for _ in range(4):
+        await clock.advance(100.0)
+        indicator.observe(THREAD_ID, QUIET_SESSION, QUIET_WORKING)
+
+    assert indicator.active == {QUIET_SESSION}
