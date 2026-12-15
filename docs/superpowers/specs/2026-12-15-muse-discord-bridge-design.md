@@ -451,6 +451,8 @@ Discord が nonce を覚えているのは数分なので、再起動をまた�
 `Restart=on-failure`。Bot 専用のアカウントで動かし、ソケットのグループ (Muse のコマンドを実行する
 アカウントのグループ) を `SupplementaryGroups` で足す。状態は `StateDirectory` に置く。
 Docker はソケットとグループの受け渡しが増えるので MVP では採らない。
+MVP の後、Docker で動かす例を `deploy/docker/` に足した (#20)。ソケットはディレクトリごと読み取り専用で
+bind mount し、グループは数値の GID を `group_add` で渡す。Compose は終了コード 2 での再起動を止められない。
 
 **停止**: SIGTERM か SIGINT で、新しい受付を止め、購読を閉じ、送信中・投稿中の処理を 10 秒まで待つ。
 待つのは今の 1 件だけで、キューに残った分は `pending` のまま次の起動で再開する。バックオフの待ちは

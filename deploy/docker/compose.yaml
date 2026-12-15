@@ -1,0 +1,84 @@
+# Docker Compose example for muse-discord-bridge.
+#
+# README.md ("Docker で動かす") walks through it. In short, in this directory:
+#   echo "MUSEGADGET_SOCKET_GID=$(stat -c %g /run/musegadget/musegadget.sock)" > .env
+#   sudo docker compose up -d --build
+#
+# musegadget runs on the host (not in a container); the bot reaches it through
+# the host's socket. Use rootful Docker: with rootless Docker or userns-remap,
+# the host GID given to group_add is not the socket's group inside the container.
+
+name: muse-discord-bridge
+
+services:
+  bridge:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: muse-discord-bridge:local
+    container_name: muse-discord-bridge
+
+    # The settings and the bot token (see "設定" in README.md). Root-only
+    # (0600); `docker compose` reads it, so run compose with sudo.
+    env_file:
+      - /etc/muse-discord-bridge/env
+    # These win over the env file: they describe the container, not the host.
+    environment:
+      BRIDGE_DB_PATH: /data/bridge.sqlite3
+      MUSEGADGET_SOCKET: /run/musegadget/musegadget.sock
+
+    # The socket is mode 0660, root:<group of musegadget's --run-as account>.
+    # Add that group by its numeric GID; the name does not exist in the image.
+    # Find it with: stat -c %g /run/musegadget/musegadget.sock
+    group_add:
+      - "${MUSEGADGET_SOCKET_GID:?set MUSEGADGET_SOCKET_GID in .env next to compose.yaml (stat -c %g /run/musegadget/musegadget.sock)}"
+
+    volumes:
+      # Mount the socket's directory, not the socket: a bind mount keeps the
+      # inode it was given, and musegadget makes a new socket each time it
+      # starts. The directory itself must outlive musegadget restarts too;
+      # README.md shows the RuntimeDirectoryPreserve=yes drop-in for that.
+      # Read-only still lets the bot connect to the socket. create_host_path:
+      # after a reboot Docker may start the bot before musegadget; Docker then
+      # makes the directory, and musegadget uses it when it starts.
+      - type: bind
+        source: /run/musegadget
+        target: /run/musegadget
+        read_only: true
+        bind:
+          create_host_path: true
+      # The SQLite database. Back it up (README.md): the thread <-> side chat
+      # mapping exists nowhere else.
+      - bridge-data:/data
+
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    # Exit status 2 means invalid settings, a refused token or the Message
+    # Content Intent turned off; restarting cannot fix those. Compose has no
+    # equivalent of systemd's RestartPreventExitStatus=2, so Docker keeps
+    # retrying, backing off to once a minute. When the container keeps
+    # restarting, check the exit status and the log (README.md), fix the env
+    # file, then `docker compose up -d` (or `docker compose stop` meanwhile).
+    restart: on-failure
+    # On SIGTERM the bot waits up to 10 s for the message in flight, then
+    # closes Discord and the database. Give it room before SIGKILL, which
+    # leaves a message in flight as "unknown".
+    stop_grace_period: 30s
+
+    # The bot writes one JSON object per line to stdout. json-file keeps them
+    # for `docker compose logs`; rotate so they don't fill the disk.
+    # `driver: journald` also works, then read them with journalctl.
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+volumes:
+  bridge-data:

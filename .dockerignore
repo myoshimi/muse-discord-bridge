@@ -1,0 +1,29 @@
+# The build context is the repository root. The Dockerfile copies only
+# pyproject.toml, uv.lock, README.md and src/; this file keeps settings,
+# secrets and local state out of the context as well.
+
+# Settings and secrets
+**/.env
+**/.env.*
+
+# Local state: the database, debug event records
+**/data
+**/*.sqlite3
+**/*.sqlite3-*
+**/*.jsonl
+
+# Not needed to build
+.git
+**/.venv
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+.coverage
+htmlcov
+build
+dist
+tests
+docs
+deploy
+.github
