@@ -76,6 +76,11 @@ class DiscordPort(Protocol):
     async def add_reaction(self, thread_id: int, message_id: int, emoji: str) -> None:
         """React to a message in the thread."""
 
+    async def typing(self, thread_id: int) -> None:
+        """Show "typing…" in the thread once (Discord shows it for about 10 s).
+
+        Raises :class:`DiscordError` when it failed."""
+
 
 @dataclass(frozen=True)
 class Backoff:

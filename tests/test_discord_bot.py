@@ -294,3 +294,37 @@ async def test_add_reaction_reacts_to_the_message(bot, monkeypatch):
     await DiscordClientPort(bot).add_reaction(THREAD_ID, original.id, "⚠️")
 
     assert original.reactions == ["⚠️"]
+
+
+async def test_typing_shows_typing_in_the_thread_once(bot, monkeypatch):
+    thread = FakeThread()
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    await DiscordClientPort(bot).typing(THREAD_ID)
+
+    assert thread.typed == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "permanent"),
+    [
+        (http_error(discord.Forbidden, 403), True),
+        (http_error(discord.DiscordServerError, 503), False),
+        (OSError("connection reset"), False),
+    ],
+)
+async def test_typing_failures_are_classified(bot, monkeypatch, error, permanent):
+    thread = FakeThread()
+
+    def typing() -> Any:
+        async def fail() -> None:
+            raise error
+
+        return fail()
+
+    thread.typing = typing
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    with pytest.raises(DiscordError) as caught:
+        await DiscordClientPort(bot).typing(THREAD_ID)
+    assert caught.value.permanent is permanent

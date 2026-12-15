@@ -106,6 +106,7 @@ class FakeThread(discord.Thread):
         self.guild = guild if guild is not None else FakeGuild()  # type: ignore[assignment]
         self.sent: list[tuple[str | None, dict[str, Any]]] = []
         self.messages: dict[int, FakeMessage] = {}  # what fetch_message finds
+        self.typed = 0  # times "typing…" was triggered
 
     def __repr__(self) -> str:
         return f"<FakeThread id={self.id} name={self.name!r} parent_id={self.parent_id}>"
@@ -119,6 +120,14 @@ class FakeThread(discord.Thread):
 
     def get_partial_message(self, message_id: int, /) -> FakeMessage:  # type: ignore[override]
         return self.messages[message_id]
+
+    def typing(self) -> Any:  # type: ignore[override]
+        """Like discord.py: awaiting the result triggers "typing…" once."""
+
+        async def trigger() -> None:
+            self.typed += 1
+
+        return trigger()
 
     async def send(self, content: str | None = None, **kwargs: Any) -> FakeMessage:  # type: ignore[override]
         self.sent.append((content, kwargs))

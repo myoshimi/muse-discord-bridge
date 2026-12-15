@@ -188,6 +188,13 @@ class DiscordClientPort:
         except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
 
+    async def typing(self, thread_id: int) -> None:
+        try:
+            thread = await self._thread(thread_id)
+            await thread.typing()  # one trigger; Discord shows it for about 10 s
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+
     async def _thread(self, thread_id: int) -> discord.Thread:
         channel = self._client.get_channel(thread_id)
         if channel is None:
