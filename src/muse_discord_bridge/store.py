@@ -10,7 +10,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -75,6 +75,17 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "ON inbound_messages(discord_thread_id, state)",
         "CREATE INDEX IF NOT EXISTS outbound_messages_session_updated "
         "ON outbound_messages(muse_session_id, updated_at)",
+    ),
+    # 4: where the startup backfill must read from again for threads it left unread (#48).
+    # A table of its own, without a foreign key: a thread can be unread before it has a mapping.
+    (
+        """
+        CREATE TABLE backfill_unread (
+            discord_thread_id   INTEGER PRIMARY KEY,
+            after_message_id    INTEGER NOT NULL,
+            recorded_at         TEXT    NOT NULL
+        )
+        """,
     ),
 )
 
@@ -410,6 +421,40 @@ class Store:
             "GROUP BY discord_thread_id"
         )
         return dict(rows.fetchall())
+
+    def backfill_cursors(self, max_age: timedelta) -> dict[int, int]:
+        """Where startup reads each thread's history from: thread ID -> message ID.
+
+        A thread the last backfill left unread keeps the cursor it had then (``after_message_id``),
+        since a live post since may have moved ``last_inbound_ids`` past what was missed (#48);
+        any other thread gets its newest recorded message. Unread cursors recorded longer than
+        ``max_age`` ago are dropped first: the posts they could still reach are older than the
+        age bound.
+        """
+        cutoff = self._format(self._now() - max_age)
+        with self._transaction():
+            self._conn.execute("DELETE FROM backfill_unread WHERE recorded_at < ?", (cutoff,))
+        cursors = self.last_inbound_ids()
+        rows = self._conn.execute("SELECT discord_thread_id, after_message_id FROM backfill_unread")
+        cursors.update(rows.fetchall())
+        return cursors
+
+    def record_backfill_unread(self, cursors: Mapping[int, int]) -> None:
+        """Remember that these threads were not read after the given message (thread ID ->
+        message ID). An older cursor already kept for a thread stays; the time is renewed."""
+        now = self._timestamp()
+        with self._transaction():
+            self._conn.executemany(
+                "INSERT INTO backfill_unread (discord_thread_id, after_message_id, recorded_at) "
+                "VALUES (?, ?, ?) ON CONFLICT (discord_thread_id) DO UPDATE SET "
+                "after_message_id = MIN(after_message_id, excluded.after_message_id), "
+                "recorded_at = excluded.recorded_at",
+                [(thread_id, after, now) for thread_id, after in cursors.items()],
+            )
+
+    def clear_backfill_unread(self, thread_id: int) -> None:
+        """The thread was read in full: forget its unread cursor."""
+        self._conn.execute("DELETE FROM backfill_unread WHERE discord_thread_id = ?", (thread_id,))
 
     def _inbound_transition(
         self,
