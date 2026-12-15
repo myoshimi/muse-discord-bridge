@@ -217,6 +217,7 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
 │   ├── logging_setup.py      # JSON 1 行のログ
 │   ├── store.py              # SQLite (スキーマとマイグレーション、リポジトリ)
 │   ├── bridge.py             # 送信キュー、購読の管理、返答の組立と投稿
+│   ├── typing_indicator.py   # Muse の作業中の判定と、Discord の入力中の出し直し (9.2 の 7)
 │   ├── discord_io/
 │   │   ├── __init__.py
 │   │   ├── bot.py            # discord.Client。イベントを bridge へ渡す
@@ -232,7 +233,8 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
     ├── fakes/
     │   ├── fake_musegadget.py  # ソケットのプロトコルを模した偽サーバ
     │   ├── fake_discord.py     # discord.py のオブジェクトの偽物
-    │   └── fake_port.py        # bridge から見た Discord (DiscordPort) の偽物
+    │   ├── fake_port.py        # bridge から見た Discord (DiscordPort) の偽物
+    │   └── manual_clock.py     # テストが進める時計と sleep (入力中の出し直しのテスト用)
     ├── test_config.py
     ├── test_store.py
     ├── test_muse_client.py
@@ -241,6 +243,7 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
     ├── test_access.py
     ├── test_formatting.py
     ├── test_bridge.py          # 偽サーバと偽の Discord を使った結合テスト
+    ├── test_typing_indicator.py
     ├── test_discord_bot.py
     └── test_app.py
 ```
@@ -369,6 +372,23 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
 6. サイドチャットごとに投稿は直列に行う (購読 1 本につきワーカー 1 つ)。購読の読み取りは
    投稿を待たない。3 と 4 だけを行って投稿はワーカーのキューに渡すので、Discord が遅くても
    読み取りは止まらない (サービスは、10 秒読まない購読者を切る)
+7. Muse が返答を作っている間、スレッドに「入力中」を出す (`typing_indicator.py`、#15)。
+   受けたイベントはすべて `TypingIndicator.observe` に通し、サイドチャットごとに作業中かを決める。
+   - 始まり: `agent.status` の `activity_code` が `idle`・`online`・空・終わりの状態以外
+     (`working`・`thinking`・`researching` など。知らないコードも作業中とみなす。上流の SDK と同じ)、
+     `task.status` の `status` が `idle`・空・終わりの状態以外 (`running` など)、
+     返答のストリーミング (`delta.message_start` / `delta.text_append`、`role` が無いか `assistant`)
+   - 終わり: `agent.status` が `idle` / `online`、`task.status` が終わりの状態
+     (`completed`・`failed`・`errored`・`cancelled`・`canceled`)、返答の確定 (3 で取り出したとき)、
+     購読の終わり (張り直しの前)、Bridge の停止、最後の「始まり」のイベントから 120 秒
+   - 作業中は、すぐに 1 回、その後 8 秒ごとに `DiscordPort.typing(thread_id)` を呼ぶ
+     (Discord は 1 回で約 10 秒出す)。同じ作業中のイベントが続いても回数は増えない。
+     Bot が投稿すると、Discord が入力中を消す
+   - 出し直しはサイドチャットごとのタスクで行い、`observe` は待たない。Discord が詰まっても
+     購読の読み取りと返答の投稿は止まらない
+   - 失敗は DEBUG に出して次の出し直しに任せる。恒久的な失敗 (403 など) のときは、そのサイドチャットで
+     「終わり」を受けるまで Discord に聞き直さない。ログに本文は出さない (`thread_id`・`session_id`・理由だけ)
+   - 購読を開いたときに古い作業中の状態が再生されると (13 章の 3)、最長 120 秒、余計に入力中が出る
 
 ### 9.3 メッセージの書式
 
@@ -499,9 +519,10 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。
 - `tests/fakes/fake_musegadget.py`: asyncio の Unix ソケットサーバで 3.2 のプロトコルを模す。
   送信への応答、購読のイベント列、エラー、途中切断を台本で指定できるようにする
 - Discord 側は、判定・変換・分割を純粋関数にしてテストする。`bridge` は `DiscordPort` という
-  小さな Protocol (`fetch_message`・`post` (nonce 付き)・`add_reaction`) 越しに Discord を使うので、偽物を
+  小さな Protocol (`fetch_message`・`post` (nonce 付き)・`add_reaction`・`typing`) 越しに Discord を使うので、偽物を
   差し込める。discord.py での実装 (`discord_io/bot.py` の `DiscordClientPort`) は別にテストする
-- バックオフや停止の待ち時間は `Timing` で差し替え、テストでは数ミリ秒にする
+- バックオフや停止の待ち時間は `Timing` で差し替え、テストでは数ミリ秒にする。入力中の出し直しは
+  時計と `sleep` を `ManualClock` に差し替え、実時間を待たずに確かめる
 - `bridge` の結合テストで、ループ防止、重複排除 (同じ message_id の 2 回目、購読の再生)、
   再試行と `unknown` の扱い、スレッド内の順序を確かめる
 - CI (GitHub Actions) で `ruff check`、`ruff format --check`、`pytest` を回す
@@ -519,6 +540,8 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。
    (含むなら、購読をスレッドごとに張らず 1 本にまとめられる)
 5. 受理の確認 (`response`) の実際の形
 6. サイドチャットが Muse アプリでどう見えるか (題名は自動で付くか)
+7. `agent.status` / `task.status` がサイドチャットの購読に届くか、その `activity_code` / `status` の実際の値と順序
+   (入力中が返答の確定や `task.status` の終わりで止まるか。9.2 の 7)
 
 調べるために、受けた生イベントを JSONL に書き出すデバッグ用の設定 (`BRIDGE_RECORD_EVENTS_PATH`) を
 用意する。1 行は `{"ts": 受けた時刻, "session_id": 購読したサイドチャット, "event": 生のイベント}`。
@@ -544,7 +567,7 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。
 
 - Bot が止まっていた間の Discord の投稿の取り込み (起動時にスレッドの履歴を読む)
 - 画像の添付を `image` で送る
-- Muse が考えている間、Discord に「入力中」を出す (`agent.status`)
+- ~~Muse が考えている間、Discord に「入力中」を出す (`agent.status`)~~ → #15 で実装した (9.2 の 7)
 - 確定後に本文が直されたときの、Discord のメッセージの編集
 - Muse アプリから人が打ったメッセージの Discord への転送 (確認の ID でエコーを除く)
 - スレッドのアーカイブ・削除の追従、使われない購読を閉じる
