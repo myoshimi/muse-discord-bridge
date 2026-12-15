@@ -168,3 +168,50 @@ def test_repr_shows_the_allowlists():
     assert "allowed_role_ids=[300]" in text
     assert "allow_everyone=False" in text
     assert "token-value" not in text
+
+
+# --- startup backfill (issue #13) --------------------------------------------
+
+
+def test_backfill_bounds_default_to_50_posts_and_24_hours():
+    settings = load_settings(REQUIRED)
+    assert settings.backfill_max_messages == 50
+    assert settings.backfill_max_age_hours == 24.0
+
+
+def test_backfill_bounds_are_read():
+    settings = load_settings(
+        {
+            **REQUIRED,
+            "BRIDGE_BACKFILL_MAX_MESSAGES": "10",
+            "BRIDGE_BACKFILL_MAX_AGE_HOURS": "1.5",
+        }
+    )
+    assert settings.backfill_max_messages == 10
+    assert settings.backfill_max_age_hours == 1.5
+
+
+def test_zero_backfill_messages_turns_the_backfill_off():
+    settings = load_settings({**REQUIRED, "BRIDGE_BACKFILL_MAX_MESSAGES": "0"})
+    assert settings.backfill_max_messages == 0
+
+
+def test_invalid_backfill_bounds_are_reported():
+    with pytest.raises(ConfigError) as caught:
+        load_settings(
+            {
+                **REQUIRED,
+                "BRIDGE_BACKFILL_MAX_MESSAGES": "-1",
+                "BRIDGE_BACKFILL_MAX_AGE_HOURS": "0",
+            }
+        )
+    assert caught.value.problems == [
+        "BRIDGE_BACKFILL_MAX_MESSAGES must be zero or a positive integer",
+        "BRIDGE_BACKFILL_MAX_AGE_HOURS must be a positive finite number",
+    ]
+
+
+def test_repr_shows_the_backfill_bounds():
+    text = repr(load_settings(REQUIRED))
+    assert "backfill_max_messages=50" in text
+    assert "backfill_max_age_hours=24.0" in text

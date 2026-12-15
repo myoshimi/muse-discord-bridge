@@ -45,6 +45,9 @@ class Settings:
     allowed_user_ids: frozenset[int] = frozenset()
     allowed_role_ids: frozenset[int] = frozenset()
     allow_everyone: bool = False
+    # What startup reads back from the forum (issue #13). 0 posts turns it off.
+    backfill_max_messages: int = 50
+    backfill_max_age_hours: float = 24.0
 
     def __repr__(self) -> str:
         # Keep the token out of reprs, tracebacks and debug logs.
@@ -57,7 +60,9 @@ class Settings:
             f"record_events_path={self.record_events_path and str(self.record_events_path)!r}, "
             f"allowed_user_ids={sorted(self.allowed_user_ids)}, "
             f"allowed_role_ids={sorted(self.allowed_role_ids)}, "
-            f"allow_everyone={self.allow_everyone})"
+            f"allow_everyone={self.allow_everyone}, "
+            f"backfill_max_messages={self.backfill_max_messages}, "
+            f"backfill_max_age_hours={self.backfill_max_age_hours})"
         )
 
 
@@ -102,6 +107,16 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     if allow_everyone is False and allowed_user_ids == frozenset() == allowed_role_ids:
         problems.append(NO_ALLOWLIST)
 
+    backfill_max_messages = _non_negative_int(
+        text("BRIDGE_BACKFILL_MAX_MESSAGES"), "BRIDGE_BACKFILL_MAX_MESSAGES", problems, default=50
+    )
+    backfill_max_age_hours = _positive_float(
+        text("BRIDGE_BACKFILL_MAX_AGE_HOURS"),
+        "BRIDGE_BACKFILL_MAX_AGE_HOURS",
+        problems,
+        default=24.0,
+    )
+
     if problems:
         raise ConfigError(problems)
     assert token is not None and forum_channel_id is not None
@@ -119,6 +134,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         allowed_user_ids=allowed_user_ids,
         allowed_role_ids=allowed_role_ids,
         allow_everyone=allow_everyone,
+        backfill_max_messages=backfill_max_messages,
+        backfill_max_age_hours=backfill_max_age_hours,
     )
 
 
@@ -141,6 +158,19 @@ def _positive_int(
         return default
     if value <= 0:
         problems.append(f"{name} must be positive")
+        return default
+    return value
+
+
+def _non_negative_int(raw: str | None, name: str, problems: list[str], *, default: int) -> int:
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        problems.append(f"{name} must be zero or a positive integer")
         return default
     return value
 
