@@ -392,7 +392,11 @@ def test_recover_interrupted_turns_sending_into_unknown(store, thread):
     store.mark_inbound_sending(11)
     store.mark_inbound_sending(12)
     store.mark_inbound_sent(12, "m")
-    assert store.recover_interrupted() == 2
+    recovered = store.recover_interrupted()
+    assert [(r.message_id, r.thread_id, r.state) for r in recovered] == [
+        (10, thread.thread_id, "unknown"),
+        (11, thread.thread_id, "unknown"),
+    ]
     assert [store.get_inbound(i).state for i in (10, 11, 12, 13)] == [
         "unknown",
         "unknown",
@@ -400,7 +404,7 @@ def test_recover_interrupted_turns_sending_into_unknown(store, thread):
         "pending",
     ]
     assert store.get_inbound(10).last_error
-    assert store.recover_interrupted() == 0
+    assert store.recover_interrupted() == []
 
 
 def test_pending_inbound_is_ordered_by_message_id(store):

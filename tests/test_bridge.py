@@ -425,3 +425,152 @@ async def test_slow_discord_posting_does_not_stall_the_subscription(fake, store,
     port.release_posts()
     posts = await port.wait_posts(5)
     assert [p.content for p in posts] == ["一つ目", "2 番目", "3 番目", "4 番目", "5 番目"]
+
+
+# --- startup ------------------------------------------------------------------------------
+
+
+def seed_thread(store: Store, thread_id: int = THREAD_ID) -> str:
+    return store.ensure_thread(
+        thread_id=thread_id, forum_channel_id=FORUM_ID, guild_id=GUILD_ID, title="質問スレッド"
+    ).session_id
+
+
+async def test_startup_sends_posts_left_pending_after_reading_them_again(fake, store, port):
+    session = seed_thread(store)
+    msg = forum_message()
+    store.accept_inbound(msg.message_id, THREAD_ID)
+    port.messages[msg.message_id] = msg
+    bridge = make_bridge(fake, store, port)
+
+    await bridge.start()
+    try:
+        sent = await fake.wait_sent(1)
+        assert sent == [{"message": format_for_muse(msg), "session_id": session}]
+        assert port.fetches == [msg.message_id]
+        await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+        await fake.wait_subscribed(session)
+    finally:
+        await bridge.stop()
+
+
+async def test_startup_fails_a_pending_post_that_was_deleted(fake, store, port):
+    seed_thread(store)
+    store.accept_inbound(5999, THREAD_ID)
+    bridge = make_bridge(fake, store, port)
+
+    await bridge.start()
+    try:
+        await wait_until(lambda: store.get_inbound(5999).state == "failed")
+        assert fake.sent == []
+    finally:
+        await bridge.stop()
+
+
+async def test_startup_fails_a_pending_post_discord_cannot_give_back(fake, store, port):
+    seed_thread(store)
+    store.accept_inbound(5999, THREAD_ID)
+    port.script_fetch(DiscordError("403 Forbidden", permanent=True))
+    bridge = make_bridge(fake, store, port)
+
+    await bridge.start()
+    try:
+        await wait_until(lambda: store.get_inbound(5999).state == "failed")
+        await port.wait_reactions(1)
+    finally:
+        await bridge.stop()
+
+
+async def test_startup_marks_interrupted_sends_unknown_and_warns(fake, store, port):
+    session = seed_thread(store)
+    fake.known_sessions.add(session)
+    store.accept_inbound(5998, THREAD_ID)
+    store.mark_inbound_sending(5998)
+    bridge = make_bridge(fake, store, port)
+
+    await bridge.start()
+    try:
+        assert store.get_inbound(5998).state == "unknown"
+        assert await port.wait_reactions(1) == [(THREAD_ID, 5998, "⚠️")]
+        assert fake.sent == []  # never resent
+        # The side chat may know the message, so its replies are followed.
+        await fake.wait_subscribed(session)
+    finally:
+        await bridge.stop()
+
+
+async def test_startup_subscribes_to_every_side_chat_that_got_a_message(fake, store, port):
+    first = seed_thread(store, THREAD_ID)
+    second = seed_thread(store, OTHER_THREAD_ID)
+    never_sent = seed_thread(store, 3000)
+    for thread_id, message_id in ((THREAD_ID, 5991), (OTHER_THREAD_ID, 5992)):
+        store.accept_inbound(message_id, thread_id)
+        store.mark_inbound_sending(message_id)
+        store.mark_inbound_sent(message_id, "m")
+    fake.known_sessions.update({first, second})
+    bridge = make_bridge(fake, store, port)
+
+    await bridge.start()
+    try:
+        await fake.wait_subscribed(first)
+        await fake.wait_subscribed(second)
+        await asyncio.sleep(0.02)
+        sessions = [r.get("session_id") for r in fake.requests if r.get("op")]
+        assert never_sent not in sessions
+    finally:
+        await bridge.stop()
+
+
+async def test_startup_resumes_a_split_reply_after_the_chunks_already_posted(fake, store, port):
+    session = seed_thread(store)
+    text = "\n\n".join(["あ" * 1500, "い" * 1500, "う" * 1500])
+    store.accept_outbound("a-1", session, text)
+    store.record_outbound_chunk("a-1", 111)  # the first chunk went out before the crash
+    store.accept_outbound("a-2", session, "次の返答")
+    bridge = make_bridge(fake, store, port)
+
+    await bridge.start()
+    try:
+        posts = await port.wait_posts(3)
+        assert [p.content for p in posts] == ["い" * 1500, "う" * 1500, "次の返答"]
+        await wait_until(lambda: outbound_state(store, "a-2") == "posted")
+        assert store.get_outbound("a-1").discord_message_ids == [111] + [
+            p.message_id for p in posts[:2]
+        ]
+    finally:
+        await bridge.stop()
+
+
+async def test_startup_runs_once(fake, store, port):
+    seed_thread(store)
+    msg = forum_message()
+    store.accept_inbound(msg.message_id, THREAD_ID)
+    port.messages[msg.message_id] = msg
+    bridge = make_bridge(fake, store, port)
+
+    await bridge.start()
+    await bridge.start()  # Discord reconnected and said ready again
+    try:
+        await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+        await asyncio.sleep(0.02)
+        assert len(fake.sent) == 1
+    finally:
+        await bridge.stop()
+
+
+async def test_a_post_taken_live_before_startup_is_not_queued_twice(fake, store, port):
+    seed_thread(store)
+    bridge = make_bridge(fake, store, port)
+    fake.script_send(Reply(ack("slow").body, delay=0.05))
+    msg = forum_message()
+    port.messages[msg.message_id] = msg
+
+    bridge.handle_message(msg)  # arrives before startup ran: still pending in the store
+    await bridge.start()
+    try:
+        await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+        await asyncio.sleep(0.02)
+        assert len(fake.sent) == 1
+        assert port.fetches == []
+    finally:
+        await bridge.stop()

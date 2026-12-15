@@ -11,6 +11,7 @@ import random as _random
 from collections import deque
 from collections.abc import Awaitable, Callable, Hashable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Protocol
 
 from muse_discord_bridge.discord_io.formatting import format_for_muse, split_for_discord
@@ -82,33 +83,51 @@ class Timing:
 
 
 class _SerialQueues:
-    """One worker task per key; each runs its key's jobs in order, then exits when idle."""
+    """One worker task per key; each runs its key's jobs in order, then exits when idle.
+
+    A job may carry an ``ident`` (a message ID); :meth:`holds` tells whether it is queued
+    or running, so startup does not queue again what a live event already queued.
+    """
 
     def __init__(self) -> None:
-        self._jobs: dict[Hashable, deque[Callable[[], Awaitable[None]]]] = {}
+        self._jobs: dict[Hashable, deque[tuple[Hashable, Callable[[], Awaitable[None]]]]] = {}
+        self._idents: set[Hashable] = set()
         self.tasks: set[asyncio.Task[None]] = set()
 
-    def submit(self, key: Hashable, job: Callable[[], Awaitable[None]]) -> None:
+    def holds(self, ident: Hashable) -> bool:
+        return ident in self._idents
+
+    def submit(
+        self, key: Hashable, job: Callable[[], Awaitable[None]], ident: Hashable = None
+    ) -> None:
         jobs = self._jobs.get(key)
         if jobs is None:
             jobs = self._jobs[key] = deque()
             task = asyncio.create_task(self._run(key, jobs))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
-        jobs.append(job)
+        if ident is not None:
+            self._idents.add(ident)
+        jobs.append((ident, job))
 
-    async def _run(self, key: Hashable, jobs: deque[Callable[[], Awaitable[None]]]) -> None:
+    async def _run(
+        self, key: Hashable, jobs: deque[tuple[Hashable, Callable[[], Awaitable[None]]]]
+    ) -> None:
         try:
             while jobs:
-                job = jobs.popleft()
+                ident, job = jobs.popleft()
                 try:
                     await job()
                 except Exception:
                     log.exception("a bridge job failed", extra={"key": str(key)})
+                finally:
+                    self._idents.discard(ident)
         finally:
             # No await between the last check of ``jobs`` and this: a job submitted from
             # now on starts a new worker.
             del self._jobs[key]
+            for ident, _ in jobs:  # left behind when cancelled
+                self._idents.discard(ident)
 
 
 class Bridge:
@@ -130,9 +149,61 @@ class Bridge:
         self._outbound = _SerialQueues()
         self._subscriptions: dict[str, asyncio.Task[None]] = {}
         self._stopping = asyncio.Event()
+        self._started = False
 
     async def start(self) -> None:
-        pass
+        """Pick up what the last run left (design 10). Runs once; later calls do nothing.
+
+        Call it once Discord is ready: re-reading posts and posting replies need it.
+        """
+        if self._started:
+            return
+        self._started = True
+        recovered = self._store.recover_interrupted()
+        for record in recovered:
+            log.warning(
+                "a send was interrupted by the last stop; it may or may not have gone",
+                extra={
+                    "thread_id": record.thread_id,
+                    "message_id": record.message_id,
+                    "state": "unknown",
+                },
+            )
+            self._inbound.submit(
+                record.thread_id, partial(self._warn, record.thread_id, record.message_id)
+            )
+        pending = [
+            r for r in self._store.pending_inbound() if not self._inbound.holds(r.message_id)
+        ]
+        for record in pending:
+            self._inbound.submit(
+                record.thread_id,
+                partial(self._deliver_again, record.thread_id, record.message_id),
+                record.message_id,
+            )
+        subscribable = self._store.subscribable_threads()
+        for mapping in subscribable:
+            self._ensure_subscription(mapping)
+        outbound = [
+            r for r in self._store.pending_outbound() if not self._outbound.holds(r.muse_message_id)
+        ]
+        for record in outbound:
+            mapping = self._store.get_thread_by_session(record.session_id)
+            assert mapping is not None  # the foreign key guarantees it
+            self._outbound.submit(
+                record.session_id,
+                partial(self._post, mapping.thread_id, record),
+                record.muse_message_id,
+            )
+        log.info(
+            "bridge started",
+            extra={
+                "interrupted": len(recovered),
+                "pending_inbound": len(pending),
+                "subscriptions": len(subscribable),
+                "pending_outbound": len(outbound),
+            },
+        )
 
     async def stop(self) -> None:
         for task in self._subscriptions.values():
@@ -157,8 +228,24 @@ class Bridge:
             self._store.set_thread_status(msg.thread_id, "active")
         if not self._store.accept_inbound(msg.message_id, msg.thread_id):
             return False
-        self._inbound.submit(msg.thread_id, lambda: self._deliver(msg))
+        self._inbound.submit(msg.thread_id, partial(self._deliver, msg), msg.message_id)
         return True
+
+    async def _deliver_again(self, thread_id: int, message_id: int) -> None:
+        """Send a post left pending by the last run; its text is read from Discord again."""
+        fields = {"thread_id": thread_id, "message_id": message_id}
+        try:
+            msg = await self._discord.fetch_message(thread_id, message_id)
+        except DiscordError as exc:
+            self._store.mark_inbound_failed(message_id, f"reading it again failed: {exc}")
+            log.warning("could not read a pending post again", extra={**fields, "state": "failed"})
+            await self._warn(thread_id, message_id)
+            return
+        if msg is None:
+            self._store.mark_inbound_failed(message_id, "deleted before it was sent")
+            log.info("a pending post was deleted", extra={**fields, "state": "failed"})
+            return
+        await self._deliver(msg)
 
     async def _deliver(self, msg: ForumMessage) -> None:
         """Send one post to its side chat, following the retry table of design 10."""
@@ -299,7 +386,9 @@ class Bridge:
         record = self._store.accept_outbound(reply.message_id, reply.session_id, reply.text)
         if record is None:
             return
-        self._outbound.submit(reply.session_id, lambda: self._post(thread_id, record))
+        self._outbound.submit(
+            reply.session_id, partial(self._post, thread_id, record), record.muse_message_id
+        )
 
     async def _post(self, thread_id: int, record: OutboundRecord) -> None:
         """Post a reply, chunk by chunk, resuming after the chunks already recorded."""
