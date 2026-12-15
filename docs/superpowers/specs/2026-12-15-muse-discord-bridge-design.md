@@ -565,12 +565,42 @@ Discord へは Muse の返答本文をそのまま投稿する。2000 字を超�
 2. `inbound_messages` の `pending` の行を、message_id の古い順に送信キューに積む。この起動の後、
    起動の処理より前に受けた投稿 (9.1) は手元の内容で送る。前回の残りは Discord から読み直す。
    読み直した投稿は、`on_message` と同じ判定 (9.1 の 1。許可リストを含む) に通す。REST で読んだ作者は
-   ロールを持たない `User` なので、先にメンバーを引く (`get_member`、無ければ `fetch_member`)。
-   サーバを抜けていれば `author_left` として捨てる。判定に落ちたら `failed` にし、⚠️ は付けず、
+   ロールを持たない `User` なので、ロールで決まるときだけメンバーを引く (`get_member`、無ければ
+   `fetch_member`)。ユーザー ID で通る作者 (`BRIDGE_ALLOW_EVERYONE=true` も) と、許すロールが無いときは
+   引かない (members intent が無いので、引くたびに 1 回のリクエストになる)。引いてサーバを抜けていれば
+   `author_left` として捨てる。判定に落ちたら `failed` にし、⚠️ は付けず、
    INFO で作者の ID と理由だけをログに出す。消されていれば `failed` にする。読み直しの一時的な失敗は
    送信と同じバックオフで上限まで再試行し、恒久的な失敗か上限で `failed` にして ⚠️ を付ける
 3. `Store.subscribable_threads` の全件を購読する
 4. `outbound_messages` の `pending` の行を、記録済みの分割の次から投稿し直す
+
+MVP の後、Bot が止まっていた間の投稿の取り込み (#13) を足した (`discord_io/backfill.py`)。
+上の 1〜4 より前に、同じ `on_ready` で行う。
+
+- 読むスレッドは、フォーラムの動いているスレッド (discord.py のキャッシュ) と、
+  `BRIDGE_BACKFILL_MAX_AGE_HOURS` の間にアーカイブされたスレッド (`archived_threads` は
+  アーカイブの新しい順に返るので、古いものが出たところで止める)。投稿があるとアーカイブは解けるので、
+  それより前にアーカイブされたスレッドに新しい投稿は無い
+- スレッドごとに、`Store.last_inbound_ids` が返す最後に記録した投稿より後の履歴を、
+  新しい方から `BRIDGE_BACKFILL_MAX_MESSAGES` 件まで読む。`BRIDGE_BACKFILL_MAX_AGE_HOURS` より古い投稿は
+  渡さず、件数だけをログに出す。記録の無いスレッドは、最初の投稿 (スレッドの ID) がその時間内のものだけを
+  読む。導入前からあるスレッドの途中だけを Muse に流さないため
+- この「最後に記録した投稿」は Discord につなぐ前に読んでおく。`on_ready` より前に届いた投稿で
+  先へ進んでしまうと、止まっていた間の投稿を読み飛ばす
+- 読んだ投稿は `BridgeBot.refusal` に通し (9.1 の 1。許可リストを含み、ロールで決まる作者はメンバーとして引き直す。
+  1 回の取り込みの中では、作者ごとに 1 回だけ引く)、
+  通ったものを `Bridge.handle_message` に渡す。主キーで重複は落ち、起動の処理の前なので記録するだけで
+  保留され、2 で前回の残りと一緒に message_id の古い順に積まれる
+- 今アーカイブかロックされているスレッドの投稿も Muse へ送るが、渡した後に `Bridge.handle_thread_update`
+  (`closed=True`) を呼び、対応を `archived` のままにする。`handle_message` は投稿があると対応を
+  `active` に戻すが、このスレッドは閉じたままなので、9.4 と同じくサイドチャットを購読しない
+- 403・404 はそのスレッドを WARNING で飛ばす。5xx とネットワークの失敗は送信と同じバックオフで
+  `BRIDGE_SEND_MAX_ATTEMPTS` 回まで再試行し、超えたら残りのスレッドもあきらめる。停止を始めたら
+  待ちを切り上げる。想定外の例外はログに出し、起動の処理は続ける
+- 読み終えるまで起動の処理 (購読、返答の投稿し直し、新しい投稿の送信) は始まらない。discord.py は
+  レート制限を際限なく待ち、REST の時間切れも長いので、全体に `BRIDGE_BACKFILL_TIMEOUT_S` (既定 90 秒) の
+  上限を掛ける。超えたら残りのスレッド数を WARNING に出して進む。それまでに渡した投稿は保留されたまま
+  2 で積まれる。1 つのスレッドの投稿はまとめて渡すので、途中で切れても一部だけにはならない
 
 起動の処理が例外で失敗したら、終了コード 1 で止める (discord.py は `on_ready` の例外をログに出して
 動き続けるので、そのままだと何も中継しないまま動いて見える)。停止を始めた後の起動の処理は何もしない。
@@ -631,6 +661,9 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 | `LOG_LEVEL` | | `INFO` | ログの水準 |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 設定すると、受けた生イベントをこのファイルに JSONL で追記する (13 章の調査用) |
 | `BRIDGE_POST_VIA_WEBHOOK` | | `false` | `true` なら、返答をフォーラムの Webhook から Muse の名前で投稿する (9.2 の 5)。Bot に「ウェブフックの管理」が要る |
+| `BRIDGE_BACKFILL_MAX_MESSAGES` | | `50` | 起動時に読み直す投稿の、スレッドごとの上限 (新しい方から)。`0` で読み直さない (10 章、#13) |
+| `BRIDGE_BACKFILL_MAX_AGE_HOURS` | | `24` | 起動時に読み直す投稿の古さの上限 (時間)。`720` (30 日) まで |
+| `BRIDGE_BACKFILL_TIMEOUT_S` | | `90` | 起動時の読み直しにかける時間の上限 (秒)。超えたら残りを読まずに起動の処理へ進む |
 | `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` | 投稿も返答もこの時間ないスレッドの購読を閉じる (9.4)。小数も書ける。`0` なら閉じない |
 | `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` なら、確定後に直された返答を Discord の編集で反映する (9.2 の 7)。`BRIDGE_POST_VIA_WEBHOOK=true` なら Webhook から編集する (9.2 の 5)。13 章の 9 を実機で確かめるまで既定は `false` |
 
@@ -709,11 +742,9 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
 
 ## 15. 後回しにするもの
 
-- Bot が止まっていた間の Discord の投稿の取り込み (起動時にスレッドの履歴を読む)
 - Bot が止まっていた間のスレッドのアーカイブ・削除の反映 (起動時に対応表とスレッドの状態を突き合わせる)
 - 画像の添付を `image` で送る → #14 で足した (9.1、9.3)
 - Muse が考えている間、Discord に「入力中」を出す (`agent.status`)
 - Muse アプリから人が打ったメッセージの Discord への転送 (確認の ID でエコーを除く)
 - Webhook を使い、Muse の名前 (`muse_name`) で投稿する
   (#19 で、`BRIDGE_POST_VIA_WEBHOOK=true` のときだけ行うようにした。9.2 の 5 と 11 章)
-- Docker での常駐
