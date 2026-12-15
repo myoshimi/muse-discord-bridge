@@ -517,9 +517,14 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
    - `message_id` が、受理の確認で得た `inbound_messages.muse_message_id` と同じ
    - 整えた本文 (`comparable_text`) が、そのサイドチャットへ最近送った本文 (メモリ上に 64 件) と同じ。
      確認の ID と行の ID が食い違う場合の保険
-   - そのサイドチャットに、Muse の ID が分からない送信がある (`sending`・`unknown`、
-     または確認に ID が無かった `sent`)。エコーと人の入力を区別できないので投稿しない。
-     `unknown` はずっと残るので、そのスレッドでは人の入力を転送しない
+   - 本文が Bot の送信の書き出し (`[Discord] スレッド「`。`format_for_muse` の先頭行) で始まる。
+     再起動の後や、購読を開き直したときの再生で、確認の ID と行の ID が食い違っても効く
+     (メモリにも DB にも頼らない)
+   - そのサイドチャットに、Muse の ID が分からない送信がある。`sending` のもの、と、直近 10 分に
+     変わった `unknown` / 確認に ID が無かった `sent` のもの。区別できないので投稿しない。
+     止めたときは、サイドチャットごとに 1 回だけ INFO で記録する (ID だけ)
+   - Webhook 投稿 (`BRIDGE_POST_VIA_WEBHOOK`) のときは、`DiscordPort.post(..., username="Muse アプリ")` で
+     Muse の名前ではなくこの名前で投稿する (Bot 自身のポートは無視する)
    - 投稿は、Muse の返答と同じスレッドごとのワーカーに積む (届いた順)。引用と見出し
      (`format_muse_user_message`) で出どころを示し、メンションは付けない
    - 重複排除と再起動後の再投稿は、`outbound_messages` を `user:<message_id>` の鍵で使う。

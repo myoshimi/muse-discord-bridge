@@ -717,3 +717,29 @@ async def test_a_reply_posted_through_the_webhook_does_not_come_back(
     assert recorder.messages == []
     skipped = [r for r in caplog.records if getattr(r, "message_id", None) == posted.id]
     assert [r.reason for r in skipped] == ["webhook"]
+
+
+async def test_a_post_with_a_username_is_not_posted_as_the_muse(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    await port.prepare()
+
+    await port.post(THREAD_ID, BODY, nonce="n0", username="Muse アプリ")
+    await port.post(THREAD_ID, BODY, nonce="n1")
+
+    assert [kw["username"] for _, kw in forum.created[0].sent] == ["Muse アプリ", "Mira"]
+
+
+async def test_a_retry_does_not_mistake_a_reply_for_a_person_message_with_the_same_text(
+    bot, forum, inner, clock
+):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    await port.prepare()
+    hook = forum.created[0]
+    hook.lost_answers = 1
+    with pytest.raises(DiscordError):
+        await port.post(THREAD_ID, BODY, nonce="n0")  # the Muse's reply, its answer lost
+    hook.lost_answers = 0
+
+    await port.post(THREAD_ID, BODY, nonce="n0", username="Muse アプリ")
+
+    assert [kw["username"] for _, kw in hook.sent] == ["Mira", "Muse アプリ"]

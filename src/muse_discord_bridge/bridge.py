@@ -79,8 +79,13 @@ class DiscordPort(Protocol):
 
         Raises :class:`DiscordError` when Discord cannot be asked."""
 
-    async def post(self, thread_id: int, content: str, *, nonce: str) -> int:
+    async def post(
+        self, thread_id: int, content: str, *, nonce: str, username: str | None = None
+    ) -> int:
         """Post ``content`` to the thread with every mention disabled; the new message's ID.
+
+        ``username`` names who the post is from when the port can choose (a webhook); the
+        bot's own port ignores it. None: the usual name (the Muse's).
 
         ``nonce`` is enforced by Discord: a second post with the same nonce shortly after the
         first is not created again, so a retry after a lost answer does not post twice.
@@ -148,6 +153,9 @@ class Timing:
 
 SENT_TEXTS_KEPT = 64
 """How many of the latest texts sent to a side chat are kept to recognise their echoes."""
+
+USER_MESSAGE_USERNAME = "Muse アプリ"
+"""Who a message typed in the Muse app is posted as through a webhook: not the Muse."""
 
 USER_MESSAGE_KEY_PREFIX = "user:"
 """Prefix of the ``outbound_messages`` key of a message typed in the Muse app (#17)."""
@@ -784,6 +792,10 @@ class Bridge:
         chunks = split_for_discord(record.body)
         posted = len(record.discord_message_ids)
         fields = {"thread_id": thread_id, "session_id": record.session_id, "muse_message_id": key}
+        # A person's message must not appear under the Muse's name in webhook mode.
+        extra = (
+            {"username": USER_MESSAGE_USERNAME} if key.startswith(USER_MESSAGE_KEY_PREFIX) else {}
+        )
         while posted < len(chunks):
             if thread_id in self._deleted:
                 self._store.mark_outbound_failed(key, "the thread was deleted")
@@ -794,7 +806,7 @@ class Bridge:
                 return
             try:
                 message_id = await self._discord.post(
-                    thread_id, chunks[posted], nonce=chunk_nonce(key, posted)
+                    thread_id, chunks[posted], nonce=chunk_nonce(key, posted), **extra
                 )
             except Exception as exc:
                 if isinstance(exc, DiscordError) and exc.permanent:

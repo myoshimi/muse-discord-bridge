@@ -187,6 +187,7 @@ async def test_a_new_thread_is_sent_then_subscribed_and_the_reply_posted_back(
 
     posts = await port.wait_posts(1)
     assert posts == [Post(THREAD_ID, "お返事です", posts[0].message_id)]
+    assert posts[0].username is None
     await wait_until(lambda: outbound_state(store, "a-1") == "posted")
     assert store.get_outbound("a-1").discord_message_ids == [posts[0].message_id]
 
@@ -1793,6 +1794,7 @@ async def test_a_person_typing_in_the_muse_app_is_posted_marked_and_quoted(
     posts = await port.wait_posts(1)
     assert posts[0].thread_id == THREAD_ID
     assert posts[0].content == format_muse_user_message("アプリから\n二行目")
+    assert posts[0].username == "Muse アプリ"  # not the Muse's name in webhook mode
     assert posts[0].content.startswith("**")
     assert "> アプリから\n> 二行目" in posts[0].content
     await wait_until(lambda: outbound_state(store, "user:app-1") == "posted")

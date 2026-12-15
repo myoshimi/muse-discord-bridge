@@ -215,7 +215,10 @@ class DiscordClientPort:
             return Refused(reason=reason, author_id=message.author.id)
         return to_forum_message(message)
 
-    async def post(self, thread_id: int, content: str, *, nonce: str) -> int:
+    async def post(
+        self, thread_id: int, content: str, *, nonce: str, username: str | None = None
+    ) -> int:
+        # ``username`` is for webhooks: the bot always posts as itself.
         try:
             thread = await self._thread(thread_id)
             # With a nonce, discord.py asks Discord to enforce it (no duplicate on a retry).
