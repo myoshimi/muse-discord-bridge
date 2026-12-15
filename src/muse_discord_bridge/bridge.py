@@ -32,6 +32,7 @@ from muse_discord_bridge.muse.client import (
 )
 from muse_discord_bridge.muse.events import AssistantCorrection, AssistantReply, ReplyAssembler
 from muse_discord_bridge.store import OutboundRecord, Store, text_sha256
+from muse_discord_bridge.typing_indicator import TypingIndicator
 
 log = logging.getLogger(__name__)
 
@@ -77,6 +78,11 @@ class DiscordPort(Protocol):
 
     async def add_reaction(self, thread_id: int, message_id: int, emoji: str) -> None:
         """React to a message in the thread."""
+
+    async def typing(self, thread_id: int) -> None:
+        """Show "typing…" in the thread once (Discord shows it for about 10 s).
+
+        Raises :class:`DiscordError` when it failed."""
 
     async def read_attachment(self, url: str) -> bytes:
         """Download an attachment by its URL (they expire: use one read recently).
@@ -174,6 +180,7 @@ class Bridge:
         subscription_idle: timedelta | None = None,
         edit_corrections: bool = False,
         timing: Timing | None = None,
+        typing_indicator: TypingIndicator | None = None,
     ) -> None:
         """``subscription_idle``: close the subscription of a thread with no post or reply
         for this long (None: never); the next post in the thread opens it again.
@@ -201,6 +208,8 @@ class Bridge:
         # Posts taken before start(): recorded as pending, sent once start() recovered the
         # last run's rows (discord.py delivers messages before on_ready).
         self._held: dict[int, ForumMessage] = {}
+        # "typing…" in a thread while Muse works on its side chat (#15).
+        self._typing = typing_indicator or TypingIndicator(discord)
 
     async def start(self) -> None:
         """Pick up what the last run left (design 10). Runs once; later calls do nothing.
@@ -268,6 +277,7 @@ class Bridge:
         for task in subscriptions:
             task.cancel()
         await asyncio.gather(*subscriptions, return_exceptions=True)
+        await self._typing.close()
         workers = [*self._inbound.tasks, *self._outbound.tasks]
         if workers:
             _, unfinished = await asyncio.wait(workers, timeout=self._timing.shutdown_grace_s)
@@ -430,6 +440,7 @@ class Bridge:
                     extra={**fields, "attempt": attempt, "state": "unknown"},
                 )
                 # The side chat may exist now, so follow it like a sent one.
+                self._typing.expect(mapping.session_id)
                 self._ensure_subscription(msg.thread_id)
                 await self._warn(msg.thread_id, msg.message_id)
                 return
@@ -443,6 +454,7 @@ class Bridge:
                     "muse_message_id": ack.message_id,
                 },
             )
+            self._typing.expect(mapping.session_id)
             self._ensure_subscription(msg.thread_id)
             return
 
@@ -571,7 +583,11 @@ class Bridge:
                     assembler = ReplyAssembler(session_id)
                     async for event in events:
                         self._record(session_id, event)
+                        self._typing.observe(thread_id, session_id, event)
                         for reply in assembler.feed(event):
+                            if isinstance(reply, AssistantReply):
+                                # A new reply ends the turn; a correction of an old one does not.
+                                self._typing.replied(session_id)
                             self._accept_reply(thread_id, reply)
             except MuseError as exc:
                 reason = str(exc)
@@ -581,6 +597,11 @@ class Bridge:
                 reason = type(exc).__name__
             else:
                 reason = "closed"
+            finally:
+                # Once closed, a newer subscription may follow the side chat (the thread was
+                # unarchived); typing is its business then.
+                if self._subscriptions.get(session_id) in (None, asyncio.current_task()):
+                    self._typing.stop(session_id)
             if opened_at is None:
                 if refused:
                     refusals += 1

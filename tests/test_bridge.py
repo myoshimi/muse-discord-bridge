@@ -29,9 +29,11 @@ from muse_discord_bridge.discord_io.formatting import format_for_muse
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import MuseClient
 from muse_discord_bridge.store import Store, text_sha256
+from muse_discord_bridge.typing_indicator import TypingIndicator
 from tests.fakes.fake_musegadget import FakeMusegadget, NoReply, Reply, ack, fail
 from tests.fakes.fake_musegadget import SubscribeScript as FakeSubscribeScript
 from tests.fakes.fake_port import FakeDiscordPort, Post
+from tests.fakes.manual_clock import ManualClock
 
 GUILD_ID = 10
 FORUM_ID = 100
@@ -1491,3 +1493,234 @@ async def test_a_post_of_a_deleted_thread_still_queued_is_not_sent(fake, store, 
     assert store.get_inbound(first.message_id).state == "sent"  # it was on its way already
     assert len(fake.sent) == 1
     assert port.reactions == []  # there is nobody left to warn
+
+
+# --- "typing…" while Muse works (#15) -------------------------------------------------------
+
+
+def working_event(session_id: str) -> dict[str, Any]:
+    return {
+        "type": "event",
+        "event": "agent.status",
+        "seq": next(_seqs),
+        "session_id": session_id,
+        "payload": {"session_id": session_id, "activity_code": "thinking"},
+    }
+
+
+@pytest.fixture
+def typing_clock() -> ManualClock:
+    return ManualClock()
+
+
+@pytest.fixture
+async def typing_bridge(
+    fake, store, port, typing_clock
+) -> AsyncIterator[tuple[Bridge, TypingIndicator]]:
+    indicator = TypingIndicator(port, clock=typing_clock, sleep=typing_clock.sleep)
+    b = make_bridge(fake, store, port, typing_indicator=indicator)
+    await b.start()
+    yield b, indicator
+    await b.stop()
+
+
+async def test_typing_shows_while_muse_works_and_stops_with_the_final_reply(
+    fake, store, port, typing_clock, typing_bridge
+):
+    bridge, indicator = typing_bridge
+    sub, session = await subscribed(fake, store, bridge)
+
+    await sub.push(working_event(session))
+    assert await port.wait_typings(1) == [THREAD_ID]
+    await typing_clock.advance(8.0)
+    assert port.typings == [THREAD_ID, THREAD_ID]
+
+    await sub.push(reply_event(session, "a-1", "お返事です"))
+    await port.wait_posts(1)
+    assert not indicator.active
+    await typing_clock.advance(8.0)
+    assert port.typings == [THREAD_ID, THREAD_ID]
+
+
+async def test_typing_stops_when_the_subscription_ends(
+    fake, store, port, typing_clock, typing_bridge
+):
+    bridge, indicator = typing_bridge
+    sub, session = await subscribed(fake, store, bridge)
+    await sub.push(working_event(session))
+    await port.wait_typings(1)
+
+    await sub.end()
+
+    await wait_until(lambda: not indicator.active)
+    await typing_clock.advance(8.0)
+    assert port.typings == [THREAD_ID]
+
+
+async def test_stop_ends_typing(fake, store, port, typing_clock, typing_bridge):
+    bridge, indicator = typing_bridge
+    sub, session = await subscribed(fake, store, bridge)
+    await sub.push(working_event(session))
+    await port.wait_typings(1)
+
+    await bridge.stop()
+
+    assert not indicator.active
+    assert typing_clock.sleeping == 0
+
+
+async def test_a_stuck_typing_request_does_not_hold_up_the_reply(
+    fake, store, port, typing_clock, typing_bridge
+):
+    bridge, indicator = typing_bridge
+    stuck = asyncio.Event()
+
+    async def typing(thread_id: int) -> None:
+        stuck.set()
+        await asyncio.Event().wait()
+
+    port.typing = typing  # type: ignore[method-assign]
+    sub, session = await subscribed(fake, store, bridge)
+
+    await sub.push(working_event(session))
+    async with asyncio.timeout(2.0):
+        await stuck.wait()
+    await sub.push(reply_event(session, "a-1", "お返事です"))
+
+    posts = await port.wait_posts(1)
+    assert [p.content for p in posts] == ["お返事です"]
+    assert not indicator.active
+
+
+async def test_archiving_the_thread_stops_typing(fake, store, port, typing_clock, typing_bridge):
+    bridge, indicator = typing_bridge
+    sub, session = await subscribed(fake, store, bridge)
+    await sub.push(working_event(session))
+    await port.wait_typings(1)
+
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    await sub.wait_closed()
+
+    await wait_until(lambda: not indicator.active)
+    await typing_clock.advance(8.0)
+    assert port.typings == [THREAD_ID]
+
+
+class SlowToClose:
+    """A MuseClient whose first subscription, once closed, waits for ``release`` before its
+    task can finish: the window in which the thread may be followed again."""
+
+    def __init__(self, muse: MuseClient, release: asyncio.Event) -> None:
+        self._muse = muse
+        self._release = release
+        self._held = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._muse, name)
+
+    def subscribe(self, session_id: str | None = None) -> Any:
+        inner = self._muse.subscribe(session_id)
+        hold, self._held = not self._held, True
+        release = self._release
+
+        class _Subscription:
+            async def __aenter__(self) -> Any:
+                return await inner.__aenter__()
+
+            async def __aexit__(self, *exc_info: object) -> None:
+                await inner.__aexit__(*exc_info)
+                if hold:
+                    await release.wait()
+
+        return _Subscription()
+
+
+async def test_the_closing_subscription_does_not_stop_typing_of_the_one_that_replaced_it(
+    fake, store, port, typing_clock
+):
+    release = asyncio.Event()
+    muse = MuseClient(fake.path, ack_timeout_s=0.5, connect_timeout_s=0.5, ready_timeout_s=0.5)
+    indicator = TypingIndicator(port, clock=typing_clock, sleep=typing_clock.sleep)
+    bridge = Bridge(
+        store,
+        SlowToClose(muse, release),  # type: ignore[arg-type]
+        port,
+        timing=FAST,
+        send_max_attempts=3,
+        typing_indicator=indicator,
+    )
+    await bridge.start()
+    try:
+        old, session = await subscribed(fake, store, bridge)
+        await old.push(working_event(session))
+        await port.wait_typings(1)  # the old subscription is open and read
+        bridge.handle_thread_update(THREAD_ID, closed=True)
+        await old.wait_closed()  # its task is still finishing
+        bridge.handle_thread_update(THREAD_ID, closed=False)
+        new = await fake.wait_subscribed(session)
+        await new.push(working_event(session))  # Muse is still at work on the side chat
+        await asyncio.sleep(0.02)
+
+        release.set()  # the old task finishes now
+        await asyncio.sleep(0.02)
+
+        assert indicator.active == {session}
+    finally:
+        release.set()
+        await bridge.stop()
+
+
+async def test_old_statuses_replayed_at_startup_do_not_show_typing(fake, store, port, typing_clock):
+    session = seed_thread(store)
+    store.accept_inbound(5993, THREAD_ID)
+    store.mark_inbound_sending(5993)
+    store.mark_inbound_sent(5993, "m")
+    fake.known_sessions.add(session)
+    indicator = TypingIndicator(port, clock=typing_clock, sleep=typing_clock.sleep)
+    bridge = make_bridge(fake, store, port, typing_indicator=indicator)
+
+    await bridge.start()
+    try:
+        sub = await fake.wait_subscribed(session)
+        await sub.push(working_event(session))  # from before this run: nothing was sent since
+        await asyncio.sleep(0.02)
+
+        assert port.typings == []
+    finally:
+        await bridge.stop()
+
+
+async def test_muse_working_again_after_a_reply_shows_typing(
+    fake, store, port, typing_clock, typing_bridge
+):
+    bridge, indicator = typing_bridge
+    sub, session = await subscribed(fake, store, bridge)
+    await typing_clock.advance(250.0)
+    await sub.push(reply_event(session, "a-1", "途中経過です"))
+    await port.wait_posts(1)
+    await typing_clock.advance(150.0)  # 400 s after the send, 150 s after the reply
+
+    await sub.push(working_event(session))
+
+    assert await port.wait_typings(1) == [THREAD_ID]
+
+
+async def test_a_correction_of_an_earlier_reply_does_not_stop_typing(
+    fake, store, port, typing_clock, typing_bridge, caplog
+):
+    # Only a new final reply ends Muse's turn; a fixed row of an old one says nothing about
+    # the work Muse is doing now.
+    caplog.set_level(logging.DEBUG, logger="muse_discord_bridge")
+    bridge, indicator = typing_bridge
+    sub, session = await subscribed(fake, store, bridge)
+    await sub.push(reply_event(session, "a-1", "最初"))
+    await wait_until(lambda: outbound_state(store, "a-1") == "posted")
+    await sub.push(working_event(session))
+    await port.wait_typings(1)
+
+    await sub.push(reply_event(session, "a-1", "直した"))
+    await wait_until(
+        lambda: any(r.getMessage() == "not editing a corrected reply" for r in caplog.records)
+    )
+
+    assert indicator.active == {session}

@@ -233,6 +233,13 @@ class DiscordClientPort:
         except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
 
+    async def typing(self, thread_id: int) -> None:
+        try:
+            thread = await self._thread(thread_id)
+            await thread.typing()  # one trigger; Discord shows it for about 10 s
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+
     async def read_attachment(self, url: str) -> bytes:
         # What discord.Attachment.read() does, from the URL kept in ForumMessage. It reads
         # the whole body: get_from_cdn has no size limit, and the session under it is private

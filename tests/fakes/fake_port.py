@@ -7,6 +7,7 @@ to fail or to hold posts back::
     port.messages[msg.message_id] = msg                # what fetch_message returns
     port.script_post(DiscordError("503", permanent=False))  # next post raises this
     port.hold_posts()                                  # posts wait until release_posts()
+    port.script_typing(DiscordError("403", permanent=True))  # next typing trigger raises
     port.attachments[url] = b"..."                     # what read_attachment returns
     await port.wait_posts(2)                           # at least 2 chunks posted
     port.gone.add(message_id)                          # deleted by a moderator: edits miss it
@@ -59,6 +60,8 @@ class FakeDiscordPort:
         self._ids = itertools.count(70000)
         self._changed = asyncio.Condition()
         self.posting = 0  # posts waiting in hold_posts()
+        self.typings: list[int] = []  # thread of every typing trigger, failed ones included
+        self._typing_script: deque[BaseException] = deque()
 
     # -- scripting
 
@@ -68,6 +71,9 @@ class FakeDiscordPort:
 
     def script_fetch(self, *errors: BaseException) -> None:
         self._fetch_script.extend(errors)
+
+    def script_typing(self, *errors: BaseException) -> None:
+        self._typing_script.extend(errors)
 
     def script_edit(self, *errors: BaseException) -> None:
         self._edit_script.extend(errors)
@@ -126,6 +132,12 @@ class FakeDiscordPort:
         self.reactions.append((thread_id, message_id, emoji))
         await self._notify()
 
+    async def typing(self, thread_id: int) -> None:
+        self.typings.append(thread_id)
+        await self._notify()
+        if self._typing_script:
+            raise self._typing_script.popleft()
+
     async def read_attachment(self, url: str) -> bytes:
         self.attachment_reads.append(url)
         found = self.attachments.get(url)
@@ -151,6 +163,10 @@ class FakeDiscordPort:
 
     async def wait_posting(self, count: int = 1, *, within_s: float = 2.0) -> None:
         await self._wait_for(lambda: self.posting >= count, within_s)
+
+    async def wait_typings(self, count: int = 1, *, within_s: float = 2.0) -> list[int]:
+        await self._wait_for(lambda: len(self.typings) >= count, within_s)
+        return self.typings
 
     async def _wait_for(self, predicate: Any, within_s: float) -> None:
         async with asyncio.timeout(within_s), self._changed:
