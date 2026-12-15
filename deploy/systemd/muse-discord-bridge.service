@@ -1,0 +1,79 @@
+# systemd system unit for muse-discord-bridge.
+#
+# README.md ("インストールと起動") describes the layout this unit expects:
+#   /opt/muse-discord-bridge           a clone of this repository, owned by root
+#   /opt/muse-discord-bridge/.venv     made there by `uv sync --locked --no-dev`
+#   /etc/muse-discord-bridge/env       the settings and the bot token (root, 0600)
+#   /var/lib/muse-discord-bridge       the SQLite database (StateDirectory below)
+#
+# Install it as /etc/systemd/system/muse-discord-bridge.service. Put local
+# changes (another socket group, say) in a drop-in from
+# `systemctl edit muse-discord-bridge`, so updating this file keeps them.
+
+[Unit]
+Description=Discord forum <-> Muse side chat bridge
+Wants=network-online.target musegadget.service
+After=network-online.target musegadget.service
+
+[Service]
+Type=exec
+ExecStart=/opt/muse-discord-bridge/.venv/bin/muse-discord-bridge
+
+# A dedicated account for this bot only: no sudo, no login shell. It is not
+# the account Muse's commands run as (musegadget's `install.sh --run-as`):
+# Muse has a shell as that account and must not read this bot's token or data.
+User=muse-bridge
+# musegadget's socket, /run/musegadget/musegadget.sock (mode 0660), belongs to
+# root and to the primary group of the account given to `install.sh --run-as`.
+# Name that group here. `stat -c %G /run/musegadget/musegadget.sock` shows it.
+SupplementaryGroups=muse
+
+# The service manager reads this file as root, so it can stay root-only.
+# Its settings override the Environment= lines below.
+EnvironmentFile=/etc/muse-discord-bridge/env
+Environment=PYTHONUNBUFFERED=1
+Environment=BRIDGE_DB_PATH=/var/lib/muse-discord-bridge/bridge.sqlite3
+
+# /var/lib/muse-discord-bridge, owned by User=: the only writable place.
+StateDirectory=muse-discord-bridge
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/muse-discord-bridge
+UMask=0077
+
+Restart=on-failure
+RestartSec=5
+# Exit status 2 means invalid settings ("invalid configuration" in the log).
+# Restarting can't fix those: correct the env file, then start it again.
+RestartPreventExitStatus=2
+
+# Hardening. Muse can run commands on this machine, so keep the process that
+# holds the Discord token as narrow as it goes. Connecting to the socket still
+# works under ProtectSystem=strict. Don't add PrivateUsers=: it hides the
+# supplementary group, and with it the socket.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
