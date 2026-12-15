@@ -8,7 +8,8 @@ import logging
 import os
 import signal
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -111,8 +112,8 @@ async def test_an_unexpected_discord_failure_exits_1(settings):
     assert await app.run(settings, bot_factory=FakeBot) == 1
 
 
-async def test_sigterm_stops_cleanly_with_exit_0(settings, fake):
-    msg = ForumMessage(
+def forum_post() -> ForumMessage:
+    return ForumMessage(
         guild_id=10,
         forum_channel_id=100,
         thread_id=1000,
@@ -125,7 +126,10 @@ async def test_sigterm_stops_cleanly_with_exit_0(settings, fake):
         is_starter=True,
         created_at=datetime(2026, 1, 2, tzinfo=UTC),
     )
-    FakeBot.post_on_ready = msg
+
+
+async def test_sigterm_stops_cleanly_with_exit_0(settings, fake):
+    FakeBot.post_on_ready = forum_post()
     running = asyncio.create_task(app.run(settings, bot_factory=FakeBot))
     await fake.wait_sent(1)  # the post went through the wiring to the Muse side
     await asyncio.wait_for(_until(lambda: bool(FakeBot.instances)), 2)
@@ -139,6 +143,29 @@ async def test_sigterm_stops_cleanly_with_exit_0(settings, fake):
         assert store.get_inbound(5000).state == "sent"
     # The handlers are removed again.
     assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+
+
+@pytest.mark.parametrize(
+    ("event", "status"),
+    [
+        (lambda kwargs: kwargs["on_thread_update"](1000, closed=True), "archived"),
+        (lambda kwargs: kwargs["on_thread_delete"](1000), "archived"),
+    ],
+    ids=["archived", "deleted"],
+)
+async def test_thread_events_reach_the_bridge(settings, fake, event, status):
+    FakeBot.post_on_ready = forum_post()
+    running = asyncio.create_task(app.run(settings, bot_factory=FakeBot))
+    await fake.wait_sent(1)
+    await asyncio.wait_for(_until(lambda: bool(FakeBot.instances)), 2)
+    await asyncio.wait_for(FakeBot.instances[0].ready.wait(), 2)
+
+    event(FakeBot.instances[0].kwargs)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert await asyncio.wait_for(running, 5) == 0
+    with Store(settings.db_path) as store:
+        assert store.get_thread(1000).status == status
 
 
 async def _until(predicate: Any) -> None:
@@ -156,3 +183,22 @@ async def test_a_failed_startup_stops_the_app_with_exit_1(settings, monkeypatch)
 
     assert await asyncio.wait_for(app.run(settings, bot_factory=FakeBot), 5) == 1
     assert FakeBot.instances[0].closed.is_set()
+
+
+@pytest.mark.parametrize(
+    ("hours", "idle"), [(168.0, timedelta(days=7)), (1.5, timedelta(minutes=90)), (0.0, None)]
+)
+async def test_the_idle_limit_reaches_the_bridge(settings, monkeypatch, hours, idle):
+    seen: dict[str, Any] = {}
+    real_bridge = app.Bridge
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs)
+        return real_bridge(*args, **kwargs)
+
+    monkeypatch.setattr(app, "Bridge", spy)
+    FakeBot.start_error = RuntimeError("stop right after the wiring")
+
+    await app.run(replace(settings, subscription_idle_hours=hours), bot_factory=FakeBot)
+
+    assert seen["subscription_idle"] == idle

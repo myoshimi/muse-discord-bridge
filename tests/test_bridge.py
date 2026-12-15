@@ -11,7 +11,7 @@ import stat
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +45,7 @@ FAST = Timing(
     healthy_after_s=0.05,
     post_max_attempts=3,
     shutdown_grace_s=0.5,
+    idle_check_s=0.002,
 )
 
 _message_ids = itertools.count(5001)
@@ -1055,3 +1056,413 @@ async def test_resubscribe_backoff_grows_and_resets_after_a_healthy_period(fake,
         assert backoff.attempts == [1, 2, 1]
     finally:
         await bridge.stop()
+
+
+# --- side chats that may not exist (issue #18) --------------------------------------------
+
+GAVE_UP = "giving up subscribing to a muse chat that may not exist"
+
+
+def subscribe_count(fake: FakeMusegadget, session: str | None = None) -> int:
+    return sum(
+        1
+        for r in fake.requests
+        if r.get("op") == "subscribe_chat" and session in (None, r.get("session_id"))
+    )
+
+
+def logged(caplog: pytest.LogCaptureFixture, message: str) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage() == message]
+
+
+async def test_a_side_chat_that_never_opens_is_given_up_after_a_few_tries(
+    fake, store, port, bridge, caplog
+):
+    # The only send ended "unknown" and in fact never reached the Muse: the side chat does
+    # not exist, and subscribing to it fails every time.
+    caplog.set_level(logging.INFO)
+    fake.script_send(fail(status=502))  # a gateway's answer: it may or may not have gone
+    bridge.handle_message(forum_message())
+    await port.wait_reactions(1)
+    session = session_of(store)
+
+    await wait_until(lambda: logged(caplog, GAVE_UP))
+    await asyncio.sleep(0.03)
+
+    assert subscribe_count(fake, session) == 5
+    assert [(r.levelno, r.session_id) for r in logged(caplog, GAVE_UP)] == [
+        (logging.WARNING, session)
+    ]
+
+
+async def test_a_given_up_subscription_starts_again_on_the_next_send(
+    fake, store, port, bridge, caplog
+):
+    caplog.set_level(logging.INFO)
+    fake.script_send(fail(status=502))
+    bridge.handle_message(forum_message())
+    await wait_until(lambda: logged(caplog, GAVE_UP))
+    session = session_of(store)
+
+    bridge.handle_message(forum_message(content="2 通目"))  # acked: the side chat exists now
+
+    sub = await fake.wait_subscribed(session)
+    await sub.push(reply_event(session, "a-1", "やっと届いた返答"))
+    assert [p.content for p in await port.wait_posts(1)] == ["やっと届いた返答"]
+
+
+REFUSED = FakeSubscribeScript(fail="Muse chat subscription failed")  # no such side chat
+OUTAGE = FakeSubscribeScript(fail="not connected to the Muse")  # the service lost the Muse
+
+
+async def test_a_long_outage_never_gives_up_on_a_side_chat_that_may_not_exist(
+    fake, store, port, bridge, caplog
+):
+    # The first send ended "unknown" because the service went away, yet the Muse got it: the
+    # side chat exists, and its reply must reach Discord once the service is back.
+    caplog.set_level(logging.INFO)
+    fake.script_send(fail(status=502))
+    bridge.handle_message(forum_message())
+    session = session_of(store)
+    fake.known_sessions.add(session)
+    fake.script_subscribe(session, *[OUTAGE] * 10)
+
+    sub = await fake.wait_subscribed(session)
+
+    assert subscribe_count(fake, session) == 11
+    assert logged(caplog, GAVE_UP) == []
+    await sub.push(reply_event(session, "a-1", "復旧の後の返答"))
+    assert [p.content for p in await port.wait_posts(1)] == ["復旧の後の返答"]
+
+
+async def test_only_refusals_count_towards_giving_up(fake, store, port, bridge, caplog):
+    caplog.set_level(logging.INFO)
+    fake.script_send(fail(status=502))
+    bridge.handle_message(forum_message())
+    session = session_of(store)  # never known: after the script, refused every time
+    fake.script_subscribe(session, REFUSED, OUTAGE, REFUSED, OUTAGE, OUTAGE, REFUSED, REFUSED)
+
+    await wait_until(lambda: logged(caplog, GAVE_UP))
+    await asyncio.sleep(0.03)
+
+    assert subscribe_count(fake, session) == 8  # the fifth refusal is the eighth try
+
+
+async def test_a_side_chat_known_to_exist_is_never_given_up(fake, store, port, bridge):
+    # A send the Muse acknowledged proves the side chat exists: failures to subscribe are the
+    # service's trouble (it restarts, it lost the Muse), so keep trying however long it takes.
+    sub, session = await subscribed(fake, store, bridge)
+    fake.script_subscribe(session, *[FakeSubscribeScript(fail="Muse chat subscription failed")] * 7)
+
+    await fake.end_subscriptions(session)
+    await sub.wait_closed()
+
+    await fake.wait_subscribed(session)
+    assert subscribe_count(fake, session) == 1 + 7 + 1
+
+
+async def test_a_side_chat_that_opened_once_is_never_given_up(fake, store, port, bridge):
+    fake.script_send(fail(status=502))
+    bridge.handle_message(forum_message())
+    await port.wait_reactions(1)
+    session = session_of(store)
+    fake.known_sessions.add(session)  # the unknown send did create it
+    sub = await fake.wait_subscribed(session)
+    fake.script_subscribe(session, *[FakeSubscribeScript(fail="Muse chat subscription failed")] * 7)
+
+    await fake.end_subscriptions(session)
+    await sub.wait_closed()
+
+    await fake.wait_subscribed(session)
+
+
+# --- thread lifecycle (issue #18) ---------------------------------------------------------
+
+
+async def test_an_archived_thread_stops_its_subscription(fake, store, port, bridge):
+    sub, session = await subscribed(fake, store, bridge)
+
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+
+    assert store.get_thread(THREAD_ID).status == "archived"
+    await sub.wait_closed()
+    await asyncio.sleep(0.02)
+    assert subscribe_count(fake, session) == 1  # not opened again
+
+
+async def test_replies_taken_before_the_archive_are_still_posted(fake, store, port, bridge):
+    sub, session = await subscribed(fake, store, bridge)
+    port.hold_posts()
+    await sub.push(reply_event(session, "a-1", "一つ目"))
+    await sub.push(reply_event(session, "a-2", "二つ目"))
+    await wait_until(lambda: store.get_outbound("a-2") is not None)
+
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    await sub.wait_closed()
+    port.release_posts()
+
+    posts = await port.wait_posts(2)
+    assert [p.content for p in posts] == ["一つ目", "二つ目"]
+    await wait_until(lambda: outbound_state(store, "a-2") == "posted")
+
+
+async def test_an_unarchived_thread_is_subscribed_again(fake, store, port, bridge):
+    sub, session = await subscribed(fake, store, bridge)
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    await sub.wait_closed()
+
+    bridge.handle_thread_update(THREAD_ID, closed=False)
+
+    assert store.get_thread(THREAD_ID).status == "active"
+    sub = await fake.wait_subscribed(session)
+    await sub.push(reply_event(session, "a-1", "戻った後の返答"))
+    assert [p.content for p in await port.wait_posts(1)] == ["戻った後の返答"]
+
+
+async def test_archiving_and_unarchiving_at_once_leaves_one_live_subscription(
+    fake, store, port, bridge
+):
+    sub, session = await subscribed(fake, store, bridge)
+
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    bridge.handle_thread_update(THREAD_ID, closed=False)  # before the first one closed
+
+    await sub.wait_closed()
+    sub = await fake.wait_subscribed(session)
+    await asyncio.sleep(0.02)
+    assert len(fake.subscriptions(session)) == 1
+
+
+async def test_unarchiving_a_thread_the_muse_never_got_does_not_subscribe(
+    fake, store, port, bridge
+):
+    seed_thread(store)
+    store.set_thread_status(THREAD_ID, "archived")
+
+    bridge.handle_thread_update(THREAD_ID, closed=False)
+
+    assert store.get_thread(THREAD_ID).status == "active"
+    await asyncio.sleep(0.02)
+    assert subscribe_count(fake) == 0
+
+
+async def test_updates_of_threads_never_bridged_are_ignored(fake, store, port, bridge):
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    bridge.handle_thread_update(THREAD_ID, closed=False)
+    bridge.handle_thread_delete(THREAD_ID)
+
+    assert store.get_thread(THREAD_ID) is None
+
+
+async def test_a_post_in_an_archived_thread_subscribes_again(fake, store, port, bridge):
+    # Discord unarchives a thread when someone posts in it.
+    sub, session = await subscribed(fake, store, bridge)
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    await sub.wait_closed()
+
+    bridge.handle_message(forum_message(content="また来ました"))
+
+    sub = await fake.wait_subscribed(session)
+    await sub.push(reply_event(session, "a-1", "おかえりなさい"))
+    assert [p.content for p in await port.wait_posts(1)] == ["おかえりなさい"]
+
+
+async def test_a_send_that_finishes_after_the_archive_does_not_subscribe(fake, store, port, bridge):
+    fake.script_send(Reply(ack("m-1").body, delay=0.05))
+    msg = forum_message()
+    bridge.handle_message(msg)
+    await fake.wait_sent(1)
+
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+
+    await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+    await asyncio.sleep(0.02)
+    assert subscribe_count(fake) == 0
+
+
+async def test_an_unarchive_before_startup_waits_for_it(fake, store, port):
+    # Subscribing before startup would take replies startup is about to post again.
+    session = seed_thread(store)
+    store.accept_inbound(5991, THREAD_ID)
+    store.mark_inbound_sending(5991)
+    store.mark_inbound_sent(5991, "m")
+    store.set_thread_status(THREAD_ID, "archived")
+    fake.known_sessions.add(session)
+    bridge = make_bridge(fake, store, port)
+
+    bridge.handle_thread_update(THREAD_ID, closed=False)
+    await asyncio.sleep(0.02)
+    assert subscribe_count(fake) == 0
+    await bridge.start()
+    try:
+        await fake.wait_subscribed(session)
+        await asyncio.sleep(0.02)
+        assert subscribe_count(fake) == 1
+    finally:
+        await bridge.stop()
+
+
+async def test_a_deleted_thread_stops_and_fails_its_replies_without_posting(
+    fake, store, port, bridge
+):
+    sub, session = await subscribed(fake, store, bridge)
+    port.hold_posts()
+    await sub.push(reply_event(session, "a-1", "一つ目"))
+    await port.wait_posting(1)
+    await sub.push(reply_event(session, "a-2", "二つ目"))
+    await wait_until(lambda: store.get_outbound("a-2") is not None)
+
+    bridge.handle_thread_delete(THREAD_ID)
+    # The post in flight fails in a way that would be retried; the thread is gone, so not.
+    port.script_post(DiscordError("503", permanent=False))
+    port.release_posts()
+
+    await wait_until(lambda: outbound_state(store, "a-2") == "failed")
+    assert outbound_state(store, "a-1") == "failed"
+    assert len(port.nonces) == 1  # a-1 once; a-2 never
+    assert store.get_thread(THREAD_ID).status == "archived"
+    await sub.wait_closed()
+
+
+# --- idle subscriptions (issue #18) -------------------------------------------------------
+
+IDLE = timedelta(hours=1)
+
+
+class Clock:
+    """The store's clock, moved by hand: activity times come from it."""
+
+    def __init__(self) -> None:
+        self.current = datetime(2026, 12, 15, 1, 2, 3, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        return self.current
+
+    def advance(self, **kwargs: float) -> None:
+        self.current += timedelta(**kwargs)
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def clocked_store(db_path: Path, clock: Clock) -> Iterator[Store]:
+    with Store(db_path, now=clock) as s:
+        yield s
+
+
+@pytest.fixture
+async def idle_bridge(fake, clocked_store, port) -> AsyncIterator[Bridge]:
+    b = make_bridge(fake, clocked_store, port, subscription_idle=IDLE)
+    await b.start()
+    yield b
+    await b.stop()
+
+
+def sent_thread(store: Store, thread_id: int, message_id: int) -> str:
+    """A thread whose side chat got a message; its session."""
+    session = seed_thread(store, thread_id)
+    store.accept_inbound(message_id, thread_id)
+    store.mark_inbound_sending(message_id)
+    store.mark_inbound_sent(message_id, "m")
+    return session
+
+
+async def test_a_subscription_idle_for_too_long_is_closed_and_a_post_opens_it_again(
+    fake, clocked_store, port, clock, idle_bridge, caplog
+):
+    caplog.set_level(logging.INFO)
+    store = clocked_store
+    sub, session = await subscribed(fake, store, idle_bridge)
+    clock.advance(minutes=59)
+    await asyncio.sleep(0.02)  # several checks
+    assert sub.open
+
+    clock.advance(minutes=2)
+
+    await sub.wait_closed()
+    closing = logged(caplog, "closing the muse subscription")
+    assert [(r.session_id, r.reason) for r in closing] == [(session, "idle")]
+    idle_bridge.handle_message(forum_message(content="久しぶりです"))
+    sub = await fake.wait_subscribed(session)
+    await sub.push(reply_event(session, "a-1", "お久しぶりです"))
+    assert [p.content for p in await port.wait_posts(1)] == ["お久しぶりです"]
+
+
+async def test_replies_from_the_muse_keep_a_subscription_open(
+    fake, clocked_store, port, clock, idle_bridge
+):
+    store = clocked_store
+    sub, session = await subscribed(fake, store, idle_bridge)
+    clock.advance(minutes=50)
+    await sub.push(reply_event(session, "a-1", "返答"))
+    await port.wait_posts(1)
+
+    clock.advance(minutes=50)  # 100 minutes after the post, 50 after the reply
+    await asyncio.sleep(0.02)
+    assert sub.open
+
+    clock.advance(minutes=11)
+    await sub.wait_closed()
+
+
+async def test_startup_does_not_subscribe_to_idle_side_chats(fake, clocked_store, port, clock):
+    store = clocked_store
+    old = sent_thread(store, THREAD_ID, 5991)
+    clock.advance(minutes=90)
+    recent = sent_thread(store, OTHER_THREAD_ID, 5992)
+    fake.known_sessions.update({old, recent})
+    bridge = make_bridge(fake, store, port, subscription_idle=IDLE)
+
+    await bridge.start()
+    try:
+        await fake.wait_subscribed(recent)
+        await asyncio.sleep(0.02)
+        assert subscribe_count(fake, old) == 0
+    finally:
+        await bridge.stop()
+
+
+async def test_unarchiving_an_idle_thread_does_not_subscribe(
+    fake, clocked_store, port, clock, idle_bridge
+):
+    store = clocked_store
+    sub, session = await subscribed(fake, store, idle_bridge)
+    idle_bridge.handle_thread_update(THREAD_ID, closed=True)
+    await sub.wait_closed()
+    clock.advance(hours=2)
+
+    idle_bridge.handle_thread_update(THREAD_ID, closed=False)
+
+    await asyncio.sleep(0.02)
+    assert subscribe_count(fake, session) == 1
+
+
+async def test_without_an_idle_limit_subscriptions_stay_open(fake, clocked_store, port, clock):
+    store = clocked_store
+    bridge = make_bridge(fake, store, port)  # subscription_idle=None
+    await bridge.start()
+    try:
+        sub, _ = await subscribed(fake, store, bridge)
+        clock.advance(days=1000)
+        await asyncio.sleep(0.02)
+        assert sub.open
+    finally:
+        await bridge.stop()
+
+
+async def test_a_post_of_a_deleted_thread_still_queued_is_not_sent(fake, store, port, bridge):
+    fake.script_send(Reply(ack("m-1").body, delay=0.05))
+    first, second = forum_message(), forum_message()
+    bridge.handle_message(first)
+    bridge.handle_message(second)
+    await fake.wait_sent(1)
+
+    bridge.handle_thread_delete(THREAD_ID)
+
+    await wait_until(lambda: store.get_inbound(second.message_id).state == "failed")
+    assert store.get_inbound(first.message_id).state == "sent"  # it was on its way already
+    assert len(fake.sent) == 1
+    assert port.reactions == []  # there is nobody left to warn

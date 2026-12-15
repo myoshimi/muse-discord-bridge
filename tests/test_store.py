@@ -676,3 +676,92 @@ def test_subscribable_threads_need_a_message_that_may_have_reached_the_muse(stor
     store.set_thread_status(6, "archived")
     assert [m.thread_id for m in store.subscribable_threads()] == [5, 7]
     assert store.subscribable_threads()[0] == store.get_thread(5)
+
+
+def add_message(store: Store, thread_id: int, message_id: int, state: str) -> None:
+    """Record a Discord message of the thread and take it to ``state``."""
+    store.accept_inbound(message_id, thread_id)
+    if state == "pending":
+        return
+    if state == "failed":
+        store.mark_inbound_failed(message_id, "e")
+        return
+    store.mark_inbound_sending(message_id)
+    if state == "sent":
+        store.mark_inbound_sent(message_id, "m")
+    elif state == "unknown":
+        store.mark_inbound_unknown(message_id, "e")
+
+
+def test_is_subscribable_agrees_with_subscribable_threads(store):
+    add_thread(store, 1)
+    add_thread(store, 2)
+    add_message(store, 2, 1001, "unknown")
+
+    assert store.is_subscribable(1) is False
+    assert store.is_subscribable(2) is True
+    assert store.is_subscribable(3) is False  # not mapped
+    store.set_thread_status(2, "archived")
+    assert store.is_subscribable(2) is False
+
+
+def test_has_sent_inbound_needs_an_acknowledged_message(store):
+    # An acknowledged send proves the side chat exists; an unknown one does not.
+    add_thread(store, 1)
+    add_message(store, 1, 1001, "unknown")
+    add_message(store, 1, 1002, "failed")
+    assert store.has_sent_inbound(1) is False
+
+    add_message(store, 1, 1003, "sent")
+    assert store.has_sent_inbound(1) is True
+    assert store.has_sent_inbound(2) is False
+
+
+def test_idle_threads_are_not_subscribable(store, clock):
+    # Activity is the latest change to a post or a reply of the thread.
+    for thread_id in (1, 2, 3):
+        add_thread(store, thread_id)
+        add_message(store, thread_id, 1000 + thread_id, "sent")
+    clock.advance(3600)
+    add_message(store, 2, 2002, "pending")  # a newer post
+    store.accept_outbound("a-3", store.get_thread(3).session_id, "返答")  # a newer reply
+    clock.advance(1800)
+    idle = timedelta(hours=1)
+
+    assert [m.thread_id for m in store.subscribable_threads(idle_after=idle)] == [2, 3]
+    assert [m.thread_id for m in store.subscribable_threads()] == [1, 2, 3]
+    assert store.is_subscribable(1, idle_after=idle) is False
+    assert store.is_subscribable(2, idle_after=idle) is True
+    assert store.is_subscribable(1) is True
+
+
+def test_a_thread_active_exactly_at_the_limit_is_not_idle(store, clock):
+    add_thread(store, 1)
+    add_message(store, 1, 1001, "sent")
+    clock.advance(3600)
+
+    assert store.is_subscribable(1, idle_after=timedelta(hours=1)) is True
+    clock.advance(0.001)
+    assert store.is_subscribable(1, idle_after=timedelta(hours=1)) is False
+
+
+def test_a_post_sent_long_after_it_was_taken_counts_from_the_send(store, clock):
+    # A post left pending while the bridge was down is sent at the next start; the
+    # subscription opened then must not be closed at once as idle.
+    add_thread(store, 1)
+    store.accept_inbound(1001, 1)
+    clock.advance(10 * 3600)
+    store.mark_inbound_sending(1001)
+    store.mark_inbound_sent(1001, "m")
+
+    assert store.is_subscribable(1, idle_after=timedelta(hours=1)) is True
+
+
+def test_a_reply_posted_long_after_it_came_counts_from_the_post(store, clock):
+    add_thread(store, 1)
+    add_message(store, 1, 1001, "sent")
+    store.accept_outbound("a-1", store.get_thread(1).session_id, "返答")
+    clock.advance(10 * 3600)
+    store.mark_outbound_posted("a-1")
+
+    assert store.is_subscribable(1, idle_after=timedelta(hours=1)) is True
