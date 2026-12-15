@@ -1703,3 +1703,24 @@ async def test_muse_working_again_after_a_reply_shows_typing(
     await sub.push(working_event(session))
 
     assert await port.wait_typings(1) == [THREAD_ID]
+
+
+async def test_a_correction_of_an_earlier_reply_does_not_stop_typing(
+    fake, store, port, typing_clock, typing_bridge, caplog
+):
+    # Only a new final reply ends Muse's turn; a fixed row of an old one says nothing about
+    # the work Muse is doing now.
+    caplog.set_level(logging.DEBUG, logger="muse_discord_bridge")
+    bridge, indicator = typing_bridge
+    sub, session = await subscribed(fake, store, bridge)
+    await sub.push(reply_event(session, "a-1", "最初"))
+    await wait_until(lambda: outbound_state(store, "a-1") == "posted")
+    await sub.push(working_event(session))
+    await port.wait_typings(1)
+
+    await sub.push(reply_event(session, "a-1", "直した"))
+    await wait_until(
+        lambda: any(r.getMessage() == "not editing a corrected reply" for r in caplog.records)
+    )
+
+    assert indicator.active == {session}

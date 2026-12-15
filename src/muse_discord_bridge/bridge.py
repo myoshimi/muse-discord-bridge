@@ -585,7 +585,9 @@ class Bridge:
                         self._record(session_id, event)
                         self._typing.observe(thread_id, session_id, event)
                         for reply in assembler.feed(event):
-                            self._typing.replied(session_id)
+                            if isinstance(reply, AssistantReply):
+                                # A new reply ends the turn; a correction of an old one does not.
+                                self._typing.replied(session_id)
                             self._accept_reply(thread_id, reply)
             except MuseError as exc:
                 reason = str(exc)
