@@ -66,7 +66,7 @@ def raw(db_path) -> Iterator[sqlite3.Connection]:
 def test_new_database_is_at_current_schema_version(store, db_path):
     store.close()
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
 
 
 def test_new_database_uses_wal(store, db_path):
@@ -219,7 +219,7 @@ def test_a_version_2_database_gets_the_indexes_keeping_its_rows(db_path, clock):
     with Store(db_path, now=clock) as s:
         assert s.has_sent_inbound(1)
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
     assert any(name == "inbound_messages_thread_updated" for _, name, _ in _schema(db_path))
 
 
@@ -840,7 +840,7 @@ def test_a_version_3_database_gets_the_unread_table_keeping_its_rows(db_path, cl
         assert s.backfill_cursors(timedelta(hours=1)) == {1: 9}
         s.record_backfill_unread({1: 5})
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
 
 
 def test_a_version_3_database_has_the_same_schema_as_a_new_one(tmp_path, clock):
@@ -1001,3 +1001,121 @@ def test_a_send_still_in_flight_blocks_however_old(store, clock):
     _inbound(store, 1, "sending")
     clock.advance(3600)
     assert store.has_unidentified_send(store.get_thread(100).session_id) is True
+
+
+# --- replies that may have been lost while the bridge was down (#64) -----------------------
+
+
+def test_a_version_4_database_gets_the_warning_table_keeping_its_rows(db_path, clock):
+    with raw(db_path) as conn:
+        for version in range(4):
+            for statement in _MIGRATIONS[version]:
+                conn.execute(statement)
+        conn.execute("PRAGMA user_version = 4")
+        conn.execute("INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x')")
+        conn.execute(
+            "INSERT INTO inbound_messages VALUES (9, 1, 'sent', 1, 'm', NULL, ?, ?)",
+            (Store._format(clock()), Store._format(clock())),
+        )
+    with Store(db_path, now=clock) as s:
+        assert [r.message_id for r in s.claim_missing_replies(within=timedelta(hours=1))] == [9]
+    with raw(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+
+
+def test_a_version_4_database_has_the_same_schema_as_a_new_one(tmp_path, clock):
+    fresh = tmp_path / "fresh.db"
+    Store(fresh, now=clock).close()
+    old = tmp_path / "old.db"
+    with raw(old) as conn:
+        for version in range(4):
+            for statement in _MIGRATIONS[version]:
+                conn.execute(statement)
+        conn.execute("PRAGMA user_version = 4")
+    Store(old, now=clock).close()
+    assert _schema(old) == _schema(fresh)
+
+
+DAY = timedelta(hours=24)
+
+
+def claimed(store: Store) -> list[int]:
+    return [record.message_id for record in store.claim_missing_replies(within=DAY)]
+
+
+def test_the_newest_sent_post_with_no_reply_since_is_claimed_once(store, clock):
+    _inbound(store, 1, "sent", "muse-1")
+    clock.advance()
+    _inbound(store, 2, "sent", "muse-2")
+
+    assert claimed(store) == [2]  # only the newest of the thread
+    assert claimed(store) == []  # recorded: a restart does not warn again
+
+
+def test_a_reply_recorded_after_the_send_means_nothing_was_lost(store, clock):
+    _inbound(store, 1, "sent", "muse-1")
+    session = store.get_thread(100).session_id
+    store.accept_outbound("assistant-msg-1", session, "返答")
+
+    assert claimed(store) == []
+
+
+def test_a_reply_recorded_before_the_send_does_not_count(store, clock):
+    session = add_thread(store).session_id
+    store.accept_outbound("assistant-msg-0", session, "前の返答")
+    clock.advance()
+    _inbound(store, 1, "sent", "muse-1")
+
+    assert claimed(store) == [1]
+
+
+def test_a_message_typed_in_the_muse_app_is_not_a_reply(store, clock):
+    _inbound(store, 1, "sent", "muse-1")
+    session = store.get_thread(100).session_id
+    clock.advance()
+    store.accept_outbound("user:muse-9", session, "> アプリから")
+
+    assert claimed(store) == [1]
+
+
+@pytest.mark.parametrize("state", ["pending", "sending", "failed", "unknown"])
+def test_only_a_sent_post_is_claimed(store, state):
+    # unknown and failed posts got their warning when they became so.
+    add_thread(store)
+    add_message(store, 100, 1, state)
+
+    assert claimed(store) == []
+
+
+def test_an_older_sent_post_is_claimed_when_newer_ones_were_not_sent(store, clock):
+    _inbound(store, 1, "sent", "muse-1")
+    clock.advance()
+    add_message(store, 100, 2, "failed")
+
+    assert claimed(store) == [1]
+
+
+def test_a_post_sent_longer_ago_than_the_window_is_not_claimed(store, clock):
+    _inbound(store, 1, "sent", "muse-1")
+    clock.advance(24 * 3600 + 1)
+
+    assert claimed(store) == []
+
+
+def test_a_post_of_an_archived_thread_is_not_claimed(store):
+    _inbound(store, 1, "sent", "muse-1")
+    store.set_thread_status(100, "archived")
+
+    assert claimed(store) == []
+
+
+def test_each_thread_is_claimed_on_its_own(store, clock):
+    add_thread(store, 100)
+    add_thread(store, 200)
+    for message_id, thread_id in ((1, 100), (2, 200), (3, 100)):
+        store.accept_inbound(message_id, thread_id)
+        store.mark_inbound_sending(message_id)
+        store.mark_inbound_sent(message_id, f"muse-{message_id}")
+        clock.advance()
+
+    assert claimed(store) == [2, 3]

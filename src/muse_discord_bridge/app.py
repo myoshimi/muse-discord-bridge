@@ -109,6 +109,7 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         ),
         edit_corrections=settings.edit_corrections,
         relay_muse_user_messages=settings.relay_muse_user_messages,
+        timing=Timing(reply_wait_on_stop_s=settings.stop_reply_wait_s),
     )
     # The cursors are read now, before Discord starts delivering posts (issue #13). A thread
     # an earlier run left unread keeps its old cursor (#48).

@@ -66,10 +66,14 @@ services:
     # restarting, check the exit status and the log (README.md), fix the env
     # file, then `docker compose up -d` (or `docker compose stop` meanwhile).
     restart: on-failure
-    # On SIGTERM the bot waits up to 10 s for the message in flight, then
-    # closes Discord and the database. Give it room before SIGKILL, which
-    # leaves a message in flight as "unknown".
-    stop_grace_period: 30s
+    # On SIGTERM the bot first waits up to BRIDGE_STOP_REPLY_WAIT_S (60 s by
+    # default) for the Muse replies still expected: musegadget never replays a
+    # reply written while the bot is down, so one cut off here is lost. Then it
+    # waits up to 10 s for the send or post in flight, and closes Discord and
+    # the database. 90 s covers 60 + 10 with room to spare; SIGKILL before that
+    # loses those replies and leaves a send in flight as "unknown". Raise this
+    # along with BRIDGE_STOP_REPLY_WAIT_S.
+    stop_grace_period: 90s
 
     # The bot writes one JSON object per line to stdout. json-file keeps them
     # for `docker compose logs`; rotate so they don't fill the disk.

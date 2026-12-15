@@ -45,6 +45,7 @@ from muse_discord_bridge.muse.events import (
     comparable_text,
 )
 from muse_discord_bridge.store import (
+    USER_MESSAGE_KEY_PREFIX,
     InboundRecord,
     OutboundRecord,
     ThreadMapping,
@@ -142,8 +143,8 @@ class MusePort(Protocol):
     ) -> AbstractAsyncContextManager[AsyncIterator[dict[str, Any]]]:
         """Follow the side chat: ``async with`` it, then ``async for`` each chat event.
 
-        Entering and iterating raise :class:`MuseSubscriptionError`; opening may replay
-        earlier events."""
+        Entering and iterating raise :class:`MuseSubscriptionError`. Opening replays no
+        earlier reply or message, only a snapshot of the chat's state (#64)."""
 
 
 class StorePort(Protocol):
@@ -171,6 +172,7 @@ class StorePort(Protocol):
     def mark_inbound_failed(self, message_id: int, error: str) -> None: ...
     def mark_inbound_unknown(self, message_id: int, error: str) -> None: ...
     def recover_interrupted(self) -> list[InboundRecord]: ...
+    def claim_missing_replies(self, *, within: timedelta) -> list[InboundRecord]: ...
     def pending_inbound(self) -> list[InboundRecord]: ...
     def accept_outbound(
         self, muse_message_id: str, session_id: str, body: str
@@ -217,6 +219,10 @@ class Timing:
     subscribe_give_up_min_s: float = 600.0
     post_max_attempts: int = 5
     shutdown_grace_s: float = 10.0
+    # On stop, how long to wait for the replies still expected before closing the
+    # subscriptions (#64): the service never replays a reply written while none is open.
+    # 0: do not wait.
+    reply_wait_on_stop_s: float = 60.0
     # How often to look for subscriptions that went idle (see Bridge's subscription_idle).
     idle_check_s: float = 600.0
 
@@ -227,8 +233,9 @@ SENT_TEXTS_KEPT = 64
 USER_MESSAGE_USERNAME = "Muse アプリ"
 """Who a message typed in the Muse app is posted as through a webhook: not the Muse."""
 
-USER_MESSAGE_KEY_PREFIX = "user:"
-"""Prefix of the ``outbound_messages`` key of a message typed in the Muse app (#17)."""
+MISSING_REPLY_WINDOW = timedelta(hours=24)
+"""Startup marks a post whose reply may have been lost while the bridge was down only if it
+was acknowledged within this (#64): an older one has had its answer, or none, long ago."""
 
 
 def chunk_nonce(muse_message_id: str, index: int) -> str:
@@ -239,10 +246,18 @@ def chunk_nonce(muse_message_id: str, index: int) -> str:
 class _SerialQueues:
     """One worker task per key; each runs its key's jobs in order, then exits when idle."""
 
-    def __init__(self, stopping: asyncio.Event) -> None:
+    def __init__(
+        self, stopping: asyncio.Event, *, on_exit: Callable[[], None] | None = None
+    ) -> None:
         self._stopping = stopping  # once set, workers finish their current job and exit
+        self._on_exit = on_exit  # called as each worker ends
         self._jobs: dict[Hashable, deque[Callable[[], Awaitable[None]]]] = {}
         self.tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def busy(self) -> bool:
+        """Whether some worker has a job left; false already in the last worker's ``on_exit``."""
+        return bool(self._jobs)
 
     def submit(self, key: Hashable, job: Callable[[], Awaitable[None]]) -> None:
         jobs = self._jobs.get(key)
@@ -265,6 +280,8 @@ class _SerialQueues:
             # No await between the last check of ``jobs`` and this: a job submitted from
             # now on starts a new worker.
             del self._jobs[key]
+            if self._on_exit is not None:
+                self._on_exit()
 
 
 class Bridge:
@@ -303,9 +320,18 @@ class Bridge:
         self._unidentified_noted: set[str] = set()  # sessions already told about at INFO
         self._sent_texts: dict[str, deque[str]] = {}
         self._idle_watch: asyncio.Task[None] | None = None
+        # Set first by stop(): no new posts, no new sends; replies are still taken and posted
+        # while it waits for those still expected. _stopping follows once the wait is over.
+        self._draining = False
+        # Side chats sent to in this process whose reply has not come yet (#64), and the sends
+        # running now (their reply is expected too once they go through).
+        self._awaiting: set[str] = set()
+        self._sends_in_flight = 0
+        self._awaiting_changed = asyncio.Event()
         self._stopping = asyncio.Event()
         self._inbound = _SerialQueues(self._stopping)
-        self._outbound = _SerialQueues(self._stopping)
+        # Stop's wait for replies also waits for the posting of those taken (#64).
+        self._outbound = _SerialQueues(self._stopping, on_exit=self._awaiting_changed.set)
         self._subscriptions: dict[str, asyncio.Task[None]] = {}
         self._ever_subscribed: set[str] = set()  # sessions whose subscription opened once
         self._closing: set[asyncio.Task[None]] = set()  # cancelled, not finished yet
@@ -324,7 +350,7 @@ class Bridge:
 
         Call it once Discord is ready: re-reading posts and posting replies need it.
         """
-        if self._started or self._stopping.is_set():
+        if self._started or self._draining:
             return
         self._started = True
         recovered = self._store.recover_interrupted()
@@ -335,6 +361,20 @@ class Bridge:
                     "thread_id": record.thread_id,
                     "message_id": record.message_id,
                     "state": "unknown",
+                },
+            )
+            self._inbound.submit(
+                record.thread_id, partial(self._warn, record.thread_id, record.message_id)
+            )
+        # Before any subscription opens: a reply taken from now on is not one the last run lost.
+        missing = self._store.claim_missing_replies(within=MISSING_REPLY_WINDOW)
+        for record in missing:
+            log.warning(
+                "a reply may have been lost while the bridge was down",
+                extra={
+                    "thread_id": record.thread_id,
+                    "message_id": record.message_id,
+                    "muse_message_id": record.muse_message_id,
                 },
             )
             self._inbound.submit(
@@ -365,6 +405,7 @@ class Bridge:
             "bridge started",
             extra={
                 "interrupted": len(recovered),
+                "missing_replies": len(missing),
                 "pending_inbound": len(pending),
                 "subscriptions": len(subscribable),
                 "pending_outbound": len(outbound),
@@ -372,12 +413,20 @@ class Bridge:
         )
 
     async def stop(self) -> None:
-        """Stop taking posts, close the subscriptions, and let sends and posts in flight
-        finish within ``shutdown_grace_s`` before cancelling them.
+        """Stop taking posts, wait for the replies still expected, close the subscriptions,
+        and let sends and posts in flight finish within ``shutdown_grace_s`` before
+        cancelling them.
+
+        The service never replays a reply written while no subscription is open (#64), so
+        while some side chat sent to in this process has not replied yet (or a send is
+        running), the subscriptions stay open for up to ``reply_wait_on_stop_s``. Replies
+        taken meanwhile are posted; no new post is taken or sent.
 
         Queued work stays ``pending`` in the store and is picked up by the next start. A send
         cancelled mid-flight stays ``sending``; the next start turns it into ``unknown``.
         """
+        self._draining = True
+        await self._wait_for_replies()
         self._stopping.set()
         subscriptions = [*self._subscriptions.values(), *self._closing]
         if self._idle_watch is not None:
@@ -402,6 +451,42 @@ class Bridge:
             self._record_file = None
         log.info("bridge stopped")
 
+    async def _wait_for_replies(self) -> None:
+        """Wait until no reply is expected, no send runs and the replies taken are posted, for
+        ``reply_wait_on_stop_s`` at most."""
+        wait_s = self._timing.reply_wait_on_stop_s
+        if wait_s <= 0 or not (self._awaiting or self._sends_in_flight):
+            return
+        log.info(
+            "waiting for muse replies before stopping",
+            extra={
+                "sessions": len(self._awaiting),
+                "sends": self._sends_in_flight,
+                "timeout_s": wait_s,
+            },
+        )
+        try:
+            async with asyncio.timeout(wait_s):
+                while self._awaiting or self._sends_in_flight or self._outbound.busy:
+                    # Nothing changes between the check and the clear: no await in between.
+                    self._awaiting_changed.clear()
+                    await self._awaiting_changed.wait()
+        except TimeoutError:
+            # They are lost: the next start marks their posts with the warning reaction.
+            log.warning(
+                "stopping without the muse replies still expected",
+                extra={"sessions": len(self._awaiting), "sends": self._sends_in_flight},
+            )
+
+    def _expect_reply(self, session_id: str) -> None:
+        self._awaiting.add(session_id)
+        self._awaiting_changed.set()
+
+    def _no_reply_expected(self, session_id: str) -> None:
+        """The side chat replied, or its reply can no longer be taken (no subscription)."""
+        self._awaiting.discard(session_id)
+        self._awaiting_changed.set()
+
     # --- Discord -> Muse ------------------------------------------------------------------
 
     def handle_message(self, msg: ForumMessage) -> bool:
@@ -410,7 +495,7 @@ class Bridge:
 
         Before :meth:`start` the post is only recorded; start sends it in turn.
         """
-        if self._stopping.is_set():
+        if self._draining:
             return False
         mapping = self._store.ensure_thread(
             thread_id=msg.thread_id,
@@ -481,10 +566,6 @@ class Bridge:
         # Downloaded now, as attachment URLs expire; before "sending", so that a download
         # cut short by a stop leaves the row pending. A failed download sends text only.
         image = await load_image(msg, self._discord.read_attachment)
-        if self._stopping.is_set():
-            # A send begun now could be cut off by the stop and taken for "unknown";
-            # the row is pending, and the next start reads the post again and sends it.
-            return
         fields = {
             "thread_id": msg.thread_id,
             "message_id": msg.message_id,
@@ -503,12 +584,17 @@ class Bridge:
                     extra={**fields, "state": "failed"},
                 )
                 return
+            if self._draining:
+                # Stopping: a send begun now could be cut off and taken for "unknown", and its
+                # reply would come after the subscriptions close. The row is pending (as is a
+                # retry's), and the next start reads the post again and sends it.
+                return
             attempt = self._store.mark_inbound_sending(msg.message_id)
             # From here until the outcome is recorded the row says "sending". Anything other
             # than a MuseError (a bug, or cancellation at shutdown) leaves it there, and the
             # next start turns it into "unknown": the send may have gone out.
             try:
-                ack = await self._muse.send(text, mapping.session_id, image=image)
+                ack = await self._send(text, mapping.session_id, image)
             except MuseNotSent as exc:
                 if attempt >= self._send_max_attempts:
                     self._store.mark_inbound_failed(msg.message_id, str(exc))
@@ -552,7 +638,8 @@ class Bridge:
                 )
                 # The side chat may exist now, so follow it like a sent one.
                 self._typing.expect(mapping.session_id)
-                self._ensure_subscription(msg.thread_id)
+                if self._ensure_subscription(msg.thread_id):
+                    self._expect_reply(mapping.session_id)
                 await self._warn(msg.thread_id, msg.message_id)
                 return
             self._store.mark_inbound_sent(msg.message_id, ack.message_id)
@@ -566,8 +653,19 @@ class Bridge:
                 },
             )
             self._typing.expect(mapping.session_id)
-            self._ensure_subscription(msg.thread_id)
+            if self._ensure_subscription(msg.thread_id):
+                self._expect_reply(mapping.session_id)
             return
+
+    async def _send(self, text: str, session_id: str, image: ImagePayload | None) -> SendAck:
+        """``muse.send``, counted in ``_sends_in_flight`` while it runs (stop waits for it)."""
+        self._sends_in_flight += 1
+        try:
+            return await self._muse.send(text, session_id, image=image)
+        finally:
+            self._sends_in_flight -= 1
+            # Wakes the stop's wait; by then the caller has recorded whether a reply is due.
+            self._awaiting_changed.set()
 
     async def _warn(self, thread_id: int, message_id: int) -> None:
         """Mark the original post with ⚠️ so its author sees it did not go (best effort)."""
@@ -635,23 +733,28 @@ class Bridge:
 
     # --- Muse -> Discord ------------------------------------------------------------------
 
-    def _ensure_subscription(self, thread_id: int) -> None:
-        """Follow the thread's side chat unless it is followed already or not ``active``."""
+    def _ensure_subscription(self, thread_id: int) -> bool:
+        """Follow the thread's side chat unless it is followed already or not ``active``.
+
+        Whether it is followed now (False: stopping, or the thread is closed or unknown)."""
         if self._stopping.is_set():
-            return
+            return False
         mapping = self._store.get_thread(thread_id)
         if mapping is None or mapping.status != "active":
-            return
+            return False
         task = self._subscriptions.get(mapping.session_id)
         if task is not None and not task.done():
-            return
+            return True
         self._subscriptions[mapping.session_id] = asyncio.create_task(
             self._follow(mapping.thread_id, mapping.session_id)
         )
+        return True
 
     def _close_subscription(self, session_id: str, reason: str) -> None:
         """Cancel the side chat's subscription. Replies it took are posted all the same."""
         task = self._subscriptions.pop(session_id, None)
+        # No reply can be taken from it any more: stop does not wait for one.
+        self._no_reply_expected(session_id)
         if task is None or task.done():
             return
         task.cancel()
@@ -665,8 +768,9 @@ class Bridge:
     async def _close_idle_subscriptions(self) -> None:
         """Every ``idle_check_s``, close the subscriptions of threads idle for too long.
 
-        A reply the Muse sends on its own later into such a side chat is not relayed until
-        the next post in the thread opens the subscription again (its replay may bring it).
+        A reply the Muse sends on its own later into such a side chat is lost: the service
+        replays nothing when the next post opens the subscription again (#64). Hence off by
+        default.
         """
         while await self._pause(self._timing.idle_check_s):
             try:
@@ -691,7 +795,7 @@ class Bridge:
             try:
                 async with self._muse.subscribe(session_id) as events:
                     opened_at = loop.time()
-                    # Replies already relayed come again in a replay; the store drops them.
+                    # The store drops a reply relayed already, should one come again.
                     assembler = ReplyAssembler(
                         session_id, relay_user_messages=self._relay_user_messages
                     )
@@ -705,6 +809,7 @@ class Bridge:
                             if isinstance(reply, AssistantReply):
                                 # A new reply ends the turn; a correction of an old one does not.
                                 self._typing.replied(session_id)
+                                self._no_reply_expected(session_id)
                             self._accept_reply(thread_id, reply)
             except MuseError as exc:
                 reason = str(exc)
@@ -738,6 +843,7 @@ class Bridge:
                             "reason": reason,
                         },
                     )
+                    self._no_reply_expected(session_id)
                     return  # the next send to it starts it again
             else:
                 refusals = 0
@@ -807,7 +913,7 @@ class Bridge:
         its text is one sent lately, or some send to the chat has no known id (see
         :meth:`StorePort.has_unidentified_send`). A person's message is then queued like a
         reply, under the key ``user:<message id>`` of ``outbound_messages``, so the same
-        worker keeps the order and a replay of the subscription is dropped by the store.
+        worker keeps the order and a row that comes again is dropped by the store.
         """
         fields = {"session_id": message.session_id, "muse_message_id": message.message_id}
         if self._store.is_own_muse_message(message.session_id, message.message_id):

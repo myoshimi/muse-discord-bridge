@@ -87,11 +87,26 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         )
         """,
     ),
+    # 5: posts already marked at startup because their reply may have been lost while the
+    # bridge was down (#64), so that a later start does not mark them again.
+    (
+        """
+        CREATE TABLE missing_reply_warnings (
+            discord_message_id  INTEGER PRIMARY KEY
+                                REFERENCES inbound_messages(discord_message_id),
+            warned_at           TEXT    NOT NULL
+        )
+        """,
+    ),
 )
 
 SCHEMA_VERSION = len(_MIGRATIONS)
 
 THREAD_STATUSES = ("active", "archived")
+
+USER_MESSAGE_KEY_PREFIX = "user:"
+"""Prefix of the ``outbound_messages`` key of a message typed in the Muse app (#17): such a
+row is not a reply of the Muse."""
 
 # Errors are kept for diagnosis only; cap them so one huge traceback cannot bloat the database.
 MAX_ERROR_LENGTH = 500
@@ -441,6 +456,42 @@ class Store:
             "ORDER BY discord_message_id"
         )
         return [InboundRecord(*row) for row in rows]
+
+    def claim_missing_replies(self, *, within: timedelta) -> list[InboundRecord]:
+        """At startup, the posts whose reply may have been lost while the bridge was down (#64),
+        each returned only once (the claim is recorded); oldest first.
+
+        The service never replays past replies, so a reply written while no subscription was
+        open is gone. A post counts when it is the newest ``sent`` post of an ``active`` thread,
+        it was acknowledged within ``within``, and no reply of the Muse was recorded in its
+        side chat since (a message typed in the Muse app is not a reply). ``unknown`` and
+        ``failed`` posts are left out: they were marked when they became so.
+        """
+        cutoff = self._format(self._now() - within)
+        with self._transaction():
+            rows = self._conn.execute(
+                f"SELECT {_INBOUND_COLUMNS} FROM inbound_messages AS i "
+                "WHERE i.state = 'sent' AND i.updated_at >= ? "
+                "AND i.discord_message_id = (SELECT MAX(s.discord_message_id) "
+                "FROM inbound_messages AS s "
+                "WHERE s.discord_thread_id = i.discord_thread_id AND s.state = 'sent') "
+                "AND EXISTS (SELECT 1 FROM thread_map AS t "
+                "WHERE t.discord_thread_id = i.discord_thread_id AND t.status = 'active' "
+                "AND NOT EXISTS (SELECT 1 FROM outbound_messages AS o "
+                "WHERE o.muse_session_id = t.muse_session_id AND o.created_at >= i.updated_at "
+                "AND substr(o.muse_message_id, 1, ?) != ?)) "
+                "AND NOT EXISTS (SELECT 1 FROM missing_reply_warnings AS w "
+                "WHERE w.discord_message_id = i.discord_message_id) "
+                "ORDER BY i.discord_message_id",
+                (cutoff, len(USER_MESSAGE_KEY_PREFIX), USER_MESSAGE_KEY_PREFIX),
+            ).fetchall()
+            records = [InboundRecord(*row) for row in rows]
+            now = self._timestamp()
+            self._conn.executemany(
+                "INSERT INTO missing_reply_warnings (discord_message_id, warned_at) VALUES (?, ?)",
+                [(record.message_id, now) for record in records],
+            )
+        return records
 
     def last_inbound_ids(self) -> dict[int, int]:
         """The newest recorded message of each thread, whatever its state: thread ID -> message
