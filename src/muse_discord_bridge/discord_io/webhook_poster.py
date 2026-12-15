@@ -15,7 +15,8 @@ with a ``webhook_id`` (design 10).
 Discord's webhook API takes no ``nonce``, so Discord cannot drop a retried post. Instead,
 when a post with a given nonce ended in an error, the next post with that nonce first reads
 the thread's recent messages and returns the one this webhook already posted with the same
-text, if any. That covers a retry by the bridge in this run. Not covered: a post retried
+text, if any (not one this port already returned, and the name only when the post used a
+name of its own). That covers a retry by the bridge in this run. Not covered: a post retried
 after a restart, and discord.py's own retries inside one ``send`` (up to 5 tries on 5xx,
 and on a reset connection on macOS and Windows), either of which can post a reply twice.
 
@@ -26,6 +27,7 @@ reply text.
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -55,6 +57,12 @@ FORUM_HINT = "check DISCORD_FORUM_CHANNEL_ID and that the bot can view that chan
 HISTORY_LIMIT = 15
 CLOCK_SKEW = timedelta(seconds=2)
 FORGET_FAILED_AFTER = timedelta(hours=1)
+# Finding or making the webhook gets this long; a hanging REST call would otherwise hold
+# up start-up until aiohttp's own timeout (300 s). A timeout is a passing failure.
+WEBHOOK_TIMEOUT_S = 15.0
+# How many of the message IDs this port returned it remembers, so that a retry does not take
+# an earlier reply with the same text for the lost one.
+RECENT_IDS = 64
 
 # The parts of DiscordPort that are the same through the bot whether or not replies go
 # through a webhook. Anything else is written here (a test checks every Protocol member).
@@ -136,6 +144,7 @@ class WebhookPort:
         self._wall_clock = wall_clock
         # nonce -> when its first post began, for posts that ended in an error
         self._failed: dict[str, datetime] = {}
+        self._recent_ids: collections.deque[int] = collections.deque(maxlen=RECENT_IDS)
 
     async def prepare(self) -> None:
         """Find or make the webhook and ask for the Muse's name, before the first reply.
@@ -169,16 +178,24 @@ class WebhookPort:
     ) -> int:
         """Post as ``username`` when given (the Muse's name otherwise)."""
         hook, muse_username = await self._webhook_and_username()
+        own_name = bool(username)
         username = webhook_username(username) if username else muse_username
         if isinstance(hook, BaseException):
             raise hook
         first_try = self._failed.get(nonce)
         if first_try is not None:
             posted = await self._already_posted(
-                hook, thread_id, content, since=first_try, username=username
+                hook,
+                thread_id,
+                content,
+                since=first_try,
+                # Only a post under a name of its own is told apart by it: the Muse's name
+                # is asked again every hour and may differ between the tries.
+                username=username if own_name else None,
             )
             if posted is not None:
                 del self._failed[nonce]
+                self._recent_ids.append(posted)
                 log.info(
                     "the reply was posted before; not posting it again",
                     extra={"thread_id": thread_id, "message_id": posted},
@@ -191,6 +208,7 @@ class WebhookPort:
             self._remember_failed(nonce, started)
             raise
         self._failed.pop(nonce, None)
+        self._recent_ids.append(message_id)
         return message_id
 
     async def edit_message(self, thread_id: int, message_id: int, content: str) -> bool:
@@ -267,10 +285,12 @@ class WebhookPort:
             del self._failed[old]  # the bridge gave up on those
 
     async def _already_posted(
-        self, hook: Any, thread_id: int, content: str, *, since: datetime, username: str
+        self, hook: Any, thread_id: int, content: str, *, since: datetime, username: str | None
     ) -> int | None:
         """The ID of a message ``hook`` posted to the thread with ``content`` since
-        ``since``, or None. A failed lookup is None too: a duplicate beats a lost reply."""
+        ``since``, or None. Messages this port already returned are not it. With a ``username``
+        the author's name must match too. A failed lookup is None too: a duplicate beats a
+        lost reply."""
         after = discord.Object(id=discord.utils.time_snowflake(since - CLOCK_SKEW))
         try:
             thread: Any = self._client.get_channel(thread_id)
@@ -280,8 +300,9 @@ class WebhookPort:
                 if (
                     message.webhook_id == hook.id
                     and message.content == content
+                    and message.id not in self._recent_ids
                     # A person's message and a reply with the same text are not each other's.
-                    and getattr(message.author, "name", username) == username
+                    and (username is None or getattr(message.author, "name", username) == username)
                 ):
                     return message.id
         except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
@@ -294,7 +315,13 @@ class WebhookPort:
     async def _webhook(self) -> Any:
         async with self._hook_lock:
             if self._hook is None:
-                self._hook = await self._find_or_make()
+                try:
+                    async with asyncio.timeout(WEBHOOK_TIMEOUT_S):
+                        self._hook = await self._find_or_make()
+                except TimeoutError as exc:
+                    raise DiscordError(
+                        "finding the reply webhook timed out", permanent=False
+                    ) from exc
             return self._hook
 
     async def _find_or_make(self) -> Any:
