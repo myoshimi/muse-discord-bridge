@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Protocol, TextIO
 
 from muse_discord_bridge.discord_io.formatting import format_for_muse, split_for_discord
+from muse_discord_bridge.discord_io.images import load_image
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import (
     MuseClient,
@@ -324,6 +325,9 @@ class Bridge:
         mapping = self._store.get_thread(msg.thread_id)
         assert mapping is not None
         text = format_for_muse(msg)
+        # Downloaded now, as attachment URLs expire; before "sending", so that a download
+        # cut short by a stop leaves the row pending. A failed download sends text only.
+        image = await load_image(msg, self._discord.read_attachment)
         fields = {
             "thread_id": msg.thread_id,
             "message_id": msg.message_id,
@@ -336,7 +340,7 @@ class Bridge:
             # than a MuseError (a bug, or cancellation at shutdown) leaves it there, and the
             # next start turns it into "unknown": the send may have gone out.
             try:
-                ack = await self._muse.send(text, mapping.session_id)
+                ack = await self._muse.send(text, mapping.session_id, image=image)
             except MuseNotSent as exc:
                 if attempt >= self._send_max_attempts:
                     self._store.mark_inbound_failed(msg.message_id, str(exc))
