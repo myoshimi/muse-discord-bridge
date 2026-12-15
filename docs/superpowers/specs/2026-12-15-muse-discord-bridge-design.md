@@ -313,20 +313,24 @@ Muse → Discord の本文は、Muse から読み直す手段がソケットに�
 2. `ForumMessage` に変換する: `thread_id`、`thread_title`、`message_id`、`author` (表示名と ID)、
    `content`、`attachments` (ファイル名・URL・MIME タイプ・サイズ)、`is_starter`
    (フォーラムの最初の投稿は `message.id == thread.id`)
-3. `inbound_messages` に `pending` で `INSERT OR IGNORE`。挿入できなければ処理済みなので終える
-4. スレッドごとの送信キューに積む。キューはスレッドごとに 1 つのワーカーが順に処理する
+3. 対応表を引き、無ければ UUID v4 で `session_id` を作って `thread_map` に入れる
+   (`Store.ensure_thread`)。スレッドのタイトルが変わっていれば更新する
+4. `inbound_messages` に `pending` で `INSERT OR IGNORE` (`Store.accept_inbound`)。
+   挿入できなければ処理済みなので終える。`inbound_messages` は `thread_map` を外部キーで参照するので、
+   対応表は必ず 3 で先に作る
+5. スレッドごとの送信キューに積む。キューはスレッドごとに 1 つのワーカーが順に処理する
    (スレッド内の順序を保ち、スレッド間は並行)
-5. ワーカーは対応表を引き、無ければ UUID v4 で `session_id` を作って `thread_map` に入れる
-6. `sending` にしてソケットへ送る。受理の確認が返れば `sent` にし、`muse_message_id` を残す
-7. そのサイドチャットの購読が無ければ、購読を始める (新しいサイドチャットは送信の後でないと購読できない)
+6. ワーカーは対応表から `session_id` を引く。対応表は作らない
+7. `sending` にしてソケットへ送る。受理の確認が返れば `sent` にし、`muse_message_id` を残す
+8. そのサイドチャットの購読が無ければ、購読を始める (新しいサイドチャットは送信の後でないと購読できない)
 
 `on_thread_create` は使わない。フォーラムの最初の投稿も `on_message` で届くので、
-対応表の作成は 5 で一か所にまとめる。
+対応表の作成は 3 で一か所にまとめる。
 
 ### 9.2 Muse → Discord
 
 1. 購読マネージャは、`status = 'active'` の対応ごとに購読を 1 本持つ。起動時に全件を開き、
-   9.1 の 7 で新しいものを足す
+   9.1 の 8 で新しいものを足す
 2. 購読が終わったら (サービスの再接続、ソケットのエラー)、指数バックオフ (1 秒から 60 秒、ゆらぎ付き) で張り直す
 3. 受けたイベントを `muse/events.py` に通し、**確定した返答** (`role` が無いか `assistant` で、
    `delta.message_done` か `message.assistant` を受けたもの) を取り出す。`message.user` は転送しない
