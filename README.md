@@ -10,9 +10,6 @@ Discord のフォーラムチャンネルのスレッドと、Meta のパーソ�
 
 設計は [`docs/superpowers/specs/2026-12-15-muse-discord-bridge-design.md`](docs/superpowers/specs/2026-12-15-muse-discord-bridge-design.md) にあります。
 
-> Bot 本体の組み立て (#10) はまだ終わっていません。下のセットアップ手順は、
-> 出来上がったときの動かし方として書いています。
-
 ## 必要なもの
 
 - systemd で動く Linux マシン。musegadget のペアリングに Bluetooth LE を使います。
@@ -146,8 +143,9 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
 - `BRIDGE_DB_PATH` はユニットが設定するので、env ファイルには書きません
 - サービスが書き込めるのは `/var/lib/muse-discord-bridge/` の下だけです。
   `BRIDGE_RECORD_EVENTS_PATH` を使うときはその下を指定します。会話の中身が入るので、調べ終えたら消します
-- `/opt/muse-discord-bridge/.env` があると、それも読まれます (同じ変数が両方にあれば env ファイルの値が勝ちます)。
-  常駐させるマシンには置きません
+- `.env` は、起動したときの作業ディレクトリとその上のディレクトリにあるものだけを読みます
+  (同じ変数が環境にもあれば、環境の値が勝ちます)。ユニットは `/var/lib/muse-discord-bridge` で
+  起動するので、clone の直下 (`/opt/muse-discord-bridge/.env`) にあっても読みません
 
 ## インストールと起動
 
@@ -335,21 +333,36 @@ sudo journalctl -u musegadget -f
 
 ### Message Content Intent を有効にしていない
 
-Bot が起動してすぐ `PrivilegedIntentsRequired` (Gateway の close code 4014) で止まるか、投稿の本文が
-空のまま届きます。Developer Portal の **Bot > Privileged Gateway Intents** で
-**Message Content Intent** を有効にし、`sudo systemctl restart muse-discord-bridge` で再起動します。
+Bot が起動してすぐ、ログに `discord refused the privileged intents` と出して終了コード 2 で止まります
+(Gateway の close code 4014)。このときユニットは再起動しません。Developer Portal の
+**Bot > Privileged Gateway Intents** で **Message Content Intent** を有効にし、
+`sudo systemctl restart muse-discord-bridge` で起動し直します。
 
 ### フォーラムに投稿しても反応しない
 
 - `DISCORD_FORUM_CHANNEL_ID` が、スレッドではなくフォーラムチャンネルの ID か
 - Bot がサーバにいて、そのフォーラムで「Discord Bot の作成」の 4 つの権限を持っているか
 - 試しの投稿を別の Bot や Webhook からしていないか。転送が往復しないよう、Bot と Webhook の投稿は転送しません
+- 投稿者が許可リスト (`BRIDGE_ALLOWED_USER_IDS`・`BRIDGE_ALLOWED_ROLE_IDS`) に入っているか。
+  入っていなければ、ログに `not relaying a post` と `author_not_allowed` が出ます
+
+### 投稿に ⚠️ が付いた
+
+その投稿は Muse へ届かなかったか、届いたかどうか分かりません。Bot は同じ投稿を自動では送り直さないので、
+必要なら投稿し直します。ログで、その投稿の `message_id` の行を見ると理由が分かります。
+
+- `state` が `failed`: 送れなかったことが確かです。再試行の上限を超えた (musegadget が Muse に
+  つながっていない、など) か、Muse が受け付けませんでした
+- `state` が `unknown`: 送った後に確認が返らず、届いたかどうか分かりません。二重に送らないよう、
+  送り直しません。Bot が送信の途中で止まった投稿も、次の起動でこうなります
 
 ### サービスが起動しない
 
 - 終了コード 2 で止まり、ログに `invalid configuration` と出る: 設定が足りないか、値がおかしいです。
   `problems` に項目が並びます。このときユニットは再起動しないので、env ファイルを直してから
   `sudo systemctl restart muse-discord-bridge` します
+- 終了コード 2 で止まり、ログに `discord login failed` と出る: Discord がトークンを受け付けませんでした。
+  Developer Portal でトークンを発行し直し、`DISCORD_BOT_TOKEN` を直してから起動し直します
 - `203/EXEC`: `/opt/muse-discord-bridge/.venv` が無いか、その Python がサービスから見えない場所にあります。
   `readlink -f /opt/muse-discord-bridge/.venv/bin/python` が `/opt` か `/usr` の下を指しているか確かめます。
   違えば `.venv` を消してから (`sudo rm -r /opt/muse-discord-bridge/.venv`)、`UV_PYTHON_INSTALL_DIR` を付けて
