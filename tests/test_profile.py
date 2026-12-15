@@ -234,6 +234,18 @@ async def test_a_change_discord_holds_back_is_given_up_with_a_warning(user, stor
     assert "rate limit" in warning.getMessage()
 
 
+async def test_a_timeout_inside_discord_is_not_called_a_rate_limit(user, store, json_logs):
+    # aiohttp's own time limits raise TimeoutError too, well within ours.
+    user.errors.append(TimeoutError())
+
+    await make_sync(user, store).run()
+
+    assert store.get_state(BOT_AVATAR_KEY) is None
+    [warning] = [r for r in json_logs.records if r.levelno == logging.WARNING]
+    assert "rate limit" not in warning.getMessage()
+    assert warning.error == "TimeoutError"
+
+
 async def test_no_user_yet_is_a_warning(store, json_logs):
     await make_sync(None, store).run()
 

@@ -777,12 +777,14 @@ Bot が止まっていた間の投稿の取り込み (#13) を足した (`discor
 
 Bot のアイコンと表示名の反映 (#65、`discord_io/profile.py` の `ProfileSync`) は、同じ最初の `on_ready` の
 はじめに裏のタスクとして始め、上の処理を待たせない。`BRIDGE_BOT_AVATAR` も
-`BRIDGE_BOT_NAME_FROM_MUSE` も無ければ始めない。停止では、ブリッジを止める前に取り消す。
+`BRIDGE_BOT_NAME_FROM_MUSE` も無ければ始めない。停止を始めた後の `on_ready` では始めない。
+停止では、ブリッジを止める前に取り消す。
 
 - 画像 (`BRIDGE_BOT_AVATAR`) は、ファイルのパスか `https://` の URL。musegadget のソケットは Muse の名前しか
   返さず、Muse のアイコンを取り寄せる手段が無いので、画像は利用者が用意する。マジックナンバーで
   PNG・JPEG・GIF・WebP を確かめ、10 MiB (Discord が受け付ける上限) までに限る。URL は自前の短命な
-  aiohttp のセッションで読む (discord.py のセッションは外から使えない)。30 秒で区切る
+  aiohttp のセッションで読む (discord.py のセッションは外から使えない)。30 秒で区切る。リダイレクトは
+  たどらない (`https://` から `http://` へ落ちると、画像を平文で読むことになる)
 - 画像の SHA-256 を、前回反映した値 (`bridge_state`、8 章) と比べ、違うときだけ `client.user.edit(avatar=...)` を
   呼ぶ。Discord はアバターの変更に厳しいレート制限をかけるので、起動のたびには呼ばない。値に Bot の
   ユーザー ID を含めるので、トークンを別の Bot に替えたときも反映する。Developer Portal で手で替えた

@@ -76,11 +76,16 @@ async def server() -> AsyncIterator[TestServer]:
     async def missing(request: web.Request) -> web.StreamResponse:
         return web.Response(status=404)
 
+    async def moved(request: web.Request) -> web.StreamResponse:
+        # A redirect may lead from https:// to http://: it is not followed at all.
+        raise web.HTTPFound("/bot.png?sig=secret-signature")
+
     app = web.Application()
     app.router.add_get("/bot.png", image)
     app.router.add_get("/big.png", big)
     app.router.add_get("/chunked.png", chunked)
     app.router.add_get("/missing.png", missing)
+    app.router.add_get("/moved.png", moved)
     async with TestServer(app) as test_server:
         yield test_server
 
@@ -115,3 +120,11 @@ async def test_a_stalled_download_times_out(server):
     url = str(server.make_url("/bot.png"))
     with pytest.raises(AvatarError, match="timed out"):
         await download_image(url, max_bytes=1024, timeout_s=0.000001)
+
+
+async def test_a_redirect_is_not_followed(server):
+    # aiohttp follows redirects by default, an https:// URL could then be read over http://.
+    with pytest.raises(AvatarError, match="redirect") as caught:
+        await download_image(str(server.make_url("/moved.png")), max_bytes=1024)
+    assert "302" in str(caught.value)
+    assert "secret" not in str(caught.value)  # nor where it leads
