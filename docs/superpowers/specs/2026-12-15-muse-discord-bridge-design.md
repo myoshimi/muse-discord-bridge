@@ -218,6 +218,7 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
 │   ├── logging_setup.py      # JSON 1 行のログ
 │   ├── store.py              # SQLite (スキーマとマイグレーション、リポジトリ)
 │   ├── bridge.py             # 送信キュー、購読の管理、返答の組立と投稿
+│   ├── typing_indicator.py   # Muse の作業中の判定と、Discord の入力中の出し直し (9.2 の 8)
 │   ├── discord_io/
 │   │   ├── __init__.py
 │   │   ├── bot.py            # discord.Client。イベントを bridge へ渡す
@@ -234,7 +235,8 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
     ├── fakes/
     │   ├── fake_musegadget.py  # ソケットのプロトコルを模した偽サーバ
     │   ├── fake_discord.py     # discord.py のオブジェクトの偽物
-    │   └── fake_port.py        # bridge から見た Discord (DiscordPort) の偽物
+    │   ├── fake_port.py        # bridge から見た Discord (DiscordPort) の偽物
+    │   └── manual_clock.py     # テストが進める時計と sleep (入力中の出し直しのテスト用)
     ├── test_config.py
     ├── test_store.py
     ├── test_muse_client.py
@@ -245,6 +247,7 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
     ├── test_bridge.py          # 偽サーバと偽の Discord を使った結合テスト
     ├── test_images.py
     ├── test_bridge_images.py   # 画像を添えた送信の結合テスト
+    ├── test_typing_indicator.py
     ├── test_discord_bot.py
     └── test_app.py
 ```
@@ -468,6 +471,31 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
      Discord では既存のメッセージの間に差し込めないので避けられない
    - 編集は投稿と同じワーカーで直列に行う。一時的な失敗のやり直し (最大 5 回、待ちは最長 30 秒) の
      間、同じサイドチャットの新しい返答の投稿は待たされる
+8. Muse が返答を作っている間、スレッドに「入力中」を出す (`typing_indicator.py`、#15)。
+   受けたイベントはすべて `TypingIndicator.observe` に通し、サイドチャットごとに作業中かを決める。
+   - 始まり: `agent.status` の `activity_code` が `idle`・`online`・空・終わりの状態以外
+     (`working`・`thinking`・`researching` など。知らないコードも作業中とみなす。上流の SDK と同じ)、
+     `task.status` の `status` が `idle`・空・終わりの状態以外 (`running` など)、
+     返答のストリーミング (`delta.message_start` / `delta.text_append`、`role` が無いか `assistant`)。
+     ただし、始めてよいのは、そのサイドチャットへの送信が `sent` か `unknown` になってから、
+     または返答が確定してから 5 分以内だけ。購読を開いたとき (起動時など) に再生された古い作業中の状態で、
+     多くのスレッドに入力中が出るのを防ぐ。すでに入力中のサイドチャットは、5 分を過ぎても作業中の
+     イベントが来る限り続ける
+   - 終わり: `agent.status` が `idle` / `online`、`task.status` が終わりの状態
+     (`completed`・`failed`・`errored`・`cancelled`・`canceled`)、新しい返答の確定 (3 で取り出したとき。
+     7 の訂正では止めない。訂正は前の返答の直しで、Muse の今の作業とは関係しないため)、
+     購読の終わり (張り直しの前と、アーカイブ・削除・使われない購読で閉じたとき)、Bridge の停止、
+     最後の「始まり」のイベントから 120 秒。購読を閉じた直後に同じサイドチャットの購読が張り直された
+     (アーカイブが解かれた) ときは、閉じた方は入力中を止めない
+   - 作業中は、すぐに 1 回、その後 8 秒ごとに `DiscordPort.typing(thread_id)` を呼ぶ
+     (Discord は 1 回で約 10 秒出す)。同じ作業中のイベントが続いても回数は増えない。
+     Bot が投稿すると、Discord が入力中を消す
+   - 出し直しはサイドチャットごとのタスクで行い、`observe` は待たない。Discord が詰まっても
+     購読の読み取りと返答の投稿は止まらない
+   - 失敗は DEBUG に出して次の出し直しに任せる。恒久的な失敗 (403 など) のときは、そのサイドチャットで
+     「終わり」を受けるまで Discord に聞き直さない。ログに本文は出さない (`thread_id`・`session_id`・理由だけ)
+   - 送信や返答から 5 分以内に購読が張り直され、古い作業中の状態が再生されると (13 章の 3)、
+     最長 120 秒、余計に入力中が出る
 
 ### 9.3 メッセージの書式
 
@@ -664,7 +692,7 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 | `BRIDGE_BACKFILL_MAX_MESSAGES` | | `50` | 起動時に読み直す投稿の、スレッドごとの上限 (新しい方から)。`0` で読み直さない (10 章、#13) |
 | `BRIDGE_BACKFILL_MAX_AGE_HOURS` | | `24` | 起動時に読み直す投稿の古さの上限 (時間)。`720` (30 日) まで |
 | `BRIDGE_BACKFILL_TIMEOUT_S` | | `90` | 起動時の読み直しにかける時間の上限 (秒)。超えたら残りを読まずに起動の処理へ進む |
-| `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` | 投稿も返答もこの時間ないスレッドの購読を閉じる (9.4)。小数も書ける。`0` なら閉じない |
+| `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` | 投稿も返答もこの時間ないスレッドの購読を閉じる (9.4)。小数も書ける。`0` なら閉じない。上限は `8760` (365 日) |
 | `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` なら、確定後に直された返答を Discord の編集で反映する (9.2 の 7)。`BRIDGE_POST_VIA_WEBHOOK=true` なら Webhook から編集する (9.2 の 5)。13 章の 9 を実機で確かめるまで既定は `false` |
 
 △ の 3 つは少なくとも 1 つが要る。2 つのリストがどちらも空で、`BRIDGE_ALLOW_EVERYONE` も
@@ -691,10 +719,11 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
 - `tests/fakes/fake_musegadget.py`: asyncio の Unix ソケットサーバで 3.2 のプロトコルを模す。
   送信への応答、購読のイベント列、エラー、途中切断を台本で指定できるようにする
 - Discord 側は、判定・変換・分割を純粋関数にしてテストする。`bridge` は `DiscordPort` という
-  小さな Protocol (`fetch_message`・`post` (nonce 付き)・`add_reaction`・`read_attachment`) 越しに Discord を使うので、偽物を
+  小さな Protocol (`fetch_message`・`post` (nonce 付き)・`add_reaction`・`read_attachment`・`typing`) 越しに Discord を使うので、偽物を
   差し込める。discord.py での実装 (`discord_io/bot.py` の `DiscordClientPort`) は別にテストする
 - バックオフや停止の待ち時間、使われない購読を探す間隔は `Timing` で差し替え、テストでは数ミリ秒にする。
-  使われない購読の判定は `Store` の時計を差し替えて進める
+  使われない購読の判定は `Store` の時計を差し替えて進める。入力中の出し直しは
+  時計と `sleep` を `ManualClock` に差し替え、実時間を待たずに確かめる
 - `bridge` の結合テストで、ループ防止、重複排除 (同じ message_id の 2 回目、購読の再生)、
   再試行と `unknown` の扱い、スレッド内の順序を確かめる
 - CI (GitHub Actions) で `ruff check`、`ruff format --check`、`pytest` を回す
@@ -719,6 +748,8 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
    本文と後の `message.assistant` 行の本文が、直していないのに食い違うことはあるか
    (あると、返答のたびに編集が 1 回走る。9.2 の 7)。確かめるまで `BRIDGE_EDIT_CORRECTIONS` は
    既定で `false` にし、訂正を見つけた INFO のログの数で頻度を見る
+10. `agent.status` / `task.status` がサイドチャットの購読に届くか、その `activity_code` / `status` の実際の値と順序
+    (入力中が返答の確定や `task.status` の終わりで止まるか。9.2 の 8)
 
 調べるために、受けた生イベントを JSONL に書き出すデバッグ用の設定 (`BRIDGE_RECORD_EVENTS_PATH`) を
 用意する。1 行は `{"ts": 受けた時刻, "session_id": 購読したサイドチャット, "event": 生のイベント}`。
@@ -744,7 +775,7 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
 
 - Bot が止まっていた間のスレッドのアーカイブ・削除の反映 (起動時に対応表とスレッドの状態を突き合わせる)
 - 画像の添付を `image` で送る → #14 で足した (9.1、9.3)
-- Muse が考えている間、Discord に「入力中」を出す (`agent.status`)
+- ~~Muse が考えている間、Discord に「入力中」を出す (`agent.status`)~~ → #15 で実装した (9.2 の 8)
 - Muse アプリから人が打ったメッセージの Discord への転送 (確認の ID でエコーを除く)
 - Webhook を使い、Muse の名前 (`muse_name`) で投稿する
   (#19 で、`BRIDGE_POST_VIA_WEBHOOK=true` のときだけ行うようにした。9.2 の 5 と 11 章)

@@ -295,3 +295,16 @@ def test_invalid_edit_corrections_is_reported():
 def test_repr_shows_edit_corrections():
     settings = load_settings({**REQUIRED, "BRIDGE_EDIT_CORRECTIONS": "yes"})
     assert "edit_corrections=True" in repr(settings)
+
+
+def test_subscription_idle_hours_can_be_a_year():
+    settings = load_settings({**REQUIRED, "BRIDGE_SUBSCRIPTION_IDLE_HOURS": "8760"})
+    assert settings.subscription_idle_hours == 8760.0
+
+
+@pytest.mark.parametrize("raw", ["8760.5", "1e300"])
+def test_subscription_idle_hours_over_a_year_are_reported(raw):
+    # A huge value would overflow the timedelta made from it at startup (exit 1, not 2).
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_SUBSCRIPTION_IDLE_HOURS": raw})
+    assert caught.value.problems == ["BRIDGE_SUBSCRIPTION_IDLE_HOURS must be at most 8760"]
