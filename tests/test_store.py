@@ -66,7 +66,7 @@ def raw(db_path) -> Iterator[sqlite3.Connection]:
 def test_new_database_is_at_current_schema_version(store, db_path):
     store.close()
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
 
 
 def test_new_database_uses_wal(store, db_path):
@@ -197,6 +197,84 @@ def test_a_version_1_database_is_raised_to_the_current_version_keeping_its_rows(
     )
     with raw(db_path) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def _schema(db_path):
+    with raw(db_path) as conn:
+        return sorted(
+            conn.execute(
+                "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        )
+
+
+def test_a_version_2_database_gets_the_indexes_keeping_its_rows(db_path, clock):
+    with raw(db_path) as conn:
+        for version in range(2):
+            for statement in _MIGRATIONS[version]:
+                conn.execute(statement)
+        conn.execute("PRAGMA user_version = 2")
+        conn.execute("INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x')")
+        conn.execute("INSERT INTO inbound_messages VALUES (9, 1, 'sent', 1, NULL, NULL, 'x', 'x')")
+    with Store(db_path, now=clock) as s:
+        assert s.has_sent_inbound(1)
+    with raw(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
+    assert any(name == "inbound_messages_thread_updated" for _, name, _ in _schema(db_path))
+
+
+def test_a_migrated_database_has_the_same_schema_as_a_new_one(tmp_path, clock):
+    fresh = tmp_path / "fresh.db"
+    Store(fresh, now=clock).close()
+    old = tmp_path / "old.db"
+    with raw(old) as conn:
+        for version in range(2):
+            for statement in _MIGRATIONS[version]:
+                conn.execute(statement)
+        conn.execute("PRAGMA user_version = 2")
+    Store(old, now=clock).close()
+    assert _schema(old) == _schema(fresh)
+
+
+def _plan(db_path, sql, params=()):
+    with raw(db_path) as conn:
+        rows = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+    return " | ".join(row[3] for row in rows)
+
+
+def test_idle_sweep_lookups_use_indexes(store, db_path):
+    store.close()
+    inbound = _plan(
+        db_path,
+        "SELECT MAX(updated_at) FROM inbound_messages WHERE discord_thread_id = ?",
+        (1,),
+    )
+    outbound = _plan(
+        db_path,
+        "SELECT MAX(updated_at) FROM outbound_messages WHERE muse_session_id = ?",
+        ("s",),
+    )
+    sent = _plan(
+        db_path,
+        "SELECT 1 FROM inbound_messages WHERE discord_thread_id = ? AND state = 'sent' LIMIT 1",
+        (1,),
+    )
+    exists = _plan(
+        db_path,
+        "SELECT 1 FROM inbound_messages WHERE discord_thread_id = ? "
+        "AND state IN ('sent', 'unknown')",
+        (1,),
+    )
+    for plan in (inbound, outbound, sent, exists):
+        assert "USING" in plan and "INDEX" in plan and "SCAN" not in plan, plan
+
+
+def test_the_sweep_query_itself_never_scans_the_message_tables(store, db_path):
+    condition, params = store._subscribable_condition(timedelta(hours=1))
+    store.close()
+    plan = _plan(db_path, f"SELECT 1 FROM thread_map AS t WHERE {condition}", params)
+    assert "SCAN i" not in plan and "SCAN o" not in plan, plan
+    assert "SCAN inbound_messages" not in plan and "SCAN outbound_messages" not in plan, plan
 
 
 # --- thread_map --------------------------------------------------------------

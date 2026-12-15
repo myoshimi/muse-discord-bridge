@@ -67,6 +67,15 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
     ),
     # 2: a hash of the text the posted messages show, to tell a real correction (#16).
     ("ALTER TABLE outbound_messages ADD COLUMN text_sha256 TEXT",),
+    # 3: indexes for the idle sweep, which looks up each thread's rows by thread / session (#39).
+    (
+        "CREATE INDEX IF NOT EXISTS inbound_messages_thread_updated "
+        "ON inbound_messages(discord_thread_id, updated_at)",
+        "CREATE INDEX IF NOT EXISTS inbound_messages_thread_state "
+        "ON inbound_messages(discord_thread_id, state)",
+        "CREATE INDEX IF NOT EXISTS outbound_messages_session_updated "
+        "ON outbound_messages(muse_session_id, updated_at)",
+    ),
 )
 
 SCHEMA_VERSION = len(_MIGRATIONS)
