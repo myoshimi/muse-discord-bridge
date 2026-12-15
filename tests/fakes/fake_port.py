@@ -8,6 +8,7 @@ to fail or to hold posts back::
     port.script_post(DiscordError("503", permanent=False))  # next post raises this
     port.hold_posts()                                  # posts wait until release_posts()
     port.script_typing(DiscordError("403", permanent=True))  # next typing trigger raises
+    port.attachments[url] = b"..."                     # what read_attachment returns
     await port.wait_posts(2)                           # at least 2 chunks posted
 
 IDs are small fake numbers.
@@ -21,6 +22,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
+from muse_discord_bridge.bridge import DiscordError
 from muse_discord_bridge.discord_io.models import ForumMessage
 
 
@@ -38,6 +40,10 @@ class FakeDiscordPort:
         self.posts: list[Post] = []
         self.reactions: list[tuple[int, int, str]] = []
         self.fetches: list[int] = []
+        # read_attachment serves these by URL (an exception is raised instead);
+        # an unknown URL is a 404.
+        self.attachments: dict[str, bytes | BaseException] = {}
+        self.attachment_reads: list[str] = []
         self.nonces: list[str] = []  # of every post attempt, failed ones included
         self._post_script: deque[BaseException] = deque()
         self._fetch_script: deque[BaseException] = deque()
@@ -99,6 +105,15 @@ class FakeDiscordPort:
         await self._notify()
         if self._typing_script:
             raise self._typing_script.popleft()
+
+    async def read_attachment(self, url: str) -> bytes:
+        self.attachment_reads.append(url)
+        found = self.attachments.get(url)
+        if found is None:
+            raise DiscordError("discord answered HTTP 404 (NotFound)", permanent=True)
+        if isinstance(found, BaseException):
+            raise found
+        return found
 
     # -- waiting
 
