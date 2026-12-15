@@ -616,6 +616,254 @@ async def test_posts_handed_over_before_a_time_out_go_after_the_pending_ones(
     assert store.get_inbound(missed.id) is not None
 
 
+# --- threads left unread are remembered (#48) -------------------------------------------------
+
+
+class Unread:
+    """Stands in for the store's unread cursors: what a run recorded and cleared."""
+
+    def __init__(self) -> None:
+        self.recorded: dict[int, int] = {}
+        self.cleared: list[int] = []
+
+    def record(self, cursors: Any) -> None:
+        self.recorded.update(cursors)
+
+    def clear(self, thread_id: int) -> None:
+        self.cleared.append(thread_id)
+
+
+async def test_threads_left_unread_by_a_time_out_are_recorded_with_their_cursor(
+    bot, forum, received
+):
+    done = forum.add_thread(created=at(10))
+    done_seen = done.post(9)
+    done.post(2)
+    slow = forum.add_thread(created=at(10))
+    slow_seen = slow.post(9)
+    slow.hang = asyncio.Event()
+    later = forum.add_thread(created=at(10))
+    later_seen = later.post(9)
+    unread = Unread()
+    cursors = {done.id: done_seen.id, slow.id: slow_seen.id, later.id: later_seen.id}
+
+    await make_backfill(
+        bot,
+        received,
+        cursors=cursors,
+        timeout_s=0.05,
+        on_unread=unread.record,
+        on_read=unread.clear,
+    ).run()
+
+    assert unread.cleared == [done.id]
+    assert unread.recorded == {slow.id: slow_seen.id, later.id: later_seen.id}
+
+
+async def test_a_thread_without_a_cursor_that_is_left_unread_is_recorded_from_the_start(
+    bot, forum, received
+):
+    thread = forum.add_thread(created=at(5))
+    thread.starter()
+    thread.hang = asyncio.Event()
+    unread = Unread()
+
+    await make_backfill(
+        bot, received, timeout_s=0.05, on_unread=unread.record, on_read=unread.clear
+    ).run()
+
+    assert unread.recorded == {thread.id: 0}
+
+
+async def test_threads_given_up_on_are_recorded_and_the_rest_cleared(bot, forum, received):
+    refused = forum.add_thread(created=at(10))
+    refused_seen = refused.post(9)
+    refused.history_errors.append(http_error(discord.Forbidden, 403))
+    fine = forum.add_thread(created=at(10))
+    fine_seen = fine.post(9)
+    fine.post(1)
+    unread = Unread()
+
+    await make_backfill(
+        bot,
+        received,
+        cursors={refused.id: refused_seen.id, fine.id: fine_seen.id},
+        on_unread=unread.record,
+        on_read=unread.clear,
+    ).run()
+
+    assert unread.recorded == {refused.id: refused_seen.id}
+    assert unread.cleared == [fine.id]
+
+
+async def test_a_stop_records_the_threads_not_read(bot, forum, received):
+    first = forum.add_thread(created=at(10))
+    first_seen = first.post(9)
+    first.post(2)
+    second = forum.add_thread(created=at(10))
+    second_seen = second.post(9)
+    stopping = asyncio.Event()
+    unread = Unread()
+
+    def stop_after_the_first(msg: ForumMessage) -> bool:
+        stopping.set()
+        return received(msg)
+
+    await make_backfill(
+        bot,
+        stop_after_the_first,
+        cursors={first.id: first_seen.id, second.id: second_seen.id},
+        stopping=stopping,
+        on_unread=unread.record,
+        on_read=unread.clear,
+    ).run()
+
+    assert unread.cleared == [first.id]
+    assert unread.recorded == {second.id: second_seen.id}
+
+
+async def test_a_failed_archived_listing_records_the_cursors_of_unlisted_threads(
+    bot, forum, received
+):
+    listed = forum.add_thread(created=at(10))
+    listed_seen = listed.post(9)
+    archived = forum.add_thread(created=at(10), archived_at=at(1))
+    forum.archived_errors.extend([http_error(discord.Forbidden, 403)])
+    unread = Unread()
+
+    await make_backfill(
+        bot,
+        received,
+        cursors={listed.id: listed_seen.id, archived.id: 77},
+        on_unread=unread.record,
+        on_read=unread.clear,
+    ).run()
+
+    assert unread.recorded == {archived.id: 77}
+    assert unread.cleared == [listed.id]
+
+
+async def test_a_time_out_in_the_archived_listing_records_every_known_thread(
+    bot, forum, received, monkeypatch
+):
+    thread = forum.add_thread(created=at(10))
+    seen = thread.post(9)
+    unread = Unread()
+
+    async def hanging(**kwargs: Any) -> AsyncIterator[HistoryThread]:
+        await asyncio.Event().wait()
+        yield thread
+
+    monkeypatch.setattr(forum, "archived_threads", hanging)
+
+    await make_backfill(
+        bot, received, cursors={thread.id: seen.id, 5: 55}, timeout_s=0.05, on_unread=unread.record
+    ).run()
+
+    assert unread.recorded == {thread.id: seen.id, 5: 55}
+
+
+async def test_a_stop_during_the_archived_listing_records_every_known_thread(
+    bot, forum, received, monkeypatch
+):
+    stopping = asyncio.Event()
+    unread = Unread()
+    calls = 0
+
+    async def failing(**kwargs: Any) -> AsyncIterator[HistoryThread]:
+        nonlocal calls
+        calls += 1
+        stopping.set()
+        raise http_error(discord.HTTPException, 503)
+        yield
+
+    monkeypatch.setattr(forum, "archived_threads", failing)
+
+    await make_backfill(
+        bot,
+        received,
+        cursors={7: 70},
+        retry=Backoff(5.0, 5.0),
+        stopping=stopping,
+        on_unread=unread.record,
+    ).run()
+
+    assert calls == 1
+    assert unread.recorded == {7: 70}
+
+
+async def test_an_invisible_forum_records_every_known_thread(bot, received, monkeypatch):
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: None)
+    unread = Unread()
+
+    await make_backfill(bot, received, cursors={7: 70}, on_unread=unread.record).run()
+
+    assert unread.recorded == {7: 70}
+
+
+async def test_a_thread_kept_with_cursor_zero_is_still_skipped_when_it_began_before_the_age_bound(
+    bot, forum, received
+):
+    old = forum.add_thread(created=at(40))
+    old.starter()
+    old.post(2)
+    recent = forum.add_thread(created=at(5))
+    recent_starter = recent.starter()
+
+    await make_backfill(bot, received, cursors={old.id: 0, recent.id: 0}).run()
+
+    assert received.ids == [recent_starter.id]
+
+
+async def test_a_post_missed_before_a_live_post_is_read_on_the_next_run(
+    bot, forum, store, real_bridge
+):
+    # Run 1 times out on the thread; a live post then moves MAX(message_id) past what was
+    # missed. Run 2 starts from the remembered cursor, so the missed post is relayed first.
+    bridge, fake, port = real_bridge
+    thread = forum.add_thread(created=at(10))
+    seen = thread.post(9, content="既読")
+    missed = thread.post(5, content="読み残した投稿")
+    store.ensure_thread(
+        thread_id=thread.id,
+        forum_channel_id=FORUM_CHANNEL_ID,
+        guild_id=thread.guild.id,
+        title=thread.name,
+    )
+    store.accept_inbound(seen.id, thread.id)
+    max_age = timedelta(hours=24)
+    thread.hang = asyncio.Event()
+    first = make_backfill(
+        bot,
+        bridge.handle_message,
+        cursors=store.backfill_cursors(max_age),
+        timeout_s=0.05,
+        on_unread=store.record_backfill_unread,
+        on_read=store.clear_backfill_unread,
+    )
+    await first.run()
+    assert store.get_inbound(missed.id) is None
+
+    live = thread.post(1, content="live の投稿")
+    store.accept_inbound(live.id, thread.id)  # the cursor would now be live.id
+    port.messages[live.id] = to_forum_message(live)  # read again by start()
+    assert store.last_inbound_ids()[thread.id] == live.id
+    thread.hang = None
+    second = make_backfill(
+        bot,
+        bridge.handle_message,
+        cursors=store.backfill_cursors(max_age),
+        on_unread=store.record_backfill_unread,
+        on_read=store.clear_backfill_unread,
+    )
+    await second.run()
+    await bridge.start()
+
+    sent = await fake.wait_sent(2)
+    assert [r["message"].rsplit("\n", 1)[-1] for r in sent] == ["読み残した投稿", "live の投稿"]
+    assert store.backfill_cursors(max_age) == {thread.id: live.id}  # cleared once read
+
+
 # --- closed threads ---------------------------------------------------------------------------
 
 

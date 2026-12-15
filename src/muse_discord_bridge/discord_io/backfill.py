@@ -9,6 +9,11 @@ those archived within the age bound. A post unarchives its thread, so a thread a
 before the bound holds nothing newer. Which posts: the newest ``max_messages`` after the last
 one recorded for the thread, none older than ``max_age``. A thread the bridge has recorded
 nothing for is read only if it began within ``max_age``.
+
+A thread the run does not finish (time-out, give-up, stop) is handed to ``on_unread`` with the
+cursor it was read from, to be kept for the next start (#48); one read in full goes to
+``on_read``. The next start passes the kept cursor in, so a live post since cannot hide what was
+missed.
 """
 
 from __future__ import annotations
@@ -81,8 +86,11 @@ class Backfill:
     """Reads the bridged forum's threads after the last post recorded for each.
 
     ``cursors`` maps a thread to the newest message recorded for it
-    (``Store.last_inbound_ids``). Take it before Discord starts: a post that arrives live
+    (``Store.backfill_cursors``: the newest recorded message, or the cursor kept for a thread
+    an earlier run left unread). Take it before Discord starts: a post that arrives live
     before ``on_ready`` would otherwise move the cursor past the posts missed while down.
+    ``on_unread`` gets the threads left unread (thread ID -> cursor, 0 for a thread with none)
+    when the run ends; ``on_read`` each thread read in full.
     ``on_thread_update`` is the bot's: a closed (archived or locked) thread whose posts were
     handed over is reported closed after them. Transient Discord errors are retried with
     ``retry`` up to ``max_attempts`` times; setting ``stopping`` ends the work, waits included.
@@ -96,6 +104,8 @@ class Backfill:
         cursors: Mapping[int, int],
         on_forum_message: Callable[[ForumMessage], object],
         on_thread_update: Callable[..., object],
+        on_unread: Callable[[Mapping[int, int]], object] | None = None,
+        on_read: Callable[[int], object] | None = None,
         max_messages: int,
         max_age: timedelta,
         retry: Backoff,
@@ -109,6 +119,9 @@ class Backfill:
         self._cursors = dict(cursors)
         self._on_forum_message = on_forum_message
         self._on_thread_update = on_thread_update
+        self._on_unread = on_unread
+        self._on_read = on_read
+        self._unread: dict[int, int] = {}  # thread -> cursor, until the thread is read
         self._max_messages = max_messages
         self._max_age = max_age
         self._retry = retry
@@ -144,9 +157,22 @@ class Backfill:
                 "backfill took too long; the rest is left unread",
                 extra={"timeout_s": self._timeout_s, "threads_left": self._threads_left},
             )
+        finally:
+            self._keep_unread()
+
+    def _keep_unread(self) -> None:
+        if not self._unread or self._on_unread is None:
+            return
+        try:
+            self._on_unread(dict(self._unread))
+        except Exception:
+            log.exception("could not keep the unread threads for the next start")
 
     async def _run(self) -> None:
         cutoff = self._now() - self._max_age
+        # Until the threads are listed, every known thread counts as unread (#48): a run that
+        # ends early, while Discord is unhealthy, must keep all their cursors.
+        self._unread = dict(self._cursors)
         forum: Any = self._client.get_channel(self._forum_channel_id)
         if forum is None:
             log.warning(
@@ -163,19 +189,29 @@ class Backfill:
                 extra={"attempt": exc.attempt, "error": str(exc)},
             )
             archived = []
+            listed = False
+        else:
+            listed = True
         for thread in archived:
             threads.setdefault(thread.id, thread)
 
         candidates = []
         old_threads = 0
         for thread in threads.values():
-            if thread.id not in self._cursors and _began(thread) < cutoff:
-                # Unknown to the bridge and begun before the cutoff (say, from before the
-                # bridge was set up): its tail alone would lack context.
+            if not self._cursors.get(thread.id) and _began(thread) < cutoff:
+                # Unknown to the bridge (or kept with cursor 0: never read) and begun before
+                # the cutoff (say, from before the bridge was set up): its tail alone would
+                # lack context.
                 old_threads += 1
             else:
                 candidates.append(thread)
 
+        if listed:
+            self._unread = {t.id: self._cursors.get(t.id, 0) for t in candidates}
+        else:
+            # Known threads that were not listed may be archived ones: not read either.
+            for thread in candidates:
+                self._unread.setdefault(thread.id, 0)
         read = relayed = 0
         self._threads_left = len(candidates)
         for thread in candidates:
@@ -197,6 +233,9 @@ class Backfill:
                 break
             # No await from here to the next thread: a time-out never splits a thread's posts.
             self._threads_left -= 1
+            del self._unread[thread.id]
+            if self._on_read is not None:
+                self._on_read(thread.id)
             handed = sum(1 for post in found.posts if self._on_forum_message(post))
             if handed and still_closed(self._client, thread):
                 # Taking a post makes the mapping active again (a live post unarchives its

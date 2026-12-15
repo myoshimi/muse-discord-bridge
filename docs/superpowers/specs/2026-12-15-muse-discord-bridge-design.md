@@ -308,6 +308,13 @@ CREATE INDEX outbound_messages_state ON outbound_messages(state);
 CREATE INDEX inbound_messages_thread_updated ON inbound_messages(discord_thread_id, updated_at);
 CREATE INDEX inbound_messages_thread_state ON inbound_messages(discord_thread_id, state);
 CREATE INDEX outbound_messages_session_updated ON outbound_messages(muse_session_id, updated_at);
+
+-- 版 4 で追加。起動時の読み直し (10 章) が読み残したスレッドの、読み始めるカーソル (#48)
+CREATE TABLE backfill_unread (
+    discord_thread_id   INTEGER PRIMARY KEY,   -- 外部キーは張らない (対応ができる前のスレッドもあるため)
+    after_message_id    INTEGER NOT NULL,      -- この ID より後の投稿を読む。0 は「その時間内のすべて」
+    recorded_at         TEXT    NOT NULL       -- 最後に読み残した時刻
+);
 ```
 
 版 2 は `ALTER TABLE outbound_messages ADD COLUMN text_sha256 TEXT` だけを行う。
@@ -319,6 +326,12 @@ CREATE INDEX outbound_messages_session_updated ON outbound_messages(muse_session
 `unknown` が 1 件でもあるか」を引く。索引が無いと表を全件なめるので、行が増えるほど Gateway の
 heartbeat を遅らせる。3 つとも、それぞれの問い合わせを索引だけで答えられる (`EXPLAIN QUERY PLAN` が
 `USING COVERING INDEX` になることをテストで確かめている)。他の変更が先に版 3 を使ったら、この版を繰り下げる。
+
+版 4 は表を足すだけで、行は変えない。`thread_map` に列を足さず別の表にしたのは、対応のないスレッド
+(最初の投稿より前に読み残した) も覚えたいことと、読み切れば行ごと消せる一時的な状態だからである。
+`record_backfill_unread` は、すでにある行は小さい方のカーソルを残して時刻だけ新しくする。
+`backfill_cursors(max_age)` は `recorded_at` が `BRIDGE_BACKFILL_MAX_AGE_HOURS` より古い行を消してから、
+`last_inbound_ids()` に行のカーソルを重ねて返す。
 
 Discord → Muse の本文はデータベースに保存しない。再送が要るときは Discord から読み直せる。
 Muse → Discord の本文は、Muse から読み直す手段がソケットに無いので、投稿し終えるまでだけ `body` に持つ。
@@ -669,9 +682,17 @@ Bot が止まっていた間の投稿の取り込み (#13) を足した (`discor
   1 回の取り込みの中では、作者ごとに 1 回だけ引く)、
   通ったものを `Bridge.handle_message` に渡す。主キーで重複は落ち、起動の処理の前なので記録するだけで
   保留され、2 で前回の残りと一緒に message_id の古い順に積まれる
-- 読み残したスレッド (時間切れ、give up) の投稿は、次の起動までに同じスレッドへ live の投稿があると、
-  カーソルがそこまで進んで二度と読まれない。スキーマを変えずには防げないので、既知の制約とし、
-  `threads_left` の WARNING で気づけるようにしている (#48)
+- 読み残したスレッド (時間切れ、give up、停止) は、読み始めるカーソルを `backfill_unread` (8 章) に残す
+  (#48)。カーソルは `backfill_cursors()` が返し、残してあるスレッドはその値、それ以外は
+  `MAX(message_id)`。読み残した後に live の投稿でカーソルが進んでも、次の起動は残した値から読む。
+  残した値が複数回あれば小さい方を取る。読み切ったスレッドの行は消す。記録から
+  `BRIDGE_BACKFILL_MAX_AGE_HOURS` を過ぎた行は、読める投稿がすべて古いので、取得のときに捨てる。
+  カーソルのないスレッドは 0 (その時間内の投稿をすべて) で残す。一覧の取得に失敗したときは、
+  一覧を取る前に終わったとき (時間切れ、停止、フォーラムが見えない) も、既知のスレッドをすべて残す。カーソル 0 のスレッドは、
+  次の起動でも「Bot が知らないスレッド」と同じに扱い、最初の投稿が時間内のものだけを読む。
+  `MAX_MESSAGES` で打ち切ったスレッドは読み切った扱いなので、それを超える読み残しには届かない。
+  読み残した分は、起動の間に転送した live の投稿より後に Muse へ届く。
+  一覧に出なかった既知のスレッドも残す。削除されたスレッドは一覧に出ないので読まれない
 - 今アーカイブかロックされているスレッドの投稿も Muse へ送るが、渡した後に `Bridge.handle_thread_update`
   (`closed=True`) を呼び、対応を `archived` のままにする。`handle_message` は投稿があると対応を
   `active` に戻すが、このスレッドは閉じたままなので、9.4 と同じくサイドチャットを購読しない

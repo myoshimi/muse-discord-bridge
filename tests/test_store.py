@@ -66,7 +66,7 @@ def raw(db_path) -> Iterator[sqlite3.Connection]:
 def test_new_database_is_at_current_schema_version(store, db_path):
     store.close()
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
 
 
 def test_new_database_uses_wal(store, db_path):
@@ -219,7 +219,7 @@ def test_a_version_2_database_gets_the_indexes_keeping_its_rows(db_path, clock):
     with Store(db_path, now=clock) as s:
         assert s.has_sent_inbound(1)
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
     assert any(name == "inbound_messages_thread_updated" for _, name, _ in _schema(db_path))
 
 
@@ -772,6 +772,88 @@ def test_last_inbound_ids_gives_each_threads_newest_message_in_any_state(store):
     store.set_thread_status(2, "archived")
 
     assert store.last_inbound_ids() == {1: 1005, 2: 2001}
+
+
+# --- threads the startup backfill left unread (#48) ----------------------------
+
+
+def test_backfill_cursors_are_the_last_inbound_ids_without_unread_threads(store):
+    add_thread(store, 1)
+    store.accept_inbound(1001, 1)
+
+    assert store.backfill_cursors(timedelta(hours=24)) == {1: 1001}
+
+
+def test_an_unread_threads_old_cursor_wins_over_a_newer_message(store):
+    # A live post moved MAX past the posts the backfill left unread.
+    add_thread(store, 1)
+    add_thread(store, 2)
+    store.accept_inbound(1001, 1)
+    store.accept_inbound(2001, 2)
+    store.record_backfill_unread({1: 1001})
+    store.accept_inbound(1009, 1)  # a live post
+
+    assert store.last_inbound_ids() == {1: 1009, 2: 2001}
+    assert store.backfill_cursors(timedelta(hours=24)) == {1: 1001, 2: 2001}
+
+
+def test_recording_unread_keeps_the_smaller_cursor(store):
+    store.record_backfill_unread({1: 500})
+    store.record_backfill_unread({1: 900, 2: 700})
+    store.record_backfill_unread({2: 600})
+
+    assert store.backfill_cursors(timedelta(hours=24)) == {1: 500, 2: 600}
+
+
+def test_clearing_a_thread_drops_its_unread_cursor(store):
+    add_thread(store, 1)
+    store.accept_inbound(1009, 1)
+    store.record_backfill_unread({1: 500})
+    store.clear_backfill_unread(1)
+    store.clear_backfill_unread(99)  # nothing recorded: fine
+
+    assert store.backfill_cursors(timedelta(hours=24)) == {1: 1009}
+
+
+def test_an_unread_cursor_older_than_the_age_bound_is_dropped(store, clock):
+    # Everything it could still read is older than the bound by now.
+    add_thread(store, 1)
+    store.accept_inbound(1009, 1)
+    store.record_backfill_unread({1: 500})
+    clock.advance(25 * 3600)
+    store.record_backfill_unread({2: 800})
+
+    assert store.backfill_cursors(timedelta(hours=24)) == {1: 1009, 2: 800}
+    clock.advance(25 * 3600)
+    assert store.backfill_cursors(timedelta(hours=24)) == {1: 1009}
+
+
+def test_a_version_3_database_gets_the_unread_table_keeping_its_rows(db_path, clock):
+    with raw(db_path) as conn:
+        for version in range(3):
+            for statement in _MIGRATIONS[version]:
+                conn.execute(statement)
+        conn.execute("PRAGMA user_version = 3")
+        conn.execute("INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x')")
+        conn.execute("INSERT INTO inbound_messages VALUES (9, 1, 'sent', 1, NULL, NULL, 'x', 'x')")
+    with Store(db_path, now=clock) as s:
+        assert s.backfill_cursors(timedelta(hours=1)) == {1: 9}
+        s.record_backfill_unread({1: 5})
+    with raw(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+
+
+def test_a_version_3_database_has_the_same_schema_as_a_new_one(tmp_path, clock):
+    fresh = tmp_path / "fresh.db"
+    Store(fresh, now=clock).close()
+    old = tmp_path / "old.db"
+    with raw(old) as conn:
+        for version in range(3):
+            for statement in _MIGRATIONS[version]:
+                conn.execute(statement)
+        conn.execute("PRAGMA user_version = 3")
+    Store(old, now=clock).close()
+    assert _schema(old) == _schema(fresh)
 
 
 def add_message(store: Store, thread_id: int, message_id: int, state: str) -> None:

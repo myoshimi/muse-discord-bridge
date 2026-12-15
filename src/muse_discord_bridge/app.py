@@ -110,17 +110,21 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         edit_corrections=settings.edit_corrections,
         relay_muse_user_messages=settings.relay_muse_user_messages,
     )
-    # The cursors are read now, before Discord starts delivering posts (issue #13).
+    # The cursors are read now, before Discord starts delivering posts (issue #13). A thread
+    # an earlier run left unread keeps its old cursor (#48).
+    backfill_max_age = timedelta(hours=settings.backfill_max_age_hours)
     backfill = Backfill(
         bot,
         forum_channel_id=settings.discord_forum_channel_id,
-        cursors=store.last_inbound_ids(),
+        cursors=store.backfill_cursors(backfill_max_age),
+        on_unread=store.record_backfill_unread,
+        on_read=store.clear_backfill_unread,
         on_forum_message=lambda msg: bridge.handle_message(msg),
         on_thread_update=lambda thread_id, *, closed: bridge.handle_thread_update(
             thread_id, closed=closed
         ),
         max_messages=settings.backfill_max_messages,
-        max_age=timedelta(hours=settings.backfill_max_age_hours),
+        max_age=backfill_max_age,
         retry=Timing().send_retry,
         max_attempts=settings.send_max_attempts,
         timeout_s=settings.backfill_timeout_s,
