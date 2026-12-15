@@ -49,6 +49,9 @@ UMask=0077
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=2
+# Room for the stop's wait for Muse replies (BRIDGE_STOP_REPLY_WAIT_S, 60 s by
+# default) plus the 10 s grace; see muse-discord-bridge.service.
+TimeoutStopSec=90
 
 # The same hardening as muse-discord-bridge.service; keep the two in step.
 NoNewPrivileges=yes
