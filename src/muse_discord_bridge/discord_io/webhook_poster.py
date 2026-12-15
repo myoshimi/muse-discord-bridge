@@ -37,7 +37,7 @@ from typing import Any
 import discord
 
 from muse_discord_bridge.bridge import DiscordError, DiscordPort, Refused
-from muse_discord_bridge.discord_io.bot import _NETWORK_ERRORS, BridgeBot, _discord_error
+from muse_discord_bridge.discord_io.bot import NETWORK_ERRORS, BridgeBot, _discord_error
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import MuseError
 
@@ -272,7 +272,7 @@ class WebhookPort:
             if exc.code == UNKNOWN_WEBHOOK:
                 raise self._webhook_was_deleted() from exc
             return await self._inner.edit_message(thread_id, message_id, content)
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
         return True
 
@@ -285,7 +285,7 @@ class WebhookPort:
             if exc.code == UNKNOWN_WEBHOOK:
                 raise self._webhook_was_deleted() from exc
             await self._inner.delete_message(thread_id, message_id)
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
 
     def _webhook_was_deleted(self) -> DiscordError:
@@ -307,7 +307,7 @@ class WebhookPort:
             if exc.code == UNKNOWN_WEBHOOK:
                 raise self._webhook_was_deleted() from exc
             raise _discord_error(exc) from exc
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
         return message.id
 
@@ -350,7 +350,7 @@ class WebhookPort:
                     and (username is None or getattr(message.author, "name", username) == username)
                 ):
                     return message.id
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             log.warning(
                 "could not check whether a retried reply was posted; posting it",
                 extra={"thread_id": thread_id, "error": repr(_discord_error(exc))},
@@ -382,7 +382,7 @@ class WebhookPort:
                     extra={"channel_id": self._forum_channel_id, "hint": FORUM_HINT},
                 )
                 raise WebhookSetupError("cannot see the forum channel", FORUM_HINT) from exc
-            except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            except (discord.HTTPException, *NETWORK_ERRORS) as exc:
                 raise _discord_error(exc) from exc
         try:
             for hook in await forum.webhooks():
@@ -399,7 +399,7 @@ class WebhookPort:
                 extra={"channel_id": self._forum_channel_id, "hint": MANAGE_WEBHOOKS_HINT},
             )
             raise WebhookPermissionError() from exc
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
         log.info("made the reply webhook", extra={"channel_id": self._forum_channel_id})
         return hook

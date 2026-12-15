@@ -30,8 +30,8 @@ import discord
 from muse_discord_bridge.bridge import Backoff, DiscordError
 from muse_discord_bridge.discord_io.access import AUTHOR_NOT_ALLOWED
 from muse_discord_bridge.discord_io.bot import (
-    _NETWORK_ERRORS,
     AUTHOR_LEFT,
+    NETWORK_ERRORS,
     BridgeBot,
     _discord_error,
 )
@@ -331,7 +331,7 @@ async def _retry_discord[T](
         attempt += 1
         try:
             return await call()
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             cause = exc
             error = _discord_error(exc)
         if error.permanent or attempt >= max_attempts:

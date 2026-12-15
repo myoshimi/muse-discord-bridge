@@ -20,7 +20,9 @@ from muse_discord_bridge.discord_io.models import ForumMessage, to_forum_message
 
 log = logging.getLogger(__name__)
 
-_NETWORK_ERRORS = (aiohttp.ClientError, OSError)  # OSError includes TimeoutError
+# What a Discord request may raise besides discord.HTTPException: a network failure. Used
+# by the other discord_io modules too. OSError includes TimeoutError.
+NETWORK_ERRORS = (aiohttp.ClientError, OSError)
 
 AUTHOR_LEFT = "author_left"
 
@@ -181,7 +183,7 @@ class BridgeBot(discord.Client):
         if thread is None:
             try:
                 thread = await self.fetch_channel(channel.id)
-            except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            except (discord.HTTPException, *NETWORK_ERRORS) as exc:
                 log.warning(
                     "could not look up the channel of a message",
                     extra={"message_id": message.id, "channel_id": channel.id, "error": repr(exc)},
@@ -205,11 +207,11 @@ class DiscordClientPort:
             message = await thread.fetch_message(message_id)
         except discord.NotFound:
             return None
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
         try:
             reason = await self._client.refusal(message)
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
         if reason is not None:
             return Refused(reason=reason, author_id=message.author.id)
@@ -225,7 +227,7 @@ class DiscordClientPort:
             message = await thread.send(
                 content, allowed_mentions=discord.AllowedMentions.none(), nonce=nonce
             )
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
         return message.id
 
@@ -233,14 +235,14 @@ class DiscordClientPort:
         try:
             thread = await self._thread(thread_id)
             await thread.get_partial_message(message_id).add_reaction(emoji)
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
 
     async def typing(self, thread_id: int) -> None:
         try:
             thread = await self._thread(thread_id)
             await thread.typing()  # one trigger; Discord shows it for about 10 s
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
 
     async def read_attachment(self, url: str) -> bytes:
@@ -251,7 +253,7 @@ class DiscordClientPort:
         # 2 MiB are read, and the size is checked again after reading (discord_io/images.py).
         try:
             return await self._client.http.get_from_cdn(url)
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
 
     async def edit_message(self, thread_id: int, message_id: int, content: str) -> bool:
@@ -262,7 +264,7 @@ class DiscordClientPort:
             )
         except discord.NotFound:
             return False  # the message, or its whole thread, was deleted
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
         return True
 
@@ -272,7 +274,7 @@ class DiscordClientPort:
             await thread.get_partial_message(message_id).delete()
         except discord.NotFound:
             return  # already gone
-        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
 
     async def _thread(self, thread_id: int) -> discord.Thread:

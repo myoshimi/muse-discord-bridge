@@ -61,7 +61,9 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
     async def on_first_ready() -> None:
         nonlocal startup_failed, bad_settings, profile_task
         assert bridge is not None
-        if profile.enabled:
+        # Not once stopping: a READY that comes after a SIGTERM would leave a task behind
+        # that the shutdown has already passed by (#70).
+        if profile.enabled and not stop.is_set():
             # In the background: Discord may hold a profile change back for a long time
             # (rate limits), and the read back and the bridge must not wait for it (#65).
             profile_task = asyncio.create_task(profile.run())
