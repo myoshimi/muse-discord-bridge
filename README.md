@@ -478,6 +478,10 @@ Bot は同じ投稿を自動では送り直さないので、必要なら投稿�
   見られないか、ID が違います
 - 終了コード 2 で止まり、ログに `the database belongs to another forum or instance` と出る:
   「データベースを別のフォーラムで開いたとき」を見ます
+- 終了コード 1 で止まり、ログに `could not open the database` か `could not read the database` と出る:
+  データベースを開けないか、読めませんでした。`error_type` に例外の種類、`error` に SQLite のメッセージが
+  出ます。`database is locked` なら、同じ `BRIDGE_DB_PATH` を別のブリッジか別のプロセスが使っています。
+  `disk I/O error` や `file is not a database` なら、ディスクの空きと、そのパスにあるファイルを確かめます
 - `203/EXEC`: `/opt/muse-discord-bridge/.venv` が無いか、その Python がサービスから見えない場所にあります。
   `readlink -f /opt/muse-discord-bridge/.venv/bin/python` が `/opt` か `/usr` の下を指しているか確かめます。
   違えば `.venv` を消してから (`sudo rm -r /opt/muse-discord-bridge/.venv`)、`UV_PYTHON_INSTALL_DIR` を付けて
@@ -489,7 +493,8 @@ Bot は同じ投稿を自動では送り直さないので、必要なら投稿�
 データベースは、最初に起動したときのフォーラムの ID と `BRIDGE_INSTANCE_NAME` (無ければ無し) を覚えます。
 どちらかが今の設定と違うと、Discord につなぐ前に、ログに `the database belongs to another forum or instance`
 と出して終了コード 2 で止まります。`recorded_forum_channel_id`・`recorded_instance_name` が覚えている値、
-`forum_channel_id`・`instance_name` が今の設定です。
+`forum_channel_id`・`instance_name` が今の設定です。フォーラムの ID が同じで `BRIDGE_INSTANCE_NAME` だけが
+違うときは、`hint` が `only the instance name differs` で始まります。
 
 - 2 つのブリッジが 1 つのデータベースを使っていた: ブリッジごとに `BRIDGE_DB_PATH` を分けます。
   既定の `data/bridge.sqlite3` は作業ディレクトリからの相対パスなので、手で動かすときは必ず指定します
