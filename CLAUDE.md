@@ -74,10 +74,22 @@ fork やキャッシュに残り、コミット SHA を指定すれば GitHub �
 手元のマシンに固有の前提 (ランタイムの管理方法やシェルの癖など) は、各自のホームの
 `CLAUDE.md` に書く。ここには書き写さない。
 
+## コマンド (2026-12-15 確認)
+
+uv で管理する。Python の版は `.python-version` (3.13)。
+
+```sh
+uv sync                      # 依存を入れる (CI は uv sync --locked)
+uv run pytest                # テスト。1 つだけなら uv run pytest tests/test_config.py::test_名前
+uv run ruff check            # lint (CI と同じ)
+uv run ruff format --check   # 整形の確認 (CI と同じ)。直すときは --check を外す
+uv run muse-discord-bridge   # 起動 (python -m muse_discord_bridge でも同じ)
+```
+
+設定が足りないと、起動は JSON のログに足りない項目を並べて終了コード 2 で終わる。
+
 ## まだ決まっていないこと
 
-- ビルド・テスト・起動のコマンド。土台の Issue で決め、実際に動かして確かめたものだけを
-  「コマンド」の節に書く
 - 実機でしか確かめられない Muse のイベントの振る舞い (設計書の 13 章)。確かめたら設計書と実装を直す
 
 ## Muse について分かっていること
