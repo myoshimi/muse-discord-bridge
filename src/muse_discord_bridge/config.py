@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 DEFAULT_MUSEGADGET_SOCKET = Path("/run/musegadget/musegadget.sock")
 DEFAULT_DB_PATH = Path("data/bridge.sqlite3")
@@ -21,6 +23,13 @@ SUBSCRIPTION_IDLE_LIMIT_HOURS = 8760.0  # 365 days; far more would overflow a ti
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 _TRUE = frozenset({"true", "1", "yes"})
 _FALSE = frozenset({"false", "0", "no"})
+# Kept to what a systemd instance, a compose project and a log field all take as is (#54).
+_INSTANCE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+BAD_INSTANCE_NAME = (
+    "BRIDGE_INSTANCE_NAME must be 1 to 32 lowercase letters, digits, '-' or '_', "
+    "starting with a letter or digit"
+)
+BAD_AVATAR = "BRIDGE_BOT_AVATAR must be a file path or an https:// URL"
 NO_ALLOWLIST = (
     "set BRIDGE_ALLOWED_USER_IDS or BRIDGE_ALLOWED_ROLE_IDS, or BRIDGE_ALLOW_EVERYONE=true"
 )
@@ -63,6 +72,12 @@ class Settings:
     # Post what a person types in the side chat from the Muse app to the thread (#17).
     # Off until the event behaviour is checked on a real device (design 13).
     relay_muse_user_messages: bool = False
+    # Tells side-by-side bridges apart in the logs (#54). None: one bridge, no label.
+    instance_name: str | None = None
+    # The bot's avatar (#65): a file path or an https:// URL. None leaves the avatar alone.
+    bot_avatar: str | None = None
+    # Set the bot's username to the Muse's name (#65).
+    bot_name_from_muse: bool = False
 
     def __repr__(self) -> str:
         # Keep the token out of reprs, tracebacks and debug logs.
@@ -82,7 +97,10 @@ class Settings:
             f"backfill_max_age_hours={self.backfill_max_age_hours}, "
             f"backfill_timeout_s={self.backfill_timeout_s}, "
             f"edit_corrections={self.edit_corrections}, "
-            f"relay_muse_user_messages={self.relay_muse_user_messages})"
+            f"relay_muse_user_messages={self.relay_muse_user_messages}, "
+            f"instance_name={self.instance_name!r}, "
+            f"bot_avatar={self.bot_avatar and avatar_source_for_logs(self.bot_avatar)!r}, "
+            f"bot_name_from_muse={self.bot_name_from_muse})"
         )
 
 
@@ -159,6 +177,15 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     relay_muse_user_messages = _flag(
         text("BRIDGE_RELAY_MUSE_USER_MESSAGES"), "BRIDGE_RELAY_MUSE_USER_MESSAGES", problems
     )
+    instance_name = text("BRIDGE_INSTANCE_NAME")
+    if instance_name is not None and not _INSTANCE_NAME.fullmatch(instance_name):
+        problems.append(BAD_INSTANCE_NAME)
+    bot_avatar = text("BRIDGE_BOT_AVATAR")
+    if bot_avatar is not None and not _is_avatar_source(bot_avatar):
+        problems.append(BAD_AVATAR)
+    bot_name_from_muse = _flag(
+        text("BRIDGE_BOT_NAME_FROM_MUSE"), "BRIDGE_BOT_NAME_FROM_MUSE", problems
+    )
 
     if problems:
         raise ConfigError(problems)
@@ -166,7 +193,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     assert allowed_user_ids is not None and allowed_role_ids is not None
     assert allow_everyone is not None
     assert post_via_webhook is not None and edit_corrections is not None
-    assert relay_muse_user_messages is not None
+    assert relay_muse_user_messages is not None and bot_name_from_muse is not None
     return Settings(
         discord_bot_token=token,
         discord_forum_channel_id=forum_channel_id,
@@ -186,7 +213,39 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         backfill_timeout_s=backfill_timeout_s,
         edit_corrections=edit_corrections,
         relay_muse_user_messages=relay_muse_user_messages,
+        instance_name=instance_name,
+        bot_avatar=bot_avatar,
+        bot_name_from_muse=bot_name_from_muse,
     )
+
+
+def is_avatar_url(source: str) -> bool:
+    """Whether ``BRIDGE_BOT_AVATAR`` names a URL rather than a file."""
+    return "://" in source
+
+
+def avatar_source_for_logs(source: str) -> str:
+    """``BRIDGE_BOT_AVATAR`` as it may be logged: a URL without its credentials, query and
+    fragment, which may grant access to the image (a signed URL); a file path as it is."""
+    if not is_avatar_url(source):
+        return source
+    try:
+        parts = urlsplit(source)
+        host = parts.hostname or ""
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+        return "<invalid URL>"
+    return f"{parts.scheme}://{host}{port}{parts.path}"
+
+
+def _is_avatar_source(source: str) -> bool:
+    if not is_avatar_url(source):
+        return True
+    try:
+        parts = urlsplit(source)
+        return parts.scheme.lower() == "https" and bool(parts.hostname)
+    except ValueError:  # a malformed port or IPv6 host
+        return False
 
 
 def _positive_int(
