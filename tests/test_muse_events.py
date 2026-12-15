@@ -6,16 +6,19 @@ have not been checked against a live service yet (design doc 13).
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import pytest
 
 from muse_discord_bridge.muse.events import (
+    MAX_TEXT_BYTES,
     AssistantReply,
     ReplyAssembler,
     event_message_id,
     event_name,
     event_session_id,
+    transcript_text,
 )
 
 SESSION = "11111111-2222-3333-4444-555555555555"
@@ -393,3 +396,290 @@ def test_other_sessions_do_not_advance_the_sequence():
         ],
     )
     assert [r.text for r in replies] == ["mine"]
+
+
+# --- ReplyAssembler: final text ------------------------------------------------
+
+
+def final_text(**payload: Any) -> str:
+    """The text emitted for m1 after a delta "streamed" and a done event with ``payload``."""
+    assembler = ReplyAssembler(SESSION)
+    replies = feed_all(
+        assembler,
+        [
+            ev("delta.text_append", session_id=SESSION, message_id="m1", text="streamed"),
+            ev("delta.message_done", session_id=SESSION, message_id="m1", **payload),
+        ],
+    )
+    return replies[0].text
+
+
+def structured(*messages: dict) -> dict:
+    return {"messages": list(messages)}
+
+
+def assistant_message(message_id: str, *texts: str) -> dict:
+    return {
+        "role": "assistant",
+        "id": message_id,
+        "content": [{"type": "text", "text": text} for text in texts],
+    }
+
+
+def test_display_text_comes_first():
+    assert final_text(display_text="shown", transcript="t", content="c") == "shown"
+
+
+def test_string_transcript_comes_second():
+    assert final_text(transcript="t", content="c") == "t"
+
+
+def test_structured_transcript_gives_the_assistant_text_of_this_message():
+    transcript = structured(
+        {"role": "user", "id": "u1", "content": [{"type": "text", "text": "question"}]},
+        assistant_message("m0", "an earlier answer"),
+        {
+            "role": "assistant",
+            "id": "m1",
+            "content": [
+                {"type": "text", "text": "first"},
+                {"type": "image", "url": "https://example.com/x.png"},
+                {"type": "tool_use", "text": "not shown"},
+                {"type": "text", "text": 3},
+                "junk",
+                {"type": "text", "text": "second"},
+            ],
+        },
+    )
+    assert final_text(transcript=transcript, content="c") == "first\nsecond"
+
+
+def test_structured_transcript_uses_the_last_matching_assistant_message():
+    transcript = structured(assistant_message("m1", "draft"), assistant_message("m1", "final"))
+    assert final_text(transcript=transcript) == "final"
+
+
+@pytest.mark.parametrize(
+    "transcript",
+    [
+        pytest.param(structured(assistant_message("m9", "other")), id="other-message"),
+        pytest.param(structured(), id="no-messages"),
+        pytest.param({"messages": "x"}, id="messages-not-list"),
+        pytest.param(
+            structured({"role": "assistant", "id": "m1", "content": "x"}), id="str-content"
+        ),
+        pytest.param(["x"], id="not-a-dict"),
+    ],
+)
+def test_structured_transcript_without_text_falls_back_to_content(transcript):
+    assert final_text(transcript=transcript, content="c") == "c"
+
+
+def test_content_comes_third():
+    assert final_text(content="c") == "c"
+
+
+def test_streamed_text_is_the_last_resort():
+    assert final_text() == "streamed"
+    assert final_text(display_text=None, transcript=12, content=["x"]) == "streamed"
+
+
+def test_empty_final_fields_fall_through_to_the_streamed_text():
+    """Upstream would show an empty display_text; a relay is better off with the stream."""
+    assert final_text(display_text="", transcript="", content="  ") == "streamed"
+
+
+def test_transcript_text_reads_strings_and_rejects_other_shapes():
+    assert transcript_text("plain") == "plain"
+    assert transcript_text(None) == ""
+    assert (
+        transcript_text(structured(assistant_message("a", "x"), assistant_message("b", "y"))) == "y"
+    )
+    assert transcript_text(structured(assistant_message("a", "x")), "a") == "x"
+    assert transcript_text(structured(assistant_message("a", "x")), "b") == ""
+
+
+def test_row_not_ready_does_not_finalise_but_its_text_is_kept():
+    assembler = ReplyAssembler(SESSION)
+    replies = feed_all(
+        assembler,
+        [
+            ev("delta.text_append", 1, session_id=SESSION, message_id="m1", text="stre"),
+            ev(
+                "message.assistant",
+                5,
+                session_id=SESSION,
+                message_id="m1",
+                display_text="row text",
+                display_text_ready=False,
+            ),
+        ],
+    )
+    assert replies == []
+    [reply] = assembler.feed(ev("delta.message_done", 2, session_id=SESSION, message_id="m1"))
+    assert reply.text == "row text"
+
+
+def test_ready_row_after_a_not_ready_row_finalises():
+    assembler = ReplyAssembler(SESSION)
+    not_ready = ev(
+        "message.assistant", 5, session_id=SESSION, message_id="m1", display_text_ready=False
+    )
+    ready = ev("message.assistant", 6, session_id=SESSION, message_id="m1", display_text="done")
+    assert feed_all(assembler, [not_ready, ready]) == [AssistantReply(SESSION, "m1", "done", None)]
+
+
+# --- ReplyAssembler: cleaning text ---------------------------------------------
+
+
+def test_control_characters_are_stripped_from_streamed_text():
+    assembler = ReplyAssembler(SESSION)
+    replies = feed_all(
+        assembler,
+        [
+            ev("delta.text_append", session_id=SESSION, message_id="m1", text="\x1b[31mred\x1b[0m"),
+            ev("delta.text_append", session_id=SESSION, message_id="m1", text="\ta\x00b\x7fc\x85d"),
+            ev(
+                "delta.text_append",
+                session_id=SESSION,
+                message_id="m1",
+                text="\x9fe\ud800f\udfff\n",
+            ),
+            ev("delta.text_append", session_id=SESSION, message_id="m1", text="line 2\r\n"),
+            ev("delta.message_done", session_id=SESSION, message_id="m1"),
+        ],
+    )
+    assert [r.text for r in replies] == ["[31mred[0m\tabcdef\nline 2"]
+
+
+def test_control_characters_are_stripped_from_final_text():
+    row = final_row(display_text="a\x07b\x0bc\x0cd\te\nf\x1f 日本語 \U0001f600")
+    assert [r.text for r in ReplyAssembler(SESSION).feed(row)] == ["abcd\te\nf 日本語 \U0001f600"]
+
+
+def test_final_text_is_trimmed():
+    assert [r.text for r in ReplyAssembler(SESSION).feed(final_row(display_text="\n  hi \n"))] == [
+        "hi"
+    ]
+
+
+@pytest.mark.parametrize("text", ["", "   \n\t", "\x00\x1b", "\ud800"])
+def test_empty_final_is_not_emitted_and_a_later_duplicate_is_not_either(text):
+    assembler = ReplyAssembler(SESSION)
+    replies = feed_all(
+        assembler,
+        [
+            ev("delta.text_append", session_id=SESSION, message_id="m1", text=text),
+            ev("delta.message_done", session_id=SESSION, message_id="m1", display_text=text),
+            final_row(display_text="late text"),
+        ],
+    )
+    assert replies == []
+
+
+def test_interleaved_messages_are_assembled_separately():
+    assembler = ReplyAssembler(SESSION)
+
+    def delta(name: str, seq: int, message_id: str, **payload: Any) -> dict:
+        return ev(name, seq, session_id=SESSION, message_id=message_id, **payload)
+
+    replies = feed_all(
+        assembler,
+        [
+            delta("delta.message_start", 1, "m1"),
+            delta("delta.text_append", 2, "m1", text="one-"),
+            delta("delta.message_start", 3, "m2", parent_message_id="m1"),
+            delta("delta.text_append", 4, "m2", text="two-"),
+            delta("delta.text_append", 5, "m1", text="a"),
+            delta("delta.text_append", 6, "m2", text="b"),
+            delta("delta.message_done", 7, "m2"),
+            delta("delta.text_append", 8, "m1", text="c"),
+            delta("delta.message_done", 9, "m1"),
+        ],
+    )
+    assert replies == [
+        AssistantReply(SESSION, "m2", "two-b", "m1"),
+        AssistantReply(SESSION, "m1", "one-ac", None),
+    ]
+
+
+def test_deltas_after_done_are_ignored():
+    assembler = ReplyAssembler(SESSION)
+    replies = feed_all(
+        assembler,
+        [
+            ev("delta.text_append", 1, session_id=SESSION, message_id="m1", text="a"),
+            ev("delta.message_done", 2, session_id=SESSION, message_id="m1"),
+            ev("delta.text_append", 3, session_id=SESSION, message_id="m1", text="b"),
+            ev("delta.message_done", 4, session_id=SESSION, message_id="m1"),
+        ],
+    )
+    assert [r.text for r in replies] == ["a"]
+
+
+# --- ReplyAssembler: bounded memory --------------------------------------------
+
+
+def test_streamed_text_is_capped_per_message(caplog):
+    assembler = ReplyAssembler(SESSION)
+    chunk = "あ" * 1000  # 3000 UTF-8 bytes
+    events = [
+        ev("delta.text_append", session_id=SESSION, message_id="m1", text=chunk)
+        for _ in range(MAX_TEXT_BYTES // 3000 + 5)
+    ]
+    events.append(ev("delta.message_done", session_id=SESSION, message_id="m1"))
+    with caplog.at_level(logging.WARNING, logger="muse_discord_bridge.muse.events"):
+        [reply] = feed_all(assembler, events)
+    assert MAX_TEXT_BYTES - 3 < len(reply.text.encode("utf-8")) <= MAX_TEXT_BYTES
+    assert set(reply.text) == {"あ"}
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+
+def test_not_ready_row_text_is_capped_too():
+    assembler = ReplyAssembler(SESSION)
+    long_text = "x" * (MAX_TEXT_BYTES + 10)
+    assembler.feed(final_row(display_text=long_text, display_text_ready=False))
+    [reply] = assembler.feed(ev("delta.message_done", session_id=SESSION, message_id="m1"))
+    assert reply.text == "x" * MAX_TEXT_BYTES
+
+
+def test_emitted_ids_are_forgotten_least_recently_used_first():
+    assembler = ReplyAssembler(SESSION, max_tracked=2)
+
+    def emitted(message_id: str) -> bool:
+        return bool(assembler.feed(final_row(message_id=message_id)))
+
+    assert emitted("m1")
+    assert emitted("m2")
+    assert not emitted("m1")  # a duplicate, and it makes m1 the most recent
+    assert emitted("m3")  # evicts m2, the least recently used
+    assert not emitted("m1")
+    assert not emitted("m3")
+    assert emitted("m2")  # forgotten, so emitted again (the store dedupes it)
+
+
+def test_in_progress_messages_count_towards_the_bound(caplog):
+    assembler = ReplyAssembler(SESSION, max_tracked=2)
+    assembler.feed(ev("delta.text_append", session_id=SESSION, message_id="m1", text="lost"))
+    assembler.feed(final_row(message_id="m2"))
+    with caplog.at_level(logging.WARNING, logger="muse_discord_bridge.muse.events"):
+        assembler.feed(final_row(message_id="m3"))
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+    assert assembler.feed(ev("delta.message_done", session_id=SESSION, message_id="m1")) == []
+
+
+@pytest.mark.parametrize("max_tracked", [0, -1])
+def test_max_tracked_must_be_positive(max_tracked):
+    with pytest.raises(ValueError):
+        ReplyAssembler(SESSION, max_tracked=max_tracked)
+
+
+def test_a_correction_after_emitting_is_logged_not_emitted(caplog):
+    assembler = ReplyAssembler(SESSION)
+    assert assembler.feed(final_row(display_text="first"))
+    with caplog.at_level(logging.DEBUG, logger="muse_discord_bridge.muse.events"):
+        assert assembler.feed(final_row(display_text="corrected")) == []
+    [record] = caplog.records
+    assert record.levelno == logging.DEBUG
+    assert record.muse_message_id == "m1"
+    assert "corrected" not in record.getMessage()

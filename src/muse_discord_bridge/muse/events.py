@@ -8,16 +8,37 @@ service (design doc 13). Nothing here does I/O.
 
 from __future__ import annotations
 
+import logging
+import re
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 MAX_ID_LENGTH = 512
 """Longest session or message id accepted, in characters."""
 
+MAX_TEXT_BYTES = 64 * 1024
+"""Most UTF-8 bytes of not-yet-final text kept per message; the rest is dropped."""
+
+# C0 and C1 control characters except tab and newline, so relayed text cannot carry
+# terminal escapes, and lone surrogates, which cannot be encoded for Discord.
+_CONTROL_CHARACTERS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+
+_FINAL_EVENTS = frozenset(("delta.message_done", "message.assistant"))
+_REPLY_EVENTS = frozenset(("delta.message_start", "delta.text_append")) | _FINAL_EVENTS
+# Rows are numbered by the chat itself; every other event is on the live numbering.
+_ROW_EVENTS = frozenset(("message.user", "message.assistant"))
+
 
 @dataclass(frozen=True)
 class AssistantReply:
-    """One assistant message of a side chat, with its final text."""
+    """One assistant message of a side chat, with its final text.
+
+    ``session_id`` is the event's chat, else the assembler's. ``parent_message_id``
+    is the ``reply_to_message_id`` or ``parent_message_id`` of the message's events.
+    """
 
     session_id: str | None
     message_id: str
@@ -61,35 +82,181 @@ def event_message_id(event: dict) -> str | None:
     return _valid_id(payload.get("message_id") or event.get("message_id") or payload.get("id"))
 
 
-_REPLY_EVENTS = frozenset(
-    ("delta.message_start", "delta.text_append", "delta.message_done", "message.assistant")
-)
+def transcript_text(value: Any, message_id: str | None = None) -> str:
+    """The assistant text in a ``transcript`` field; "" when there is none.
 
-_ROW_EVENTS = frozenset(("message.user", "message.assistant"))
+    A string is returned as is. A structured transcript is
+    ``{"messages": [{"role", "id", "content": [{"type": "text", "text"}, ...]}, ...]}``:
+    only assistant messages count, only those whose ``id`` is ``message_id`` when it
+    is given, and of the last such message only the ``text`` items, one per line.
+    """
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, dict) or not isinstance(value.get("messages"), list):
+        return ""
+    assistants = [
+        message
+        for message in value["messages"]
+        if isinstance(message, dict)
+        and message.get("role") == "assistant"
+        and (message_id is None or message.get("id") == message_id)
+    ]
+    if not assistants or not isinstance(assistants[-1].get("content"), list):
+        return ""
+    return "\n".join(
+        item["text"]
+        for item in assistants[-1]["content"]
+        if isinstance(item, dict)
+        and item.get("type") == "text"
+        and isinstance(item.get("text"), str)
+    )
+
+
+def _strip_controls(text: str) -> str:
+    return _CONTROL_CHARACTERS.sub("", text)
+
+
+def _clean(text: str) -> str:
+    return _strip_controls(text).strip()
+
+
+def _completed_text(payload: dict, message_id: str) -> str:
+    """The first non-empty of ``display_text``, ``transcript`` and ``content``, or ""."""
+    for candidate in (
+        payload.get("display_text"),
+        transcript_text(payload.get("transcript"), message_id),
+        payload.get("content"),
+    ):
+        if isinstance(candidate, str) and (text := _clean(candidate)):
+            return text
+    return ""
 
 
 def _parent_id(payload: dict) -> str | None:
     return _valid_id(payload.get("reply_to_message_id") or payload.get("parent_message_id"))
 
 
+def _truncate_utf8(text: str, limit: int) -> str:
+    """At most ``limit`` UTF-8 bytes of ``text``, cut at a character boundary."""
+    encoded = text.encode("utf-8")
+    return text if len(encoded) <= limit else encoded[:limit].decode("utf-8", "ignore")
+
+
 class _InProgress:
-    """An assistant message seen but not yet final."""
+    """An assistant message seen but not final yet."""
 
     def __init__(self) -> None:
-        self.text = ""
+        self.streamed = ""
+        self.streamed_bytes = 0
+        self.truncated = False
+        self.row_text = ""  # From a message.assistant row not marked ready yet.
         self.parent_message_id: str | None = None
+
+    def append(self, delta: str) -> bool:
+        """Add streamed text up to MAX_TEXT_BYTES; True the first time text is dropped."""
+        room = MAX_TEXT_BYTES - self.streamed_bytes
+        kept = _truncate_utf8(delta, room)
+        self.streamed += kept
+        self.streamed_bytes += len(kept.encode("utf-8"))
+        if kept == delta or self.truncated:
+            return False
+        self.truncated = True
+        return True
 
 
 class ReplyAssembler:
-    """Follows one chat subscription and returns each assistant reply once, when final."""
+    """Follows one chat subscription and returns each assistant reply once, when final.
+
+    Use one assembler per subscription stream and feed it every ``event`` in
+    order. :meth:`feed` returns the replies that became final with that event:
+
+    * Only ``delta.message_start`` / ``delta.text_append`` / ``delta.message_done`` /
+      ``message.assistant`` events whose ``role`` is absent or ``"assistant"`` count.
+      ``message.user`` never does: the bridge's own posts come back as user
+      messages, and relaying them would loop. Status events, events of another
+      chat (when both sides name one), and malformed events are ignored.
+    * ``delta.text_append`` texts are joined per message id. A message is final on
+      ``delta.message_done`` or on a ``message.assistant`` row (unless the row says
+      ``display_text_ready: false``), whichever comes first. Its text is the first
+      non-empty of ``display_text``, ``transcript`` (see :func:`transcript_text`),
+      ``content``, a not-ready row's text, and the joined deltas.
+    * Control characters other than tab and newline, and lone surrogates, are
+      removed, and the text is trimmed. A final message with no text left is not
+      returned, but still counts as final.
+    * Each message id is returned at most once. A later ``message.assistant`` row
+      for a returned id (a correction) is only logged at DEBUG: editing the
+      relayed post is not supported yet.
+    * ``seq`` repeats are replays and are dropped. Message rows (``message.user``,
+      ``message.assistant``) and live events (deltas, statuses) are numbered
+      apart, so each is compared only with its own series, as upstream does.
+
+    Memory is bounded: at most ``max_tracked`` message ids (final or not) are
+    remembered, least recently seen forgotten first, and at most
+    :data:`MAX_TEXT_BYTES` of unfinished text is kept per message. A forgotten
+    id can be returned again; the store's dedupe on message id catches that.
+    """
 
     def __init__(self, session_id: str | None = None, *, max_tracked: int = 1024) -> None:
+        if max_tracked < 1:
+            raise ValueError("max_tracked must be at least 1")
         self._session_id = session_id
-        self._in_progress: dict[str, _InProgress] = {}
-        self._done: set[str] = set()
+        self._max_tracked = max_tracked
+        # Message id -> its unfinished state, or None once it is final.
+        self._tracked: OrderedDict[str, _InProgress | None] = OrderedDict()
         # Message rows carry the chat's own numbering; live delta and status events
         # carry another. Each is checked only against its own series.
         self._last_seq: dict[str, int] = {}
+
+    def feed(self, event: dict) -> list[AssistantReply]:
+        """Read one chat event; returns the replies that became final with it."""
+        if not isinstance(event, dict) or event.get("type") != "event":
+            return []
+        payload = event.get("payload")
+        if not isinstance(payload, dict) or not self._in_session(event) or self._replayed(event):
+            return []
+        name = event_name(event)
+        if name not in _REPLY_EVENTS or payload.get("role") not in (None, "assistant"):
+            return []
+        message_id = event_message_id(event)
+        if message_id is None:
+            return []
+        progress = self._progress(message_id)
+        if progress is None:
+            if name == "message.assistant":
+                log.debug(
+                    "ignoring a later row for a reply already final",
+                    extra={"session_id": self._session_id, "muse_message_id": message_id},
+                )
+            return []
+        progress.parent_message_id = _parent_id(payload) or progress.parent_message_id
+        if name == "delta.text_append" and isinstance(payload.get("text"), str):
+            first_cut = progress.append(_strip_controls(payload["text"]))
+            if first_cut:
+                log.warning(
+                    "reply text over %d bytes was cut",
+                    MAX_TEXT_BYTES,
+                    extra={"session_id": self._session_id, "muse_message_id": message_id},
+                )
+        if name == "message.assistant" and payload.get("display_text_ready") is False:
+            row_text = _completed_text(payload, message_id)
+            progress.row_text = _truncate_utf8(row_text, MAX_TEXT_BYTES) or progress.row_text
+            return []
+        if name not in _FINAL_EVENTS:
+            return []
+        self._tracked[message_id] = None
+        text = (
+            _completed_text(payload, message_id) or progress.row_text or _clean(progress.streamed)
+        )
+        if not text:
+            return []  # Nothing to relay; the id stays final so a later duplicate is dropped too.
+        return [
+            AssistantReply(
+                session_id=event_session_id(event) or self._session_id,
+                message_id=message_id,
+                text=text,
+                parent_message_id=progress.parent_message_id,
+            )
+        ]
 
     def _in_session(self, event: dict) -> bool:
         if not _raw_session_id(event):
@@ -111,35 +278,18 @@ class ReplyAssembler:
         self._last_seq[series] = seq
         return False
 
-    def feed(self, event: dict) -> list[AssistantReply]:
-        """Read one chat event; returns the replies that became final with it."""
-        if not isinstance(event, dict) or event.get("type") != "event":
-            return []
-        payload = event.get("payload")
-        if not isinstance(payload, dict) or not self._in_session(event) or self._replayed(event):
-            return []
-        name = event_name(event)
-        if name not in _REPLY_EVENTS or payload.get("role") not in (None, "assistant"):
-            return []
-        message_id = event_message_id(event)
-        if message_id is None or message_id in self._done:
-            return []
-        progress = self._in_progress.setdefault(message_id, _InProgress())
-        progress.parent_message_id = _parent_id(payload) or progress.parent_message_id
-        if name == "delta.text_append" and isinstance(payload.get("text"), str):
-            progress.text += payload["text"]
-        if name not in ("delta.message_done", "message.assistant"):
-            return []
-        del self._in_progress[message_id]
-        self._done.add(message_id)
-        text = payload.get("display_text")
-        if not isinstance(text, str):
-            text = progress.text
-        return [
-            AssistantReply(
-                session_id=event_session_id(event) or self._session_id,
-                message_id=message_id,
-                text=text,
-                parent_message_id=progress.parent_message_id,
-            )
-        ]
+    def _progress(self, message_id: str) -> _InProgress | None:
+        """The message's unfinished state (new if unseen), or None if it is final."""
+        if message_id in self._tracked:
+            self._tracked.move_to_end(message_id)
+            return self._tracked[message_id]
+        progress = _InProgress()
+        self._tracked[message_id] = progress
+        while len(self._tracked) > self._max_tracked:
+            dropped_id, dropped = self._tracked.popitem(last=False)
+            if dropped is not None:
+                log.warning(
+                    "forgot an unfinished reply to stay within max_tracked",
+                    extra={"session_id": self._session_id, "muse_message_id": dropped_id},
+                )
+        return progress
