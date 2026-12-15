@@ -188,6 +188,27 @@ class DiscordClientPort:
         except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
 
+    async def edit_message(self, thread_id: int, message_id: int, content: str) -> bool:
+        try:
+            thread = await self._thread(thread_id)
+            await thread.get_partial_message(message_id).edit(
+                content=content, allowed_mentions=discord.AllowedMentions.none()
+            )
+        except discord.NotFound:
+            return False  # the message, or its whole thread, was deleted
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+        return True
+
+    async def delete_message(self, thread_id: int, message_id: int) -> None:
+        try:
+            thread = await self._thread(thread_id)
+            await thread.get_partial_message(message_id).delete()
+        except discord.NotFound:
+            return  # already gone
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+
     async def _thread(self, thread_id: int) -> discord.Thread:
         channel = self._client.get_channel(thread_id)
         if channel is None:
