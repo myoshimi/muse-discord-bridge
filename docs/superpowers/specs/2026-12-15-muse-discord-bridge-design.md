@@ -340,6 +340,9 @@ Muse → Discord の本文は、Muse から読み直す手段がソケットに�
    `unknown` で終わったときも、サイドチャットができているかもしれないので購読を始める
 
 ワーカーは、キューが空になったら終わり、次の投稿で作り直す。停止の後に届いた投稿は記録しない。
+discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (10 章) より前に受けた投稿は、3 と 4 で
+記録するだけで送らず、起動の処理が古い順に積む。先に送ると、送信中の行を起動の処理が中断された
+送信と取り違えて `unknown` にしてしまい、前回の残りより新しい投稿が先に送られもする。
 
 `on_thread_create` は使わない。フォーラムの最初の投稿も `on_message` で届くので、
 対応表の作成は 3 で一か所にまとめる。
@@ -418,14 +421,26 @@ Discord へは Muse の返答本文をそのまま投稿する。2000 字を超�
 (再接続で `on_ready` がまた来ても、やり直さない)。
 
 1. `sending` のまま残った行を `unknown` にし (`Store.recover_interrupted`)、元の投稿に ⚠️ を付ける
-2. `inbound_messages` の `pending` の行を送信キューに積み直す。本文は Discord から読み直す。
-   消されていれば `failed` にする。Discord が読み直しに失敗したら `failed` にして ⚠️ を付ける。
-   起動の前に `on_message` で受けて既にキューにある行は積まない
+2. `inbound_messages` の `pending` の行を、message_id の古い順に送信キューに積む。この起動の後、
+   起動の処理より前に受けた投稿 (9.1) は手元の内容で送る。前回の残りは Discord から読み直す。
+   読み直した投稿は、`on_message` と同じ判定 (9.1 の 1。許可リストを含む) に通す。REST で読んだ作者は
+   ロールを持たない `User` なので、先にメンバーを引く (`get_member`、無ければ `fetch_member`)。
+   サーバを抜けていれば `author_left` として捨てる。判定に落ちたら `failed` にし、⚠️ は付けず、
+   INFO で作者の ID と理由だけをログに出す。消されていれば `failed` にする。読み直しの一時的な失敗は
+   送信と同じバックオフで上限まで再試行し、恒久的な失敗か上限で `failed` にして ⚠️ を付ける
 3. `Store.subscribable_threads` の全件を購読する
 4. `outbound_messages` の `pending` の行を、記録済みの分割の次から投稿し直す
 
+起動の処理が例外で失敗したら、終了コード 1 で止める (discord.py は `on_ready` の例外をログに出して
+動き続けるので、そのままだと何も中継しないまま動いて見える)。停止を始めた後の起動の処理は何もしない。
+
 Discord への投稿は discord.py がレート制限 (429) を扱う。5xx とネットワークの失敗は、
 1 秒から 30 秒の指数バックオフで 5 回まで再試行し、超えたら `failed`。403 / 404 などの 4xx はすぐ `failed`。
+分類できない例外も一時的な失敗として同じように扱う。
+時間切れなどで失敗した投稿が実は届いていることがあるので、分割ごとに決まった `nonce`
+(返答の ID と分割の番号の BLAKE2b、24 字) を付けて送る。discord.py は nonce を付けると
+`enforce_nonce` も付け、Discord は少し前に同じ nonce で作ったメッセージを作り直さずに返す。
+Discord が nonce を覚えているのは数分なので、再起動をまたいだ再開では二重になりうる。
 
 **構造化ログ**: 標準ライブラリの `logging` に JSON フォーマッタを付け、1 行 1 レコードで標準出力へ出す
 (systemd なら journald が拾う)。`thread_id`、`message_id`、`session_id`、`muse_message_id`、
@@ -445,7 +460,7 @@ Docker はソケットとグループの受け渡しが増えるので MVP で�
 **終了コード**: 0 は正常な停止。2 は再起動しても直らない設定の誤りで、設定の検証に落ちたとき、
 Discord がトークンを拒否したとき (`LoginFailure`)、Message Content Intent が無効なとき
 (`PrivilegedIntentsRequired`)。ユニットは 2 では再起動しない (`RestartPreventExitStatus=2`)。
-それ以外の失敗は 1 で、ユニットが再起動する。
+それ以外の失敗 (起動の処理の失敗を含む) は 1 で、ユニットが再起動する。
 
 ## 11. 設定 (環境変数)
 
@@ -482,7 +497,7 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。
 - `tests/fakes/fake_musegadget.py`: asyncio の Unix ソケットサーバで 3.2 のプロトコルを模す。
   送信への応答、購読のイベント列、エラー、途中切断を台本で指定できるようにする
 - Discord 側は、判定・変換・分割を純粋関数にしてテストする。`bridge` は `DiscordPort` という
-  小さな Protocol (`fetch_message`・`post`・`add_reaction`) 越しに Discord を使うので、偽物を
+  小さな Protocol (`fetch_message`・`post` (nonce 付き)・`add_reaction`) 越しに Discord を使うので、偽物を
   差し込める。discord.py での実装 (`discord_io/bot.py` の `DiscordClientPort`) は別にテストする
 - バックオフや停止の待ち時間は `Timing` で差し替え、テストでは数ミリ秒にする
 - `bridge` の結合テストで、ループ防止、重複排除 (同じ message_id の 2 回目、購読の再生)、
@@ -505,7 +520,7 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。
 
 調べるために、受けた生イベントを JSONL に書き出すデバッグ用の設定 (`BRIDGE_RECORD_EVENTS_PATH`) を
 用意する。1 行は `{"ts": 受けた時刻, "session_id": 購読したサイドチャット, "event": 生のイベント}`。
-ファイルは `0600` で作り、親のディレクトリが無ければ作る。書き出したファイルには会話の中身が入るので、
+ファイルは `0600` で作り (既にあれば開いた後に `0600` にする)、親のディレクトリが無ければ作る。書き出したファイルには会話の中身が入るので、
 リポジトリに入れない。
 
 ## 14. MVP までの実装ステップ
