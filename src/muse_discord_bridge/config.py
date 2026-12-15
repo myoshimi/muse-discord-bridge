@@ -17,6 +17,7 @@ DEFAULT_MUSEGADGET_SOCKET = Path("/run/musegadget/musegadget.sock")
 DEFAULT_DB_PATH = Path("data/bridge.sqlite3")
 DEFAULT_SUBSCRIPTION_IDLE_HOURS = 168.0  # 7 days
 BACKFILL_MAX_AGE_LIMIT_HOURS = 720.0  # 30 days; far more would overflow a timedelta
+SUBSCRIPTION_IDLE_LIMIT_HOURS = 8760.0  # 365 days; far more would overflow a timedelta
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 _TRUE = frozenset({"true", "1", "yes"})
 _FALSE = frozenset({"false", "0", "no"})
@@ -110,6 +111,10 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         problems,
         default=DEFAULT_SUBSCRIPTION_IDLE_HOURS,
     )
+    if idle_hours is not None and idle_hours > SUBSCRIPTION_IDLE_LIMIT_HOURS:
+        problems.append(
+            f"BRIDGE_SUBSCRIPTION_IDLE_HOURS must be at most {SUBSCRIPTION_IDLE_LIMIT_HOURS:g}"
+        )
 
     log_level = (text("LOG_LEVEL") or "INFO").upper()
     if log_level not in LOG_LEVELS:
