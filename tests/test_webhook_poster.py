@@ -8,21 +8,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import typing
+from datetime import timedelta
 from typing import Any
 
 import aiohttp
 import discord
 import pytest
 
-from muse_discord_bridge.bridge import DiscordError
+from muse_discord_bridge.bridge import DiscordError, DiscordPort
 from muse_discord_bridge.discord_io.access import AccessPolicy
 from muse_discord_bridge.discord_io.bot import BridgeBot
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.discord_io.webhook_poster import (
+    BOT_SAFE_METHODS,
     FALLBACK_NAME,
+    MANAGE_WEBHOOKS_HINT,
     WEBHOOK_NAME,
     WebhookPermissionError,
     WebhookPort,
+    WebhookSetupError,
     webhook_username,
 )
 from muse_discord_bridge.logging_setup import JsonFormatter
@@ -33,12 +38,14 @@ from tests.fakes.fake_discord import (
     THREAD_ID,
     USER_ID,
     FakeMember,
+    FakeMessage,
 )
 from tests.fakes.fake_port import FakeDiscordPort
 from tests.fakes.fake_webhook import (
     OTHER_USER_ID,
     WEBHOOK_TOKEN,
     FakeForum,
+    FakeHistoryThread,
     FakeWebhook,
     http_error,
 )
@@ -112,7 +119,13 @@ async def bot(recorder, forum, monkeypatch) -> Any:
     )
     client._connection.user = FakeMember(id=BOT_USER_ID, bot=True)
     monkeypatch.setattr(
-        client, "get_channel", lambda channel_id: forum if channel_id == FORUM_CHANNEL_ID else None
+        client,
+        "get_channel",
+        lambda channel_id: (
+            forum
+            if channel_id == FORUM_CHANNEL_ID
+            else forum.threads.setdefault(channel_id, FakeHistoryThread(id=channel_id))
+        ),
     )
     yield client
     await client.close()
@@ -282,6 +295,46 @@ async def test_without_manage_webhooks_a_post_fails_for_good(bot, forum, inner, 
     assert info.value.permanent is True
 
 
+@pytest.mark.parametrize(
+    "error",
+    [http_error(discord.Forbidden, 403, 50001), http_error(discord.NotFound, 404, 10003)],
+    ids=["not visible", "no such channel"],
+)
+async def test_a_forum_the_bot_cannot_see_fails_with_its_own_hint(
+    bot, inner, clock, monkeypatch, error
+):
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: None)
+
+    async def fetch_channel(channel_id: int) -> FakeForum:
+        raise error
+
+    monkeypatch.setattr(bot, "fetch_channel", fetch_channel)
+    port = make_port(bot, inner, Names("Mira"), clock)
+
+    with pytest.raises(WebhookSetupError) as info:
+        await port.prepare()
+
+    assert not isinstance(info.value, WebhookPermissionError)
+    assert "DISCORD_FORUM_CHANNEL_ID" in info.value.hint
+    assert info.value.hint != MANAGE_WEBHOOKS_HINT
+    assert info.value.permanent is True
+
+
+async def test_a_slow_name_lookup_does_not_hold_up_finding_the_webhook(bot, forum, inner):
+    names = Names("Mira")
+    names.delay = 0.2
+    port = WebhookPort(
+        bot, inner, forum_channel_id=FORUM_CHANNEL_ID, muse_name=names, name_timeout_s=5.0
+    )
+    preparing = asyncio.create_task(port.prepare())
+
+    async with asyncio.timeout(0.1):  # well before the name comes
+        while not forum.created:  # noqa: ASYNC110 - polls the fake
+            await asyncio.sleep(0.005)
+
+    await preparing
+
+
 async def test_prepare_leaves_a_passing_failure_to_the_first_post(bot, forum, inner, clock):
     forum.list_errors.append(http_error(discord.DiscordServerError, 503))
     port = make_port(bot, inner, Names("Mira"), clock)
@@ -390,16 +443,138 @@ async def test_reading_and_reacting_go_through_the_bot(bot, inner, clock):
     assert inner.reactions == [(THREAD_ID, 1, "x")]
 
 
-async def test_what_the_port_does_not_post_itself_goes_to_the_bot(bot, inner, clock):
-    # Other parts of the port (added later to DiscordPort) keep working with webhooks on.
-    inner.read_attachment = lambda url: f"read {url}"
+def test_every_part_of_the_port_is_decided_for_webhooks():
+    # A method added to DiscordPort later must be implemented for webhooks or declared safe
+    # to leave to the bot; it is never handed to the bot silently (the bot cannot edit or
+    # delete a webhook's messages).
+    for name in typing.get_protocol_members(DiscordPort):
+        assert name in vars(WebhookPort), f"WebhookPort does not decide {name!r}"
+    assert "__getattr__" not in vars(WebhookPort)
+    assert set(BOT_SAFE_METHODS) <= set(vars(WebhookPort))
+    assert "post" not in BOT_SAFE_METHODS
+
+
+async def test_typing_and_reading_attachments_go_through_the_bot(bot, inner, clock):
+    calls: list[tuple[str, object]] = []
+
+    async def typing_(thread_id: int) -> None:
+        calls.append(("typing", thread_id))
+
+    async def read_attachment(url: str) -> bytes:
+        calls.append(("read", url))
+        return b"data"
+
+    inner.typing = typing_
+    inner.read_attachment = read_attachment
     port = make_port(bot, inner, Names("Mira"), clock)
 
-    assert port.read_attachment("u") == "read u"
+    await port.typing(THREAD_ID)
+    assert await port.read_attachment("https://cdn.example.com/a.png") == b"data"
+
+    assert calls == [("typing", THREAD_ID), ("read", "https://cdn.example.com/a.png")]
     with pytest.raises(AttributeError):
-        port.no_such_method  # noqa: B018
-    with pytest.raises(AttributeError):  # not a RecursionError (copy and pickle do this)
-        WebhookPort.__new__(WebhookPort).post_anything  # noqa: B018
+        port.edit_anything  # noqa: B018
+
+
+# --- retries after a lost answer ---------------------------------------------------------
+
+
+async def test_a_retry_after_a_lost_answer_returns_the_post_that_went_through(
+    bot, forum, inner, clock
+):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    await port.prepare()
+    hook = forum.created[0]
+    hook.lost_answers = 1
+
+    with pytest.raises(DiscordError) as info:
+        await port.post(THREAD_ID, BODY, nonce="n0")
+    assert info.value.permanent is False
+    message_id = await port.post(THREAD_ID, BODY, nonce="n0")
+
+    assert len(hook.sent) == 1  # not posted twice
+    assert message_id == forum.threads[THREAD_ID].posted[0].id
+
+
+async def test_a_retry_after_a_failure_posts_again(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    await port.prepare()
+    hook = forum.created[0]
+    hook.errors.append(http_error(discord.DiscordServerError, 503))
+
+    with pytest.raises(DiscordError):
+        await port.post(THREAD_ID, BODY, nonce="n0")
+    message_id = await port.post(THREAD_ID, BODY, nonce="n0")
+
+    assert len(hook.sent) == 1
+    assert message_id == hook.messages[0].id
+
+
+async def test_only_the_same_text_from_our_webhook_counts_as_posted(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    await port.prepare()
+    hook = forum.created[0]
+    other = FakeWebhook(name="someone-else", threads=forum.threads)
+    await other.send(BODY, username="x", thread=discord.Object(id=THREAD_ID))
+    await hook.send("別の返答", username="Mira", thread=discord.Object(id=THREAD_ID))
+    hook.errors.append(http_error(discord.DiscordServerError, 503))
+
+    with pytest.raises(DiscordError):
+        await port.post(THREAD_ID, BODY, nonce="n0")
+    await port.post(THREAD_ID, BODY, nonce="n0")
+
+    assert [content for content, _ in hook.sent] == ["別の返答", BODY]
+
+
+async def test_the_history_is_read_only_on_a_retry(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+
+    await port.post(THREAD_ID, BODY, nonce="n0")
+    await port.post(THREAD_ID, BODY, nonce="n1")
+
+    assert forum.threads[THREAD_ID].history_calls == []
+    assert len(forum.created[0].sent) == 2
+
+
+async def test_a_retry_looks_only_at_messages_since_the_first_try(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    await port.prepare()
+    hook = forum.created[0]
+    thread = forum.threads.setdefault(THREAD_ID, FakeHistoryThread(id=THREAD_ID))
+    a_minute_ago = discord.utils.utcnow() - timedelta(minutes=1)
+    older_reply = FakeMessage(
+        channel=thread,
+        content=BODY,
+        webhook_id=hook.id,
+        id=discord.utils.time_snowflake(a_minute_ago),
+    )
+    thread.posted.append(older_reply)
+    tried_at = discord.utils.utcnow()
+    hook.errors.append(http_error(discord.DiscordServerError, 503))
+
+    with pytest.raises(DiscordError):
+        await port.post(THREAD_ID, BODY, nonce="n0")
+    await port.post(THREAD_ID, BODY, nonce="n0")
+
+    [(limit, after)] = forum.threads[THREAD_ID].history_calls
+    assert 10 <= limit <= 20
+    assert discord.utils.snowflake_time(after) <= tried_at  # a little before, for clock skew
+    assert discord.utils.snowflake_time(after) > a_minute_ago
+    assert len(hook.sent) == 1  # the older reply with the same text is not taken for this one
+
+
+async def test_a_failed_history_read_posts_anyway(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    await port.prepare()
+    hook = forum.created[0]
+    hook.lost_answers = 1
+    with pytest.raises(DiscordError):
+        await port.post(THREAD_ID, BODY, nonce="n0")
+    forum.threads[THREAD_ID].history_errors.append(http_error(discord.Forbidden, 403, 50013))
+
+    await port.post(THREAD_ID, BODY, nonce="n0")  # a duplicate rather than a lost reply
+
+    assert len(hook.sent) == 2
 
 
 async def test_the_webhook_token_and_the_body_are_never_logged(bot, forum, inner, clock, caplog):

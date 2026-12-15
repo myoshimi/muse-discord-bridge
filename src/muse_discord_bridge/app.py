@@ -1,9 +1,9 @@
 """Assembles the bridge from its parts and runs it until it is told to stop.
 
 Exit status: 0 after SIGTERM / SIGINT; 2 when Discord refuses the settings (the token,
-or the Message Content Intent is not enabled, or Manage Webhooks when replies go through a
-webhook), which restarting cannot fix; 1 for any other failure, including a bridge startup
-that failed.
+or the Message Content Intent is not enabled, or, when replies go through a webhook, the
+forum channel cannot be seen or Manage Webhooks is missing), which restarting cannot fix;
+1 for any other failure, including a bridge startup that failed.
 """
 
 from __future__ import annotations
@@ -21,11 +21,7 @@ from muse_discord_bridge.bridge import Bridge
 from muse_discord_bridge.config import Settings
 from muse_discord_bridge.discord_io.access import AccessPolicy
 from muse_discord_bridge.discord_io.bot import BridgeBot, DiscordClientPort
-from muse_discord_bridge.discord_io.webhook_poster import (
-    MANAGE_WEBHOOKS_HINT,
-    WebhookPermissionError,
-    WebhookPort,
-)
+from muse_discord_bridge.discord_io.webhook_poster import WebhookPort, WebhookSetupError
 from muse_discord_bridge.muse.client import MuseClient
 from muse_discord_bridge.store import Store, StoreError
 
@@ -66,8 +62,8 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
             if webhook_port is not None:
                 await webhook_port.prepare()
             await bridge.start()
-        except WebhookPermissionError:
-            log.error("replies cannot go through a webhook", extra={"hint": MANAGE_WEBHOOKS_HINT})
+        except WebhookSetupError as exc:
+            log.error("replies cannot go through a webhook", extra={"hint": exc.hint})
             bad_settings = True
             stop.set()
         except Exception:

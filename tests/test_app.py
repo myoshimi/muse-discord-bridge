@@ -283,3 +283,20 @@ async def test_without_manage_webhooks_the_app_exits_2_with_a_hint(webhook_setti
     hints = [getattr(r, "hint", "") for r in json_logs.records]
     assert any("Manage Webhooks" in hint for hint in hints)
     assert WEBHOOK_TOKEN not in json_logs.text
+
+
+async def test_a_forum_the_bot_cannot_see_exits_2_with_its_own_hint(
+    webhook_settings, json_logs, monkeypatch
+):
+    async def fetch_channel(self: Any, channel_id: int) -> Any:
+        raise http_error(discord.Forbidden, 403, 50001)
+
+    monkeypatch.setattr(WebhookBot, "get_channel", lambda self, channel_id: None)
+    monkeypatch.setattr(WebhookBot, "fetch_channel", fetch_channel, raising=False)
+
+    code = await asyncio.wait_for(app.run(webhook_settings, bot_factory=WebhookBot), 5)
+
+    assert code == 2
+    hints = [getattr(r, "hint", "") for r in json_logs.records]
+    assert any("DISCORD_FORUM_CHANNEL_ID" in hint for hint in hints)
+    assert not any("Manage Webhooks" in hint for hint in hints)

@@ -2,17 +2,21 @@
 
 Opt-in (``BRIDGE_POST_VIA_WEBHOOK=true``). :class:`WebhookPort` is the bridge's
 :class:`~muse_discord_bridge.bridge.DiscordPort`: it posts through one webhook the bot owns
-on the forum channel and leaves the rest of the port (reading, reacting) to the bot
-(``inner``).
+on the forum channel. Only the methods in :data:`BOT_SAFE_METHODS` (reading, reacting,
+typing) go to the bot (``inner``); every other part of the port must be written here,
+because the bot cannot edit or delete a webhook's messages.
 
 The bot needs **Manage Webhooks** on the forum channel to find or make the webhook.
 
 Webhook posts are never relayed back to Muse: ``filters.skip_reason`` drops any message
 with a ``webhook_id`` (design 10).
 
-Discord's webhook API takes no ``nonce``, so the nonce the bridge passes is not used: a
-post that went through but whose answer was lost (a timeout, a dropped connection) is
-posted again on the retry.
+Discord's webhook API takes no ``nonce``, so Discord cannot drop a retried post. Instead,
+when a post with a given nonce ended in an error, the next post with that nonce first reads
+the thread's recent messages and returns the one this webhook already posted with the same
+text, if any. That covers a retry by the bridge in this run. Not covered: a post retried
+after a restart, and discord.py's own retries inside one ``send`` (on 5xx and on a reset
+connection), either of which can post a reply twice.
 
 The webhook's token is a credential; nothing here logs the webhook object, its URL or the
 reply text.
@@ -24,6 +28,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta
 from typing import Any
 
 import discord
@@ -43,16 +48,32 @@ UNKNOWN_WEBHOOK = 10015  # Discord's JSON error code
 _REFUSED_PARTS = ("discord", "clyde")
 _REFUSED_NAMES = frozenset({"everyone", "here"})
 MANAGE_WEBHOOKS_HINT = "give the bot Manage Webhooks on the forum channel"
+FORUM_HINT = "check DISCORD_FORUM_CHANNEL_ID and that the bot can view that channel"
+# How a retry finds a post whose answer was lost: the thread's newest messages since a
+# little before the first try (Discord's clock and ours may differ a little).
+HISTORY_LIMIT = 15
+CLOCK_SKEW = timedelta(seconds=2)
+FORGET_FAILED_AFTER = timedelta(hours=1)
+
+# The parts of DiscordPort that are the same through the bot whether or not replies go
+# through a webhook. Anything else is written here (a test checks every Protocol member).
+BOT_SAFE_METHODS = frozenset({"fetch_message", "add_reaction", "typing", "read_attachment"})
 
 
-class WebhookPermissionError(DiscordError):
+class WebhookSetupError(DiscordError):
+    """The webhook cannot be found or made, and trying again will not help; ``hint`` says
+    what to change."""
+
+    def __init__(self, reason: str, hint: str) -> None:
+        super().__init__(f"{reason}: {hint}", permanent=True)
+        self.hint = hint
+
+
+class WebhookPermissionError(WebhookSetupError):
     """The bot may not list or make the forum channel's webhooks (no Manage Webhooks)."""
 
     def __init__(self) -> None:
-        super().__init__(
-            f"discord refused to manage the forum's webhooks: {MANAGE_WEBHOOKS_HINT}",
-            permanent=True,
-        )
+        super().__init__("discord refused to manage the forum's webhooks", MANAGE_WEBHOOKS_HINT)
 
 
 def _is_ours(hook: Any, bot_id: int | None) -> bool:
@@ -97,9 +118,10 @@ class WebhookPort:
         name_refresh_s: float = 3600.0,
         name_timeout_s: float = 5.0,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], datetime] = discord.utils.utcnow,
     ) -> None:
         self._client = client
-        self._inner = inner
+        self._inner: Any = inner  # may lack the methods later issues add to DiscordPort
         self._forum_channel_id = forum_channel_id
         self._muse_name = muse_name
         self._name_refresh_s = name_refresh_s
@@ -110,22 +132,23 @@ class WebhookPort:
         self._name: str | None = None
         self._name_asked_at: float | None = None
         self._name_lock = asyncio.Lock()
+        self._wall_clock = wall_clock
+        # nonce -> when its first post began, for posts that ended in an error
+        self._failed: dict[str, datetime] = {}
 
     async def prepare(self) -> None:
         """Find or make the webhook and ask for the Muse's name, before the first reply.
 
-        Raises :class:`WebhookPermissionError` without Manage Webhooks. Other failures are
-        logged and left to the first post.
+        Raises :class:`WebhookSetupError` when the forum cannot be seen or the bot lacks
+        Manage Webhooks. Other failures are logged and left to the first post.
         """
-        await self._username()
-        try:
-            await self._webhook()
-        except WebhookPermissionError:
-            raise
-        except DiscordError as exc:
+        hook, _ = await self._webhook_and_username()
+        if isinstance(hook, WebhookSetupError):
+            raise hook
+        if isinstance(hook, DiscordError):
             log.warning(
                 "could not set up the reply webhook yet; the first reply tries again",
-                extra={"error": str(exc)},
+                extra={"error": str(hook)},
             )
 
     async def fetch_message(self, thread_id: int, message_id: int) -> ForumMessage | Refused | None:
@@ -134,17 +157,36 @@ class WebhookPort:
     async def add_reaction(self, thread_id: int, message_id: int, emoji: str) -> None:
         await self._inner.add_reaction(thread_id, message_id, emoji)
 
-    def __getattr__(self, name: str) -> Any:
-        # Only for what is not defined here: the rest of the port (reading, reacting, and
-        # whatever DiscordPort gains later) stays with the bot.
-        if name.startswith("_"):
-            raise AttributeError(name)  # also ``_inner`` itself before __init__ set it
-        return getattr(self._inner, name)
+    async def typing(self, thread_id: int) -> None:
+        await self._inner.typing(thread_id)
+
+    async def read_attachment(self, url: str) -> bytes:
+        return await self._inner.read_attachment(url)
 
     async def post(self, thread_id: int, content: str, *, nonce: str) -> int:
-        # ``nonce`` is not used: webhooks do not take one (see the module docstring).
-        hook = await self._webhook()
-        username = await self._username()
+        hook, username = await self._webhook_and_username()
+        if isinstance(hook, BaseException):
+            raise hook
+        first_try = self._failed.get(nonce)
+        if first_try is not None:
+            posted = await self._already_posted(hook, thread_id, content, since=first_try)
+            if posted is not None:
+                del self._failed[nonce]
+                log.info(
+                    "the reply was posted before; not posting it again",
+                    extra={"thread_id": thread_id, "message_id": posted},
+                )
+                return posted
+        started = self._wall_clock()
+        try:
+            message_id = await self._send(hook, thread_id, content, username)
+        except BaseException:
+            self._remember_failed(nonce, started)
+            raise
+        self._failed.pop(nonce, None)
+        return message_id
+
+    async def _send(self, hook: Any, thread_id: int, content: str, username: str) -> int:
         try:
             message = await hook.send(
                 content,
@@ -164,6 +206,44 @@ class WebhookPort:
             raise _discord_error(exc) from exc
         return message.id
 
+    async def _webhook_and_username(self) -> tuple[Any, str]:
+        """The webhook (or the DiscordError that stopped it) and the name, looked up at
+        the same time: a slow name lookup must not hold up the webhook."""
+        hook, username = await asyncio.gather(
+            self._webhook(), self._username(), return_exceptions=True
+        )
+        if isinstance(username, BaseException):
+            raise username
+        if isinstance(hook, BaseException) and not isinstance(hook, DiscordError):
+            raise hook
+        return hook, username
+
+    def _remember_failed(self, nonce: str, started: datetime) -> None:
+        self._failed.setdefault(nonce, started)
+        too_old = started - FORGET_FAILED_AFTER
+        for old in [n for n, at in self._failed.items() if at < too_old]:
+            del self._failed[old]  # the bridge gave up on those
+
+    async def _already_posted(
+        self, hook: Any, thread_id: int, content: str, *, since: datetime
+    ) -> int | None:
+        """The ID of a message ``hook`` posted to the thread with ``content`` since
+        ``since``, or None. A failed lookup is None too: a duplicate beats a lost reply."""
+        after = discord.Object(id=discord.utils.time_snowflake(since - CLOCK_SKEW))
+        try:
+            thread: Any = self._client.get_channel(thread_id)
+            if thread is None:
+                thread = await self._client.fetch_channel(thread_id)
+            async for message in thread.history(limit=HISTORY_LIMIT, after=after):
+                if message.webhook_id == hook.id and message.content == content:
+                    return message.id
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            log.warning(
+                "could not check whether a retried reply was posted; posting it",
+                extra={"thread_id": thread_id, "error": repr(_discord_error(exc))},
+            )
+        return None
+
     async def _webhook(self) -> Any:
         async with self._hook_lock:
             if self._hook is None:
@@ -173,10 +253,19 @@ class WebhookPort:
     async def _find_or_make(self) -> Any:
         bot_user = self._client.user
         bot_id = bot_user.id if bot_user else None
-        try:
-            forum: Any = self._client.get_channel(self._forum_channel_id)
-            if forum is None:
+        forum: Any = self._client.get_channel(self._forum_channel_id)
+        if forum is None:
+            try:
                 forum = await self._client.fetch_channel(self._forum_channel_id)
+            except (discord.Forbidden, discord.NotFound) as exc:
+                log.error(
+                    "cannot see the forum channel to post replies through a webhook",
+                    extra={"channel_id": self._forum_channel_id, "hint": FORUM_HINT},
+                )
+                raise WebhookSetupError("cannot see the forum channel", FORUM_HINT) from exc
+            except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+                raise _discord_error(exc) from exc
+        try:
             for hook in await forum.webhooks():
                 if _is_ours(hook, bot_id):
                     return hook
