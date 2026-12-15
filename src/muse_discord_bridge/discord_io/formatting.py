@@ -5,11 +5,22 @@ from __future__ import annotations
 import re
 
 from muse_discord_bridge.discord_io.models import Attachment, ForumMessage
+from muse_discord_bridge.muse.events import comparable_text
 
 STARTER_NOTE = (
     "このサイドチャットは Discord のフォーラムスレッドと連携しています。"
     "あなたの返答は、そのスレッドへ投稿されます。"
 )
+
+
+SENT_PREFIX = "[Discord] スレッド「"
+"""How every message the bridge sends to Muse begins (see :func:`format_for_muse`). The
+echo of such a send comes back as a ``message.user`` row that starts the same way."""
+
+
+def is_bridge_send(text: str) -> bool:
+    """Whether ``text`` begins like a message this bridge sent to Muse (its own echo)."""
+    return comparable_text(text).startswith(SENT_PREFIX)
 
 
 def format_for_muse(msg: ForumMessage) -> str:
@@ -20,7 +31,7 @@ def format_for_muse(msg: ForumMessage) -> str:
     out when there is no text, so an attachments-only post has no empty gap.
     """
     lines = [
-        f"[Discord] スレッド「{msg.thread_title}」 "
+        f"{SENT_PREFIX}{msg.thread_title}」 "
         f"(thread_id: {msg.thread_id}, message_id: {msg.message_id})"
     ]
     if msg.is_starter:
@@ -31,6 +42,19 @@ def format_for_muse(msg: ForumMessage) -> str:
     if msg.attachments:
         lines += ["", "添付:", *(_attachment_line(a) for a in msg.attachments)]
     return "\n".join(lines)
+
+
+MUSE_USER_HEADER = "**\N{MOBILE PHONE} Muse アプリのユーザーが送ったメッセージ**"
+
+
+def format_muse_user_message(text: str) -> str:
+    """Render a message a person typed in the Muse app for the Discord thread.
+
+    A header names where it came from, and the text is quoted so it cannot be mistaken
+    for a Muse reply. Mentions are disabled when it is posted, whatever the text says.
+    """
+    quoted = "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
+    return f"{MUSE_USER_HEADER}\n{quoted}"
 
 
 def _attachment_line(attachment: Attachment) -> str:

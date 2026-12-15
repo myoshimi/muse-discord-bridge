@@ -25,7 +25,7 @@ from muse_discord_bridge.bridge import (
     Timing,
     chunk_nonce,
 )
-from muse_discord_bridge.discord_io.formatting import format_for_muse
+from muse_discord_bridge.discord_io.formatting import format_for_muse, format_muse_user_message
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import MuseClient
 from muse_discord_bridge.store import Store, text_sha256
@@ -187,6 +187,7 @@ async def test_a_new_thread_is_sent_then_subscribed_and_the_reply_posted_back(
 
     posts = await port.wait_posts(1)
     assert posts == [Post(THREAD_ID, "お返事です", posts[0].message_id)]
+    assert posts[0].username is None
     await wait_until(lambda: outbound_state(store, "a-1") == "posted")
     assert store.get_outbound("a-1").discord_message_ids == [posts[0].message_id]
 
@@ -1762,3 +1763,226 @@ async def test_a_correction_of_an_earlier_reply_does_not_stop_typing(
     )
 
     assert indicator.active == {session}
+
+
+# --- messages typed in the Muse app (#17) -------------------------------------------------
+
+
+def user_event(session_id: str, message_id: str, text: str) -> dict[str, Any]:
+    event = reply_event(session_id, message_id, text)
+    event["event"] = "message.user"
+    event["payload"]["role"] = "user"
+    return event
+
+
+@pytest.fixture
+async def relaying(fake, store, port) -> AsyncIterator[Bridge]:
+    """A bridge with BRIDGE_RELAY_MUSE_USER_MESSAGES on."""
+    b = make_bridge(fake, store, port, relay_muse_user_messages=True)
+    await b.start()
+    yield b
+    await b.stop()
+
+
+async def test_a_person_typing_in_the_muse_app_is_posted_marked_and_quoted(
+    fake, store, port, relaying
+):
+    sub, session = await subscribed(fake, store, relaying)
+
+    await sub.push(user_event(session, "app-1", "アプリから\n二行目"))
+
+    posts = await port.wait_posts(1)
+    assert posts[0].thread_id == THREAD_ID
+    assert posts[0].content == format_muse_user_message("アプリから\n二行目")
+    assert posts[0].username == "Muse アプリ"  # not the Muse's name in webhook mode
+    assert posts[0].content.startswith("**")
+    assert "> アプリから\n> 二行目" in posts[0].content
+    await wait_until(lambda: outbound_state(store, "user:app-1") == "posted")
+
+
+async def test_the_echo_of_our_own_send_is_not_posted_by_its_acknowledged_id(
+    fake, store, port, relaying
+):
+    msg = forum_message()
+    relaying.handle_message(msg)
+    await fake.wait_sent(1)
+    session = session_of(store)
+    sub = await fake.wait_subscribed(session)
+    await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+    ack_id = store.get_inbound(msg.message_id).muse_message_id
+
+    await sub.push(user_event(session, ack_id, "(a different rendering of our text)"))
+    await sub.push(reply_event(session, "a-1", "返答"))
+
+    await port.wait_posts(1)
+    await asyncio.sleep(0.02)
+    assert [p.content for p in port.posts] == ["返答"]
+
+
+async def test_the_echo_is_recognised_by_its_text_when_the_id_does_not_match(
+    fake, store, port, relaying
+):
+    msg = forum_message()
+    relaying.handle_message(msg)
+    await fake.wait_sent(1)
+    session = session_of(store)
+    sub = await fake.wait_subscribed(session)
+    await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+
+    await sub.push(user_event(session, "some-other-id", format_for_muse(msg) + "  "))
+    await sub.push(reply_event(session, "a-1", "返答"))
+
+    await port.wait_posts(1)
+    await asyncio.sleep(0.02)
+    assert [p.content for p in port.posts] == ["返答"]
+
+
+async def test_a_replayed_user_message_is_posted_once(fake, store, port, relaying):
+    sub, session = await subscribed(fake, store, relaying)
+    event = user_event(session, "app-1", "一度だけ")
+    await sub.push(event)
+    await port.wait_posts(1)
+    await wait_until(lambda: outbound_state(store, "user:app-1") == "posted")
+
+    fake.script_subscribe(session, FakeSubscribeScript(replay=(event,)))
+    await fake.end_subscriptions(session)
+    await wait_until(lambda: [r.get("op") for r in fake.requests].count("subscribe_chat") == 2)
+    await fake.wait_subscribed(session)
+    await asyncio.sleep(0.02)
+
+    assert len(port.posts) == 1
+
+
+async def test_user_messages_and_replies_are_posted_in_arrival_order(fake, store, port, relaying):
+    sub, session = await subscribed(fake, store, relaying)
+
+    await sub.push(user_event(session, "app-1", "質問"))
+    await sub.push(reply_event(session, "a-1", "答え"))
+    await sub.push(user_event(session, "app-2", "追加"))
+
+    posts = await port.wait_posts(3)
+    assert ["質問" in posts[0].content, posts[1].content, "追加" in posts[2].content] == [
+        True,
+        "答え",
+        True,
+    ]
+
+
+async def test_nothing_is_posted_while_a_send_to_the_chat_is_unknown(
+    fake, store, port, relaying, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    fake.script_send(NoReply())
+    msg = forum_message()
+    relaying.handle_message(msg)
+    await port.wait_reactions(1)
+    assert store.get_inbound(msg.message_id).state == "unknown"
+    session = session_of(store)
+    fake.known_sessions.add(session)
+    sub = await fake.wait_subscribed(session)
+
+    await sub.push(user_event(session, "maybe-ours", "who typed this?"))
+    await sub.push(reply_event(session, "a-1", "返答"))
+
+    await port.wait_posts(1)
+    await asyncio.sleep(0.02)
+    assert [p.content for p in port.posts] == ["返答"]
+    assert store.get_outbound("user:maybe-ours") is None
+    assert any("may be the echo" in r.getMessage() for r in caplog.records)
+
+
+async def test_nothing_is_posted_when_an_acknowledgement_named_no_id(fake, store, port, relaying):
+    fake.script_send(ack(None))
+    msg = forum_message()
+    relaying.handle_message(msg)
+    await fake.wait_sent(1)
+    session = session_of(store)
+    sub = await fake.wait_subscribed(session)
+    await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+
+    await sub.push(user_event(session, "maybe-ours", "who typed this?"))
+    await sub.push(reply_event(session, "a-1", "返答"))
+
+    await port.wait_posts(1)
+    await asyncio.sleep(0.02)
+    assert [p.content for p in port.posts] == ["返答"]
+
+
+async def test_user_messages_are_not_posted_unless_turned_on(fake, store, port, bridge):
+    sub, session = await subscribed(fake, store, bridge)
+
+    await sub.push(user_event(session, "app-1", "from the app"))
+    await sub.push(reply_event(session, "a-1", "返答"))
+
+    await port.wait_posts(1)
+    await asyncio.sleep(0.02)
+    assert [p.content for p in port.posts] == ["返答"]
+    assert store.get_outbound("user:app-1") is None
+
+
+async def test_an_unposted_user_message_is_posted_after_a_restart(fake, store, port, db_path):
+    """A message accepted but not posted (pending) is picked up again at start."""
+    sub_store = store
+    sub_store.ensure_thread(
+        thread_id=THREAD_ID, forum_channel_id=FORUM_ID, guild_id=GUILD_ID, title="t"
+    )
+    session = session_of(store)
+    body = format_muse_user_message("途中")
+    assert store.accept_outbound("user:app-9", session, body) is not None
+    b = make_bridge(fake, store, port, relay_muse_user_messages=True)
+    await b.start()
+    try:
+        posts = await port.wait_posts(1)
+        assert posts[0].content == body
+    finally:
+        await b.stop()
+
+
+async def test_the_replayed_echo_of_a_send_before_a_restart_is_not_posted(
+    fake, store, port, db_path
+):
+    """After a restart nothing is in memory, and the replayed row has another id."""
+    first = make_bridge(fake, store, port, relay_muse_user_messages=True)
+    await first.start()
+    msg = forum_message()
+    first.handle_message(msg)
+    await fake.wait_sent(1)
+    session = session_of(store)
+    await fake.wait_subscribed(session)
+    await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+    await first.stop()
+
+    echo = user_event(session, "not-the-ack-id", format_for_muse(msg))
+    fake.script_subscribe(session, FakeSubscribeScript(replay=(echo,)))
+    fake.known_sessions.add(session)
+    second = make_bridge(fake, store, port, relay_muse_user_messages=True)
+    await second.start()
+    try:
+        await wait_until(lambda: [r.get("op") for r in fake.requests].count("subscribe_chat") == 2)
+        sub = await fake.wait_subscribed(session)
+        await sub.push(reply_event(session, "a-1", "返答"))
+        await port.wait_posts(1)
+        await asyncio.sleep(0.02)
+        assert [p.content for p in port.posts] == ["返答"]
+    finally:
+        await second.stop()
+
+
+async def test_the_first_block_by_an_unidentified_send_is_logged_at_info_once(
+    fake, store, port, relaying, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    fake.script_send(NoReply())
+    relaying.handle_message(forum_message())
+    await port.wait_reactions(1)
+    session = session_of(store)
+    fake.known_sessions.add(session)
+    sub = await fake.wait_subscribed(session)
+
+    await sub.push(user_event(session, "x-1", "one"))
+    await sub.push(user_event(session, "x-2", "two"))
+    await sub.push(reply_event(session, "a-1", "返答"))
+    await port.wait_posts(1)
+
+    levels = [r.levelno for r in caplog.records if "may be the echo" in r.getMessage()]
+    assert levels == [logging.INFO, logging.DEBUG]

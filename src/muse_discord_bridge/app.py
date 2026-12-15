@@ -108,6 +108,7 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
             else None
         ),
         edit_corrections=settings.edit_corrections,
+        relay_muse_user_messages=settings.relay_muse_user_messages,
     )
     # The cursors are read now, before Discord starts delivering posts (issue #13).
     backfill = Backfill(

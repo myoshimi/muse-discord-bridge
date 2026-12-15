@@ -164,13 +164,19 @@ class WebhookPort:
     async def read_attachment(self, url: str) -> bytes:
         return await self._inner.read_attachment(url)
 
-    async def post(self, thread_id: int, content: str, *, nonce: str) -> int:
-        hook, username = await self._webhook_and_username()
+    async def post(
+        self, thread_id: int, content: str, *, nonce: str, username: str | None = None
+    ) -> int:
+        """Post as ``username`` when given (the Muse's name otherwise)."""
+        hook, muse_username = await self._webhook_and_username()
+        username = webhook_username(username) if username else muse_username
         if isinstance(hook, BaseException):
             raise hook
         first_try = self._failed.get(nonce)
         if first_try is not None:
-            posted = await self._already_posted(hook, thread_id, content, since=first_try)
+            posted = await self._already_posted(
+                hook, thread_id, content, since=first_try, username=username
+            )
             if posted is not None:
                 del self._failed[nonce]
                 log.info(
@@ -261,7 +267,7 @@ class WebhookPort:
             del self._failed[old]  # the bridge gave up on those
 
     async def _already_posted(
-        self, hook: Any, thread_id: int, content: str, *, since: datetime
+        self, hook: Any, thread_id: int, content: str, *, since: datetime, username: str
     ) -> int | None:
         """The ID of a message ``hook`` posted to the thread with ``content`` since
         ``since``, or None. A failed lookup is None too: a duplicate beats a lost reply."""
@@ -271,7 +277,12 @@ class WebhookPort:
             if thread is None:
                 thread = await self._client.fetch_channel(thread_id)
             async for message in thread.history(limit=HISTORY_LIMIT, after=after):
-                if message.webhook_id == hook.id and message.content == content:
+                if (
+                    message.webhook_id == hook.id
+                    and message.content == content
+                    # A person's message and a reply with the same text are not each other's.
+                    and getattr(message.author, "name", username) == username
+                ):
                     return message.id
         except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
             log.warning(

@@ -19,7 +19,12 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
-from muse_discord_bridge.discord_io.formatting import format_for_muse, split_for_discord
+from muse_discord_bridge.discord_io.formatting import (
+    format_for_muse,
+    format_muse_user_message,
+    is_bridge_send,
+    split_for_discord,
+)
 from muse_discord_bridge.discord_io.images import load_image
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import (
@@ -30,7 +35,13 @@ from muse_discord_bridge.muse.client import (
     MuseSendUnknown,
     MuseSubscriptionError,
 )
-from muse_discord_bridge.muse.events import AssistantCorrection, AssistantReply, ReplyAssembler
+from muse_discord_bridge.muse.events import (
+    AssistantCorrection,
+    AssistantReply,
+    ReplyAssembler,
+    UserMessage,
+    comparable_text,
+)
 from muse_discord_bridge.store import OutboundRecord, Store, text_sha256
 from muse_discord_bridge.typing_indicator import TypingIndicator
 
@@ -68,8 +79,13 @@ class DiscordPort(Protocol):
 
         Raises :class:`DiscordError` when Discord cannot be asked."""
 
-    async def post(self, thread_id: int, content: str, *, nonce: str) -> int:
+    async def post(
+        self, thread_id: int, content: str, *, nonce: str, username: str | None = None
+    ) -> int:
         """Post ``content`` to the thread with every mention disabled; the new message's ID.
+
+        ``username`` names who the post is from when the port can choose (a webhook); the
+        bot's own port ignores it. None: the usual name (the Muse's).
 
         ``nonce`` is enforced by Discord: a second post with the same nonce shortly after the
         first is not created again, so a retry after a lost answer does not post twice.
@@ -135,6 +151,16 @@ class Timing:
     idle_check_s: float = 600.0
 
 
+SENT_TEXTS_KEPT = 64
+"""How many of the latest texts sent to a side chat are kept to recognise their echoes."""
+
+USER_MESSAGE_USERNAME = "Muse アプリ"
+"""Who a message typed in the Muse app is posted as through a webhook: not the Muse."""
+
+USER_MESSAGE_KEY_PREFIX = "user:"
+"""Prefix of the ``outbound_messages`` key of a message typed in the Muse app (#17)."""
+
+
 def chunk_nonce(muse_message_id: str, index: int) -> str:
     """The Discord nonce of chunk ``index`` of a reply: the same on every try (25 chars max)."""
     return hashlib.blake2b(f"{muse_message_id}:{index}".encode(), digest_size=12).hexdigest()
@@ -182,6 +208,7 @@ class Bridge:
         record_events_path: Path | None = None,
         subscription_idle: timedelta | None = None,
         edit_corrections: bool = False,
+        relay_muse_user_messages: bool = False,
         timing: Timing | None = None,
         typing_indicator: TypingIndicator | None = None,
     ) -> None:
@@ -189,7 +216,10 @@ class Bridge:
         for this long (None: never); the next post in the thread opens it again.
 
         ``edit_corrections``: edit the Discord messages of a reply Muse corrected later
-        (#16). Off by default until design 13 item 9 is checked on a real device."""
+        (#16). Off by default until design 13 item 9 is checked on a real device.
+
+        ``relay_muse_user_messages``: post what a person typed in the side chat from the
+        Muse app to the thread (#17). Off by default until design 13 item 11 is checked."""
         self._store = store
         self._muse = muse
         self._discord = discord
@@ -197,6 +227,11 @@ class Bridge:
         self._timing = timing or Timing()
         self._idle_after = subscription_idle
         self._edit_corrections = edit_corrections
+        self._relay_user_messages = relay_muse_user_messages
+        # What was sent to each side chat lately (comparable_text): the echo of a send is
+        # also told by its text, should its message id not match the acknowledged one.
+        self._unidentified_noted: set[str] = set()  # sessions already told about at INFO
+        self._sent_texts: dict[str, deque[str]] = {}
         self._idle_watch: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
         self._inbound = _SerialQueues(self._stopping)
@@ -386,6 +421,9 @@ class Bridge:
             "session_id": mapping.session_id,
             "length": len(text),
         }
+        if self._relay_user_messages:
+            sent = self._sent_texts.setdefault(mapping.session_id, deque(maxlen=SENT_TEXTS_KEPT))
+            sent.append(comparable_text(text))
         while True:
             if msg.thread_id in self._deleted:
                 # Its replies could not be posted anywhere, and nobody is left to warn.
@@ -584,11 +622,16 @@ class Bridge:
                 async with self._muse.subscribe(session_id) as events:
                     opened_at = loop.time()
                     # Replies already relayed come again in a replay; the store drops them.
-                    assembler = ReplyAssembler(session_id)
+                    assembler = ReplyAssembler(
+                        session_id, relay_user_messages=self._relay_user_messages
+                    )
                     async for event in events:
                         self._record(session_id, event)
                         self._typing.observe(thread_id, session_id, event)
                         for reply in assembler.feed(event):
+                            if isinstance(reply, UserMessage):
+                                self._accept_user_message(thread_id, reply)
+                                continue
                             if isinstance(reply, AssistantReply):
                                 # A new reply ends the turn; a correction of an old one does not.
                                 self._typing.replied(session_id)
@@ -686,6 +729,46 @@ class Bridge:
             )
             self._record_events_path = None
 
+    def _accept_user_message(self, thread_id: int, message: UserMessage) -> None:
+        """Queue a ``message.user`` row for the thread unless it may be an echo of our own send.
+
+        Posting an echo would repeat every Discord post in its thread, so any doubt means
+        not posting (logged at DEBUG): the row's id is one a send was acknowledged with, or
+        its text is one sent lately, or some send to the chat has no known id (see
+        :meth:`Store.has_unidentified_send`). A person's message is then queued like a
+        reply, under the key ``user:<message id>`` of ``outbound_messages``, so the same
+        worker keeps the order and a replay of the subscription is dropped by the store.
+        """
+        fields = {"session_id": message.session_id, "muse_message_id": message.message_id}
+        if self._store.is_own_muse_message(message.session_id, message.message_id):
+            log.debug("not relaying a user message: the echo of our own send", extra=fields)
+            return
+        if is_bridge_send(message.text):
+            log.debug("not relaying a user message: it begins like a send of ours", extra=fields)
+            return
+        if comparable_text(message.text) in self._sent_texts.get(message.session_id, ()):
+            log.debug("not relaying a user message: its text was sent by us", extra=fields)
+            return
+        if self._store.has_unidentified_send(message.session_id):
+            level = logging.DEBUG
+            if message.session_id not in self._unidentified_noted:
+                self._unidentified_noted.add(message.session_id)
+                level = logging.INFO
+            log.log(
+                level,
+                "not relaying a user message: it may be the echo of a send with no known id",
+                extra=fields,
+            )
+            return
+        record = self._store.accept_outbound(
+            USER_MESSAGE_KEY_PREFIX + message.message_id,
+            message.session_id,
+            format_muse_user_message(message.text),
+        )
+        if record is None:
+            return
+        self._outbound.submit(message.session_id, partial(self._post, thread_id, record))
+
     def _accept_reply(self, thread_id: int, reply: AssistantReply | AssistantCorrection) -> None:
         if isinstance(reply, AssistantCorrection):
             if not self._edit_corrections:
@@ -709,6 +792,10 @@ class Bridge:
         chunks = split_for_discord(record.body)
         posted = len(record.discord_message_ids)
         fields = {"thread_id": thread_id, "session_id": record.session_id, "muse_message_id": key}
+        # A person's message must not appear under the Muse's name in webhook mode.
+        extra = (
+            {"username": USER_MESSAGE_USERNAME} if key.startswith(USER_MESSAGE_KEY_PREFIX) else {}
+        )
         while posted < len(chunks):
             if thread_id in self._deleted:
                 self._store.mark_outbound_failed(key, "the thread was deleted")
@@ -719,7 +806,7 @@ class Bridge:
                 return
             try:
                 message_id = await self._discord.post(
-                    thread_id, chunks[posted], nonce=chunk_nonce(key, posted)
+                    thread_id, chunks[posted], nonce=chunk_nonce(key, posted), **extra
                 )
             except Exception as exc:
                 if isinstance(exc, DiscordError) and exc.permanent:

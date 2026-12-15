@@ -34,6 +34,7 @@ class Post:
     content: str
     message_id: int
     nonce: str = field(default="", compare=False)
+    username: str | None = field(default=None, compare=False)
 
 
 class FakeDiscordPort:
@@ -95,7 +96,9 @@ class FakeDiscordPort:
             raise self._fetch_script.popleft()
         return self.messages.get(message_id)
 
-    async def post(self, thread_id: int, content: str, *, nonce: str) -> int:
+    async def post(
+        self, thread_id: int, content: str, *, nonce: str, username: str | None = None
+    ) -> int:
         self.nonces.append(nonce)
         self.posting += 1
         await self._notify()
@@ -106,7 +109,7 @@ class FakeDiscordPort:
         if self._post_script:
             raise self._post_script.popleft()
         message_id = next(self._ids)
-        self.posts.append(Post(thread_id, content, message_id, nonce))
+        self.posts.append(Post(thread_id, content, message_id, nonce, username))
         self.shown[message_id] = content
         await self._notify()
         return message_id

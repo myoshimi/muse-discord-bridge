@@ -5,8 +5,10 @@ from datetime import UTC, datetime
 import pytest
 
 from muse_discord_bridge.discord_io.formatting import (
+    SENT_PREFIX,
     STARTER_NOTE,
     format_for_muse,
+    is_bridge_send,
     split_for_discord,
 )
 from muse_discord_bridge.discord_io.models import Attachment, ForumMessage
@@ -328,3 +330,17 @@ def test_split_does_not_reopen_with_a_cut_opening_line():
     assert_valid_chunks(chunks, 11)
     assert not any(chunk.endswith("\n```") for chunk in chunks)
     assert not any(chunk.startswith("```pyth\n") for chunk in chunks)
+
+
+@pytest.mark.parametrize("starter", [False, True])
+@pytest.mark.parametrize("title", ["質問スレッド", "", "  空白 \n改行", "「」"])
+def test_everything_sent_to_muse_is_recognised_as_a_send_of_ours(starter, title):
+    msg = dataclasses.replace(BASE, is_starter=starter, thread_title=title, attachments=(PNG,))
+    assert format_for_muse(msg).startswith(SENT_PREFIX)
+    assert is_bridge_send(format_for_muse(msg))
+    assert is_bridge_send("  " + format_for_muse(msg))
+
+
+def test_ordinary_text_is_not_a_send_of_ours():
+    assert not is_bridge_send("こんにちは")
+    assert not is_bridge_send("[Discord] とだけ打った")

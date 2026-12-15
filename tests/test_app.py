@@ -384,6 +384,25 @@ async def test_the_edit_corrections_setting_reaches_the_bridge(settings, monkeyp
     assert seen["edit_corrections"] is enabled
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_the_relay_muse_user_messages_setting_reaches_the_bridge(
+    settings, monkeypatch, enabled
+):
+    seen: dict[str, Any] = {}
+    real_bridge = app.Bridge
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs)
+        return real_bridge(*args, **kwargs)
+
+    monkeypatch.setattr(app, "Bridge", spy)
+    FakeBot.start_error = RuntimeError("stop right after the wiring")
+
+    await app.run(replace(settings, relay_muse_user_messages=enabled), bot_factory=FakeBot)
+
+    assert seen["relay_muse_user_messages"] is enabled
+
+
 async def test_threads_closed_or_deleted_while_down_are_applied_before_the_read_back(
     settings, monkeypatch
 ):

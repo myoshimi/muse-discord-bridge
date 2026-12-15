@@ -866,3 +866,56 @@ def test_a_reply_posted_long_after_it_came_counts_from_the_post(store, clock):
 def test_text_sha256_ignores_whitespace_only_differences():
     assert text_sha256("a  b \n\n\n\nc") == text_sha256("a b\n\nc")
     assert text_sha256("a b\n\nc") != text_sha256("a b\n\nd")
+
+
+# --- telling our own sends from a person's messages (#17) ---------------------------------
+
+
+def _inbound(store, message_id, state, muse_id=None, thread_id=100):
+    add_thread(store, thread_id)
+    store.accept_inbound(message_id, thread_id)
+    if state == "pending":
+        return
+    store.mark_inbound_sending(message_id)
+    if state == "sent":
+        store.mark_inbound_sent(message_id, muse_id)
+    elif state == "unknown":
+        store.mark_inbound_unknown(message_id, "x")
+
+
+def test_is_own_muse_message_matches_an_acknowledged_id_of_that_session_only(store):
+    _inbound(store, 1, "sent", "muse-1")
+    session = store.get_thread(100).session_id
+    assert store.is_own_muse_message(session, "muse-1") is True
+    assert store.is_own_muse_message(session, "muse-2") is False
+    assert store.is_own_muse_message("another-session", "muse-1") is False
+
+
+@pytest.mark.parametrize(
+    ("state", "muse_id", "expected"),
+    [
+        ("sent", "muse-1", False),
+        ("sent", None, True),
+        ("unknown", None, True),
+        ("sending", None, True),
+        ("pending", None, False),
+    ],
+)
+def test_has_unidentified_send(store, state, muse_id, expected):
+    _inbound(store, 1, state, muse_id)
+    assert store.has_unidentified_send(store.get_thread(100).session_id) is expected
+
+
+def test_an_old_unidentified_send_stops_blocking_after_ten_minutes(store, clock):
+    _inbound(store, 1, "unknown")
+    _inbound(store, 2, "sent", None)
+    session = store.get_thread(100).session_id
+    assert store.has_unidentified_send(session) is True
+    clock.advance(11 * 60)
+    assert store.has_unidentified_send(session) is False
+
+
+def test_a_send_still_in_flight_blocks_however_old(store, clock):
+    _inbound(store, 1, "sending")
+    clock.advance(3600)
+    assert store.has_unidentified_send(store.get_thread(100).session_id) is True

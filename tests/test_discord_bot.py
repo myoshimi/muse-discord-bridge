@@ -572,3 +572,14 @@ async def test_typing_failures_are_classified(bot, monkeypatch, error, permanent
     with pytest.raises(DiscordError) as caught:
         await DiscordClientPort(bot).typing(THREAD_ID)
     assert caught.value.permanent is permanent
+
+
+async def test_the_bots_own_port_ignores_a_username(bot, monkeypatch):
+    thread = FakeThread()
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    await DiscordClientPort(bot).post(THREAD_ID, "x", nonce="n", username="Muse アプリ")
+
+    [(content, kwargs)] = thread.sent
+    assert content == "x"
+    assert "username" not in kwargs
