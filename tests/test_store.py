@@ -657,7 +657,7 @@ def test_has_sent_inbound_needs_an_acknowledged_message(store):
 
 
 def test_idle_threads_are_not_subscribable(store, clock):
-    # Activity is the latest Discord post taken or Muse reply recorded for the thread.
+    # Activity is the latest change to a post or a reply of the thread.
     for thread_id in (1, 2, 3):
         add_thread(store, thread_id)
         add_message(store, thread_id, 1000 + thread_id, "sent")
@@ -682,3 +682,25 @@ def test_a_thread_active_exactly_at_the_limit_is_not_idle(store, clock):
     assert store.is_subscribable(1, idle_after=timedelta(hours=1)) is True
     clock.advance(0.001)
     assert store.is_subscribable(1, idle_after=timedelta(hours=1)) is False
+
+
+def test_a_post_sent_long_after_it_was_taken_counts_from_the_send(store, clock):
+    # A post left pending while the bridge was down is sent at the next start; the
+    # subscription opened then must not be closed at once as idle.
+    add_thread(store, 1)
+    store.accept_inbound(1001, 1)
+    clock.advance(10 * 3600)
+    store.mark_inbound_sending(1001)
+    store.mark_inbound_sent(1001, "m")
+
+    assert store.is_subscribable(1, idle_after=timedelta(hours=1)) is True
+
+
+def test_a_reply_posted_long_after_it_came_counts_from_the_post(store, clock):
+    add_thread(store, 1)
+    add_message(store, 1, 1001, "sent")
+    store.accept_outbound("a-1", store.get_thread(1).session_id, "返答")
+    clock.advance(10 * 3600)
+    store.mark_outbound_posted("a-1")
+
+    assert store.is_subscribable(1, idle_after=timedelta(hours=1)) is True

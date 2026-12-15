@@ -227,8 +227,9 @@ class Store:
         A mapping is made before the first send, so a session whose sends all failed (or never
         happened) does not exist on the Muse side, and subscribing to it would fail forever.
 
-        With ``idle_after``, threads whose last activity (the latest post taken from Discord
-        or reply recorded from the Muse) is older than that are left out too.
+        With ``idle_after``, threads whose last activity is older than that are left out too.
+        The last activity is the latest change to a post or reply of the thread (taken, sent,
+        recorded, posted, failed): a post taken long ago but sent just now counts as now.
         """
         condition, params = self._subscribable_condition(idle_after)
         rows = self._conn.execute(
@@ -268,9 +269,9 @@ class Store:
         # Timestamps share one format (UTC, milliseconds), so they compare as strings.
         # The two-argument MAX is NULL if either side is, hence the COALESCE.
         last_activity = (
-            "MAX(COALESCE((SELECT MAX(i.received_at) FROM inbound_messages AS i "
+            "MAX(COALESCE((SELECT MAX(i.updated_at) FROM inbound_messages AS i "
             "WHERE i.discord_thread_id = t.discord_thread_id), ''), "
-            "COALESCE((SELECT MAX(o.created_at) FROM outbound_messages AS o "
+            "COALESCE((SELECT MAX(o.updated_at) FROM outbound_messages AS o "
             "WHERE o.muse_session_id = t.muse_session_id), ''))"
         )
         cutoff = self._format(self._now() - idle_after)
