@@ -1986,3 +1986,23 @@ async def test_the_first_block_by_an_unidentified_send_is_logged_at_info_once(
 
     levels = [r.levelno for r in caplog.records if "may be the echo" in r.getMessage()]
     assert levels == [logging.INFO, logging.DEBUG]
+
+
+def test_the_concrete_store_and_client_satisfy_the_ports():
+    # Bridge is typed against the ports (#36); a method added to a port must exist on the
+    # concrete class with the same parameters, or the real app would fail only at runtime.
+    import inspect
+    import typing
+
+    from muse_discord_bridge.bridge import MusePort, StorePort
+    from muse_discord_bridge.muse.client import MuseClient
+    from muse_discord_bridge.store import Store
+
+    for port, concrete in ((StorePort, Store), (MusePort, MuseClient)):
+        for name in typing.get_protocol_members(port):
+            assert hasattr(concrete, name), f"{concrete.__name__} lacks {name!r}"
+            wanted = inspect.signature(getattr(port, name)).parameters
+            actual = inspect.signature(getattr(concrete, name)).parameters
+            assert list(wanted) == list(actual), name
+            for key, parameter in wanted.items():
+                assert parameter.kind == actual[key].kind, (name, key)
