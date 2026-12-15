@@ -743,6 +743,78 @@ async def test_a_failed_archived_listing_records_the_cursors_of_unlisted_threads
     assert unread.cleared == [listed.id]
 
 
+async def test_a_time_out_in_the_archived_listing_records_every_known_thread(
+    bot, forum, received, monkeypatch
+):
+    thread = forum.add_thread(created=at(10))
+    seen = thread.post(9)
+    unread = Unread()
+
+    async def hanging(**kwargs: Any) -> AsyncIterator[HistoryThread]:
+        await asyncio.Event().wait()
+        yield thread
+
+    monkeypatch.setattr(forum, "archived_threads", hanging)
+
+    await make_backfill(
+        bot, received, cursors={thread.id: seen.id, 5: 55}, timeout_s=0.05, on_unread=unread.record
+    ).run()
+
+    assert unread.recorded == {thread.id: seen.id, 5: 55}
+
+
+async def test_a_stop_during_the_archived_listing_records_every_known_thread(
+    bot, forum, received, monkeypatch
+):
+    stopping = asyncio.Event()
+    unread = Unread()
+    calls = 0
+
+    async def failing(**kwargs: Any) -> AsyncIterator[HistoryThread]:
+        nonlocal calls
+        calls += 1
+        stopping.set()
+        raise http_error(discord.HTTPException, 503)
+        yield
+
+    monkeypatch.setattr(forum, "archived_threads", failing)
+
+    await make_backfill(
+        bot,
+        received,
+        cursors={7: 70},
+        retry=Backoff(5.0, 5.0),
+        stopping=stopping,
+        on_unread=unread.record,
+    ).run()
+
+    assert calls == 1
+    assert unread.recorded == {7: 70}
+
+
+async def test_an_invisible_forum_records_every_known_thread(bot, received, monkeypatch):
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: None)
+    unread = Unread()
+
+    await make_backfill(bot, received, cursors={7: 70}, on_unread=unread.record).run()
+
+    assert unread.recorded == {7: 70}
+
+
+async def test_a_thread_kept_with_cursor_zero_is_still_skipped_when_it_began_before_the_age_bound(
+    bot, forum, received
+):
+    old = forum.add_thread(created=at(40))
+    old.starter()
+    old.post(2)
+    recent = forum.add_thread(created=at(5))
+    recent_starter = recent.starter()
+
+    await make_backfill(bot, received, cursors={old.id: 0, recent.id: 0}).run()
+
+    assert received.ids == [recent_starter.id]
+
+
 async def test_a_post_missed_before_a_live_post_is_read_on_the_next_run(
     bot, forum, store, real_bridge
 ):

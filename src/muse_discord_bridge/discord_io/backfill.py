@@ -170,6 +170,9 @@ class Backfill:
 
     async def _run(self) -> None:
         cutoff = self._now() - self._max_age
+        # Until the threads are listed, every known thread counts as unread (#48): a run that
+        # ends early, while Discord is unhealthy, must keep all their cursors.
+        self._unread = dict(self._cursors)
         forum: Any = self._client.get_channel(self._forum_channel_id)
         if forum is None:
             log.warning(
@@ -195,18 +198,20 @@ class Backfill:
         candidates = []
         old_threads = 0
         for thread in threads.values():
-            if thread.id not in self._cursors and _began(thread) < cutoff:
-                # Unknown to the bridge and begun before the cutoff (say, from before the
-                # bridge was set up): its tail alone would lack context.
+            if not self._cursors.get(thread.id) and _began(thread) < cutoff:
+                # Unknown to the bridge (or kept with cursor 0: never read) and begun before
+                # the cutoff (say, from before the bridge was set up): its tail alone would
+                # lack context.
                 old_threads += 1
             else:
                 candidates.append(thread)
 
-        self._unread = {thread.id: self._cursors.get(thread.id, 0) for thread in candidates}
-        if not listed:
-            # Threads known to the bridge but not listed may be archived ones: not read either.
-            for thread_id, cursor in self._cursors.items():
-                self._unread.setdefault(thread_id, cursor)
+        if listed:
+            self._unread = {t.id: self._cursors.get(t.id, 0) for t in candidates}
+        else:
+            # Known threads that were not listed may be archived ones: not read either.
+            for thread in candidates:
+                self._unread.setdefault(thread.id, 0)
         read = relayed = 0
         self._threads_left = len(candidates)
         for thread in candidates:
