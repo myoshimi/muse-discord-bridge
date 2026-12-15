@@ -31,6 +31,10 @@ class AccessPolicy:
             allow_everyone=settings.allow_everyone,
         )
 
+    def allows_by_id(self, user_id: int) -> bool:
+        """True if `user_id` is allowed whatever roles it holds."""
+        return self.allow_everyone or user_id in self.user_ids
+
     def allows(self, author: Any) -> bool:
         """True if `author` (a `discord.Member` or `discord.User`) may reach Muse.
 

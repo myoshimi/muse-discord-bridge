@@ -678,6 +678,24 @@ def test_subscribable_threads_need_a_message_that_may_have_reached_the_muse(stor
     assert store.subscribable_threads()[0] == store.get_thread(5)
 
 
+# --- the last message seen per thread ----------------------------------------
+
+
+def test_last_inbound_ids_gives_each_threads_newest_message_in_any_state(store):
+    # Startup reads each thread's history after this ID (issue #13).
+    add_thread(store, 1)
+    add_thread(store, 2)
+    add_thread(store, 3)  # nothing recorded
+    store.accept_inbound(1001, 1)
+    store.accept_inbound(1005, 1)
+    store.mark_inbound_failed(1005, "e")
+    store.accept_inbound(1003, 1)
+    store.accept_inbound(2001, 2)
+    store.set_thread_status(2, "archived")
+
+    assert store.last_inbound_ids() == {1: 1005, 2: 2001}
+
+
 def add_message(store: Store, thread_id: int, message_id: int, state: str) -> None:
     """Record a Discord message of the thread and take it to ``state``."""
     store.accept_inbound(message_id, thread_id)

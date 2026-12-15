@@ -176,6 +176,80 @@ def test_repr_shows_the_allowlists():
     assert "token-value" not in text
 
 
+# --- startup backfill (issue #13) --------------------------------------------
+
+
+def test_backfill_bounds_default_to_50_posts_and_24_hours():
+    settings = load_settings(REQUIRED)
+    assert settings.backfill_max_messages == 50
+    assert settings.backfill_max_age_hours == 24.0
+
+
+def test_backfill_bounds_are_read():
+    settings = load_settings(
+        {
+            **REQUIRED,
+            "BRIDGE_BACKFILL_MAX_MESSAGES": "10",
+            "BRIDGE_BACKFILL_MAX_AGE_HOURS": "1.5",
+        }
+    )
+    assert settings.backfill_max_messages == 10
+    assert settings.backfill_max_age_hours == 1.5
+
+
+def test_zero_backfill_messages_turns_the_backfill_off():
+    settings = load_settings({**REQUIRED, "BRIDGE_BACKFILL_MAX_MESSAGES": "0"})
+    assert settings.backfill_max_messages == 0
+
+
+def test_invalid_backfill_bounds_are_reported():
+    with pytest.raises(ConfigError) as caught:
+        load_settings(
+            {
+                **REQUIRED,
+                "BRIDGE_BACKFILL_MAX_MESSAGES": "-1",
+                "BRIDGE_BACKFILL_MAX_AGE_HOURS": "0",
+            }
+        )
+    assert caught.value.problems == [
+        "BRIDGE_BACKFILL_MAX_MESSAGES must be zero or a positive integer",
+        "BRIDGE_BACKFILL_MAX_AGE_HOURS must be a positive finite number",
+    ]
+
+
+def test_backfill_max_age_can_be_30_days():
+    settings = load_settings({**REQUIRED, "BRIDGE_BACKFILL_MAX_AGE_HOURS": "720"})
+    assert settings.backfill_max_age_hours == 720.0
+
+
+@pytest.mark.parametrize("raw", ["720.5", "1e300"])
+def test_a_backfill_max_age_over_30_days_is_reported(raw):
+    # A huge value would overflow the timedelta made from it at startup.
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_BACKFILL_MAX_AGE_HOURS": raw})
+    assert caught.value.problems == ["BRIDGE_BACKFILL_MAX_AGE_HOURS must be at most 720"]
+
+
+def test_backfill_time_limit_defaults_to_90_seconds_and_is_read():
+    assert load_settings(REQUIRED).backfill_timeout_s == 90.0
+    settings = load_settings({**REQUIRED, "BRIDGE_BACKFILL_TIMEOUT_S": "30"})
+    assert settings.backfill_timeout_s == 30.0
+
+
+@pytest.mark.parametrize("raw", ["0", "-5", "inf", "soon"])
+def test_an_invalid_backfill_time_limit_is_reported(raw):
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_BACKFILL_TIMEOUT_S": raw})
+    assert [p.split(" must ")[0] for p in caught.value.problems] == ["BRIDGE_BACKFILL_TIMEOUT_S"]
+
+
+def test_repr_shows_the_backfill_bounds():
+    text = repr(load_settings(REQUIRED))
+    assert "backfill_max_messages=50" in text
+    assert "backfill_max_age_hours=24.0" in text
+    assert "backfill_timeout_s=90.0" in text
+
+
 def test_subscription_idle_hours_zero_turns_closing_idle_subscriptions_off():
     settings = load_settings({**REQUIRED, "BRIDGE_SUBSCRIPTION_IDLE_HOURS": "0"})
     assert settings.subscription_idle_hours == 0.0

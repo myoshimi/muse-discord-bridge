@@ -392,6 +392,16 @@ class Store:
         )
         return [InboundRecord(*row) for row in rows]
 
+    def last_inbound_ids(self) -> dict[int, int]:
+        """The newest recorded message of each thread, whatever its state: thread ID -> message
+        ID. Threads with nothing recorded are left out. Startup reads each thread's history
+        after this message (issue #13)."""
+        rows = self._conn.execute(
+            "SELECT discord_thread_id, MAX(discord_message_id) FROM inbound_messages "
+            "GROUP BY discord_thread_id"
+        )
+        return dict(rows.fetchall())
+
     def _inbound_transition(
         self,
         message_id: int,

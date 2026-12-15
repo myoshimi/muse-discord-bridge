@@ -133,6 +133,9 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
 | `MUSE_ACK_TIMEOUT_S` | | `65` | 送信してから受理の確認を待つ秒数 |
 | `LOG_LEVEL` | | `INFO` | ログの水準 (`DEBUG`・`INFO`・`WARNING`・`ERROR`・`CRITICAL`) |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 調査用。受けた生のイベントを、このファイルに JSONL で追記する |
+| `BRIDGE_BACKFILL_MAX_MESSAGES` | | `50` | 起動したとき、Bot が止まっていた間の投稿をスレッドごとに読み直す件数の上限。新しい方から数える。`0` で読み直さない |
+| `BRIDGE_BACKFILL_MAX_AGE_HOURS` | | `24` | 起動したときに読み直す投稿の古さの上限 (時間)。これより古い投稿は転送しない。`720` (30 日) まで |
+| `BRIDGE_BACKFILL_TIMEOUT_S` | | `90` | 起動時の読み直しにかける時間の上限 (秒)。読み終えるまで転送を始めないので、超えたら残りを読まずに始める |
 | `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` にすると、Muse が転送済みの返答を後から直したときに、Discord のメッセージを編集して合わせる。実機での確認が済むまでは `false` のままにする |
 | `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` (7 日) | 投稿も返答もこの時間ないスレッドの、Muse の購読を閉じる。次の投稿で購読し直すが、閉じている間に Muse が自分から送った返答はそれまで届かない。`0` なら閉じない |
 
@@ -144,6 +147,14 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
   本文は出しません
 - `BRIDGE_ALLOW_EVERYONE` に書けるのは `true`・`false`・`1`・`0`・`yes`・`no` (大文字小文字は問いません)
 - Muse の資格情報は要りません。ペアリングと SDK トークンは musegadget が持っています
+- 起動したとき、Bot が止まっていた間にフォーラムへ来た投稿を、スレッドの履歴から読み直して転送します。
+  読むのは、動いているスレッドと、`BRIDGE_BACKFILL_MAX_AGE_HOURS` の間にアーカイブされたスレッドです。
+  Bot が知らないスレッドは、最初の投稿がその時間より新しいものだけを読みます。読み直した投稿も、
+  許可リストなど、その場で受けた投稿と同じ判定を通します
+- 許可リストに人を足して起動し直すと、その人の投稿のうち、`BRIDGE_BACKFILL_MAX_AGE_HOURS` の間のもので、
+  そのスレッドで最後に転送した投稿より後のものが転送されます。許可されずに捨てた投稿は記録しないので、
+  起動のたびに判定し直すためです。送りたくなければ、足す前に `BRIDGE_BACKFILL_MAX_MESSAGES=0` で
+  一度起動します
 - `BRIDGE_DB_PATH` はユニットが設定するので、env ファイルには書きません
 - サービスが書き込めるのは `/var/lib/muse-discord-bridge/` の下だけです。
   `BRIDGE_RECORD_EVENTS_PATH` を使うときはその下を指定します。会話の中身が入るので、調べ終えたら消します

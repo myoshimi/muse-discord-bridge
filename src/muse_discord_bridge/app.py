@@ -16,9 +16,10 @@ from typing import Any
 
 import discord
 
-from muse_discord_bridge.bridge import Bridge
+from muse_discord_bridge.bridge import Bridge, Timing
 from muse_discord_bridge.config import Settings
 from muse_discord_bridge.discord_io.access import AccessPolicy
+from muse_discord_bridge.discord_io.backfill import Backfill
 from muse_discord_bridge.discord_io.bot import BridgeBot, DiscordClientPort
 from muse_discord_bridge.muse.client import MuseClient
 from muse_discord_bridge.store import Store, StoreError
@@ -55,6 +56,8 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         nonlocal startup_failed
         assert bridge is not None
         try:
+            # Before start: the posts read back are held, and start queues them in turn.
+            await backfill.run()
             await bridge.start()
         except Exception:
             # discord.py would log this and go on, leaving a bridge that relays nothing.
@@ -84,6 +87,22 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
             else None
         ),
         edit_corrections=settings.edit_corrections,
+    )
+    # The cursors are read now, before Discord starts delivering posts (issue #13).
+    backfill = Backfill(
+        bot,
+        forum_channel_id=settings.discord_forum_channel_id,
+        cursors=store.last_inbound_ids(),
+        on_forum_message=lambda msg: bridge.handle_message(msg),
+        on_thread_update=lambda thread_id, *, closed: bridge.handle_thread_update(
+            thread_id, closed=closed
+        ),
+        max_messages=settings.backfill_max_messages,
+        max_age=timedelta(hours=settings.backfill_max_age_hours),
+        retry=Timing().send_retry,
+        max_attempts=settings.send_max_attempts,
+        timeout_s=settings.backfill_timeout_s,
+        stopping=stop,
     )
 
     signals = (signal.SIGTERM, signal.SIGINT)

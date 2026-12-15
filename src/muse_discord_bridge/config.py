@@ -16,6 +16,7 @@ from pathlib import Path
 DEFAULT_MUSEGADGET_SOCKET = Path("/run/musegadget/musegadget.sock")
 DEFAULT_DB_PATH = Path("data/bridge.sqlite3")
 DEFAULT_SUBSCRIPTION_IDLE_HOURS = 168.0  # 7 days
+BACKFILL_MAX_AGE_LIMIT_HOURS = 720.0  # 30 days; far more would overflow a timedelta
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 _TRUE = frozenset({"true", "1", "yes"})
 _FALSE = frozenset({"false", "0", "no"})
@@ -49,6 +50,10 @@ class Settings:
     allowed_user_ids: frozenset[int] = frozenset()
     allowed_role_ids: frozenset[int] = frozenset()
     allow_everyone: bool = False
+    # What startup reads back from the forum (issue #13). 0 posts turns it off.
+    backfill_max_messages: int = 50
+    backfill_max_age_hours: float = 24.0
+    backfill_timeout_s: float = 90.0  # startup waits for it; cut short after this
     # Edit the Discord messages of a reply Muse corrected later (#16). Off until the
     # event behaviour is checked on a real device (design 13).
     edit_corrections: bool = False
@@ -66,6 +71,9 @@ class Settings:
             f"allowed_user_ids={sorted(self.allowed_user_ids)}, "
             f"allowed_role_ids={sorted(self.allowed_role_ids)}, "
             f"allow_everyone={self.allow_everyone}, "
+            f"backfill_max_messages={self.backfill_max_messages}, "
+            f"backfill_max_age_hours={self.backfill_max_age_hours}, "
+            f"backfill_timeout_s={self.backfill_timeout_s}, "
             f"edit_corrections={self.edit_corrections})"
         )
 
@@ -118,6 +126,22 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     if allow_everyone is False and allowed_user_ids == frozenset() == allowed_role_ids:
         problems.append(NO_ALLOWLIST)
 
+    backfill_max_messages = _non_negative_int(
+        text("BRIDGE_BACKFILL_MAX_MESSAGES"), "BRIDGE_BACKFILL_MAX_MESSAGES", problems, default=50
+    )
+    backfill_max_age_hours = _positive_float(
+        text("BRIDGE_BACKFILL_MAX_AGE_HOURS"),
+        "BRIDGE_BACKFILL_MAX_AGE_HOURS",
+        problems,
+        default=24.0,
+    )
+    if backfill_max_age_hours > BACKFILL_MAX_AGE_LIMIT_HOURS:
+        problems.append(
+            f"BRIDGE_BACKFILL_MAX_AGE_HOURS must be at most {BACKFILL_MAX_AGE_LIMIT_HOURS:g}"
+        )
+    backfill_timeout_s = _positive_float(
+        text("BRIDGE_BACKFILL_TIMEOUT_S"), "BRIDGE_BACKFILL_TIMEOUT_S", problems, default=90.0
+    )
     edit_corrections = _flag(text("BRIDGE_EDIT_CORRECTIONS"), "BRIDGE_EDIT_CORRECTIONS", problems)
 
     if problems:
@@ -138,6 +162,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         allowed_user_ids=allowed_user_ids,
         allowed_role_ids=allowed_role_ids,
         allow_everyone=allow_everyone,
+        backfill_max_messages=backfill_max_messages,
+        backfill_max_age_hours=backfill_max_age_hours,
+        backfill_timeout_s=backfill_timeout_s,
         edit_corrections=edit_corrections,
     )
 
@@ -161,6 +188,19 @@ def _positive_int(
         return default
     if value <= 0:
         problems.append(f"{name} must be positive")
+        return default
+    return value
+
+
+def _non_negative_int(raw: str | None, name: str, problems: list[str], *, default: int) -> int:
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        problems.append(f"{name} must be zero or a positive integer")
         return default
     return value
 

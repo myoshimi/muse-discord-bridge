@@ -271,13 +271,84 @@ async def test_a_post_read_again_by_an_author_not_allowed_is_refused(bot, monkey
     assert msg == Refused(reason="author_not_allowed", author_id=501)
 
 
-async def test_a_post_read_again_by_an_author_who_left_is_refused(bot, monkeypatch):
-    thread, original = thread_with_post(FakeMember(id=USER_ID))  # no longer a member
-    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+@pytest.fixture
+async def role_bot(recorder) -> Any:
+    """A bot that lets members of ROLE_ID through: roles need the member looked up."""
+    client = BridgeBot(
+        forum_channel_id=FORUM_CHANNEL_ID,
+        policy=AccessPolicy(user_ids=frozenset({USER_ID}), role_ids=frozenset({ROLE_ID})),
+        on_forum_message=recorder,
+        on_first_ready=recorder.start,
+        on_thread_update=recorder.thread_update,
+        on_thread_delete=recorder.thread_delete,
+    )
+    client._connection.user = FakeMember(id=BOT_USER_ID, bot=True)
+    yield client
+    await client.close()
 
-    msg = await DiscordClientPort(bot).fetch_message(THREAD_ID, original.id)
 
-    assert msg == Refused(reason="author_left", author_id=USER_ID)
+async def test_a_post_read_again_by_an_author_who_left_is_refused(role_bot, monkeypatch):
+    thread, original = thread_with_post(FakeMember(id=501))  # no longer a member
+    monkeypatch.setattr(role_bot, "get_channel", lambda channel_id: thread)
+
+    msg = await DiscordClientPort(role_bot).fetch_message(THREAD_ID, original.id)
+
+    assert msg == Refused(reason="author_left", author_id=501)
+
+
+async def test_an_author_allowed_by_user_id_is_not_looked_up(role_bot, monkeypatch):
+    # Roles cannot change the answer, so no request is spent on the member.
+    thread, original = thread_with_post(FakeMember(id=USER_ID))
+    monkeypatch.setattr(role_bot, "get_channel", lambda channel_id: thread)
+
+    msg = await DiscordClientPort(role_bot).fetch_message(THREAD_ID, original.id)
+
+    assert isinstance(msg, ForumMessage)
+    assert thread.guild.fetched == []
+
+
+async def test_with_everyone_allowed_no_author_is_looked_up(recorder, monkeypatch):
+    client = BridgeBot(
+        forum_channel_id=FORUM_CHANNEL_ID,
+        policy=AccessPolicy(allow_everyone=True),
+        on_forum_message=recorder,
+        on_first_ready=recorder.start,
+        on_thread_update=recorder.thread_update,
+        on_thread_delete=recorder.thread_delete,
+    )
+    client._connection.user = FakeMember(id=BOT_USER_ID, bot=True)
+    thread, original = thread_with_post(FakeMember(id=501))
+    try:
+        assert await client.refusal(original) is None
+    finally:
+        await client.close()
+    assert thread.guild.fetched == []
+
+
+async def test_without_allowed_roles_an_unlisted_author_is_refused_without_a_lookup(
+    bot, monkeypatch
+):
+    thread, original = thread_with_post(FakeMember(id=501), FakeMember(id=501, roles=[]))
+
+    assert await bot.refusal(original) == "author_not_allowed"
+    assert thread.guild.fetched == []
+
+
+async def test_looked_up_members_can_be_kept_for_the_next_post(role_bot):
+    thread, first = thread_with_post(
+        FakeMember(id=501), FakeMember(id=501, roles=[FakeRole(ROLE_ID)])
+    )
+    second = FakeMessage(channel=thread, author=FakeMember(id=501))
+    gone = FakeMessage(channel=thread, author=FakeMember(id=502))
+    members: dict[int, Any] = {}
+
+    assert [await role_bot.refusal(m, members=members) for m in (first, second, gone, gone)] == [
+        None,
+        None,
+        "author_left",
+        "author_left",
+    ]
+    assert thread.guild.fetched == [501, 502]
 
 
 async def test_a_bot_post_read_again_is_refused(bot, monkeypatch):
