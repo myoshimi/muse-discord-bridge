@@ -665,3 +665,53 @@ async def test_stop_closes_the_subscriptions_and_takes_no_new_posts(fake, store,
     msg = forum_message()
     assert bridge.handle_message(msg) is False
     assert store.get_inbound(msg.message_id) is None
+
+
+async def test_a_subscription_that_fails_to_open_is_tried_again(fake, store, port, bridge):
+    msg = forum_message()
+    bridge.handle_message(msg)
+    await fake.wait_sent(1)
+    session = session_of(store)
+    sub = await fake.wait_subscribed(session)
+    fake.script_subscribe(
+        session,
+        FakeSubscribeScript(fail="Muse chat subscription failed"),
+        FakeSubscribeScript(fail="Muse chat subscription failed"),
+    )
+
+    await fake.end_subscriptions(session)
+    await sub.wait_closed()
+
+    sub = await fake.wait_subscribed(session)
+    assert [r.get("op") for r in fake.requests].count("subscribe_chat") == 4
+    await sub.push(reply_event(session, "a-9", "再接続の後の返答"))
+    posts = await port.wait_posts(1)
+    assert posts[0].content == "再接続の後の返答"
+
+
+class RecordingBackoff(Backoff):
+    def __init__(self) -> None:
+        super().__init__(0.001, 0.002)
+        object.__setattr__(self, "attempts", [])
+
+    def delay(self, attempt: int, **kwargs: Any) -> float:
+        self.attempts.append(attempt)
+        return super().delay(attempt, **kwargs)
+
+
+async def test_resubscribe_backoff_grows_and_resets_after_a_healthy_period(fake, store, port):
+    backoff = RecordingBackoff()
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, resubscribe=backoff))
+    await bridge.start()
+    try:
+        _, session = await subscribed(fake, store, bridge)
+        fake.script_subscribe(session, FakeSubscribeScript(fail="Muse chat subscription failed"))
+        await fake.end_subscriptions(session)  # at once: failure 1, then the open fails: 2
+        await fake.wait_subscribed(session)
+        await asyncio.sleep(FAST.healthy_after_s * 1.5)
+        await fake.end_subscriptions(session)  # after a healthy run: back to the first delay
+        await fake.wait_subscribed(session)
+
+        assert backoff.attempts == [1, 2, 1]
+    finally:
+        await bridge.stop()
