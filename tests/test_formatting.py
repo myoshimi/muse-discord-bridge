@@ -299,3 +299,32 @@ def test_split_random_texts_with_code_fences_stay_within_the_limit():
             assert_valid_chunks(chunks, limit)
         else:
             assert chunks == []
+
+
+def test_split_inline_triple_backticks_are_not_a_fence():
+    text = "```x = 1``` is how you set it.\n\nsecond paragraph here\n\nthird paragraph here"
+
+    assert split_for_discord(text, limit=30) == [
+        "```x = 1``` is how you set it.",
+        "second paragraph here",
+        "third paragraph here",
+    ]
+
+
+def test_split_inline_triple_backticks_inside_a_block_do_not_close_it():
+    text = "```\n```x``` here\n" + "y" * 10 + "\n```"
+
+    assert split_for_discord(text, limit=24) == [
+        "```\n```x``` here\n```",
+        "```\n" + "y" * 10 + "\n```",
+    ]
+
+
+def test_split_does_not_reopen_with_a_cut_opening_line():
+    text = "```python\nab\ncd\nef"
+
+    chunks = split_for_discord(text, limit=11)
+
+    assert_valid_chunks(chunks, 11)
+    assert not any(chunk.endswith("\n```") for chunk in chunks)
+    assert not any(chunk.startswith("```pyth\n") for chunk in chunks)

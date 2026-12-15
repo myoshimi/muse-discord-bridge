@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from muse_discord_bridge.discord_io.models import Attachment, ForumMessage
 
 STARTER_NOTE = (
@@ -45,6 +47,8 @@ _SENTENCE_ENDS = frozenset("。！？")
 
 _FENCE = "```"
 _CLOSE = "\n" + _FENCE
+# A fence line is ``` plus an info string without backticks; "```x = 1``` ..." is inline code.
+_FENCE_LINE = re.compile(r"\s*```[^`]*")
 
 
 def split_for_discord(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list[str]:
@@ -82,14 +86,21 @@ def split_for_discord(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list[str
                 # chunk, or, if the block starts this chunk, cut inside its first line.
                 cut = resume = start if rest[:start].strip() else budget
         piece = rest[:cut].rstrip()
+        fence, start = _open_fence(piece, fence)
+        # An opening line cut in two cannot be reused to reopen the block.
+        opener_cut = start is not None and not 0 <= rest.find("\n", start) <= cut
         rest = rest[resume:]
         if not piece:
             continue
-        fence, _ = _open_fence(piece, fence)
-        if fence and rest.strip() and len(prefix) + len(piece) + len(_CLOSE) <= limit:
+        if (
+            fence
+            and not opener_cut
+            and rest.strip()
+            and len(prefix) + len(piece) + len(_CLOSE) <= limit
+        ):
             piece += _CLOSE
         else:
-            # The text ends here, or there is no room to close the block:
+            # The text ends here, the opening line was cut, or there is no room to close:
             # leave the fences as the text has them.
             fence = None
         chunks.append(prefix + piece)
@@ -105,7 +116,7 @@ def _open_fence(text: str, fence: str | None) -> tuple[str | None, int | None]:
     start: int | None = None
     pos = 0
     for line in text.split("\n"):
-        if line.lstrip().startswith(_FENCE):
+        if _FENCE_LINE.fullmatch(line):
             fence, start = (line.strip(), pos) if fence is None else (None, None)
         pos += len(line) + 1
     return fence, start
