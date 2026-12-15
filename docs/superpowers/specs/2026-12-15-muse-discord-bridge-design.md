@@ -659,7 +659,7 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 | `BRIDGE_BACKFILL_MAX_MESSAGES` | | `50` | 起動時に読み直す投稿の、スレッドごとの上限 (新しい方から)。`0` で読み直さない (10 章、#13) |
 | `BRIDGE_BACKFILL_MAX_AGE_HOURS` | | `24` | 起動時に読み直す投稿の古さの上限 (時間)。`720` (30 日) まで |
 | `BRIDGE_BACKFILL_TIMEOUT_S` | | `90` | 起動時の読み直しにかける時間の上限 (秒)。超えたら残りを読まずに起動の処理へ進む |
-| `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` | 投稿も返答もこの時間ないスレッドの購読を閉じる (9.4)。小数も書ける。`0` なら閉じない |
+| `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` | 投稿も返答もこの時間ないスレッドの購読を閉じる (9.4)。小数も書ける。`0` なら閉じない。上限は `8760` (365 日) |
 | `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` なら、確定後に直された返答を Discord の編集で反映する (9.2 の 7)。13 章の 9 を実機で確かめるまで既定は `false` |
 
 △ の 3 つは少なくとも 1 つが要る。2 つのリストがどちらも空で、`BRIDGE_ALLOW_EVERYONE` も
