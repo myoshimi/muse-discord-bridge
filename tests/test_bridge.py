@@ -16,7 +16,7 @@ from muse_discord_bridge.discord_io.formatting import format_for_muse
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import MuseClient
 from muse_discord_bridge.store import Store
-from tests.fakes.fake_musegadget import FakeMusegadget, NoReply, fail
+from tests.fakes.fake_musegadget import FakeMusegadget, NoReply, Reply, ack, fail
 from tests.fakes.fake_musegadget import SubscribeScript as FakeSubscribeScript
 from tests.fakes.fake_port import FakeDiscordPort, Post
 
@@ -318,3 +318,29 @@ async def test_a_failed_warning_reaction_does_not_stop_the_queue(fake, store, po
 
     await wait_until(lambda: store.get_inbound(second.message_id).state == "sent")
     assert store.get_inbound(first.message_id).state == "failed"
+
+
+# --- ordering -----------------------------------------------------------------------------
+
+
+async def test_posts_keep_their_order_within_a_thread_while_threads_run_in_parallel(
+    fake, store, port, bridge
+):
+    # The first send of thread A is slow; thread B must not wait for it, and A's
+    # second post must not overtake its first.
+    fake.script_send(Reply(ack("slow").body, delay=0.2))
+    a1 = forum_message(THREAD_ID, content="A1")
+    a2 = forum_message(THREAD_ID, content="A2")
+    b1 = forum_message(OTHER_THREAD_ID, content="B1")
+
+    bridge.handle_message(a1)
+    await fake.wait_sent(1)
+    bridge.handle_message(a2)
+    bridge.handle_message(b1)
+
+    await wait_until(lambda: store.get_inbound(b1.message_id).state == "sent")
+    assert store.get_inbound(a1.message_id).state == "sending"
+    assert store.get_inbound(a2.message_id).state == "pending"
+    await wait_until(lambda: store.get_inbound(a2.message_id).state == "sent")
+    contents = [r["message"].rsplit("\n", 1)[-1] for r in fake.sent]
+    assert contents == ["A1", "B1", "A2"]
