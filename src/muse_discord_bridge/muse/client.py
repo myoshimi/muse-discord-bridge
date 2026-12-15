@@ -10,7 +10,8 @@ classified as in the design doc's retry table (section 10):
   checks: don't retry
 - :class:`MuseSendUnknown`: anything after the request was written that is not a
   clear answer (timeout, EOF, unreadable or unknown reply, or a gateway's 502 / 504,
-  behind which Muse may have taken the message): don't resend
+  behind which Muse may have taken the message), or a write that timed out with
+  at most its newline unsent: don't resend
 """
 
 from __future__ import annotations
@@ -199,8 +200,13 @@ class MuseClient:
                 writer.write(json.dumps(request).encode() + b"\n")
                 await asyncio.wait_for(writer.drain(), self.write_timeout_s)
             except OSError as exc:  # includes TimeoutError
-                # drain() did not return, so the end of the line (its newline) is still in
-                # our buffer; aborting drops it, and the service acts only on whole lines.
+                # Aborting drops what is still in our buffer, but the service's readline
+                # returns a partial line at EOF: once the closing "}" has left (only the
+                # newline, or nothing, is unsent), it may still get the whole request.
+                if isinstance(exc, TimeoutError) and writer.transport.get_write_buffer_size() < 2:
+                    raise MuseSendUnknown(
+                        f"the request was written but for its last bytes: {exc!r}"
+                    ) from exc
                 raise MuseNotSent(f"the request could not be written: {exc!r}") from exc
             reply = await self._read_reply(reader)
         except BaseException:

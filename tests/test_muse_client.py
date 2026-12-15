@@ -359,6 +359,36 @@ async def test_write_the_service_never_reads_times_out_as_not_sent(fake, monkeyp
         await asyncio.wait_for(client.send("look", "chat-1", image=BIG_IMAGE), 2)
 
 
+@pytest.mark.parametrize(
+    ("unsent", "expected"),
+    [(64 * 1024, MuseNotSent), (2, MuseNotSent), (1, MuseSendUnknown), (0, MuseSendUnknown)],
+)
+async def test_write_timeout_is_unknown_once_the_closing_brace_has_left(
+    fake, monkeypatch, unsent, expected
+):
+    # The service's readline returns a partial line at EOF, so once the "}" has
+    # left, aborting may still hand it the whole JSON request. Pin the race: the
+    # write never finishes and ``unsent`` bytes are left in the client's buffer.
+    real_open = asyncio.open_unix_connection
+
+    async def open_stalled(*args, **kwargs):
+        reader, writer = await real_open(*args, **kwargs)
+
+        async def never_drains() -> None:
+            await asyncio.Event().wait()
+
+        writer.drain = never_drains
+        writer.transport.get_write_buffer_size = lambda: unsent
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_unix_connection", open_stalled)
+    fake.stall_next_connection()
+    client = MuseClient(fake.path, write_timeout_s=0.05, ack_timeout_s=5)
+
+    with pytest.raises(expected):
+        await asyncio.wait_for(client.send("hi", "chat-1"), 2)
+
+
 async def test_cancelling_a_stalled_send_returns_promptly(fake, monkeypatch):
     shrink_send_buffer(monkeypatch)
     fake.stall_next_connection()

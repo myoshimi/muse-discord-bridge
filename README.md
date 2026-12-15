@@ -370,6 +370,132 @@ Bot が起動してすぐ、ログに `discord refused the privileged intents` �
   `uv sync` をやり直します
 - `216/GROUP`: `SupplementaryGroups=` に書いたグループがありません (「ソケットのグループを変える」)
 
+## Docker で動かす
+
+systemd のユニットの代わりに、コンテナで動かすこともできます。ファイルは `deploy/docker/` にあります
+(`Dockerfile` と `compose.yaml`)。musegadget は Bluetooth LE を使うので、どちらの場合もホストで動かし、
+Bot はホストのソケットにつなぎます。
+
+### どちらを選ぶか
+
+- 基本は systemd を勧めます。サンドボックスが細かく (システムコールの制限、`ProtectSystem=strict` など)、
+  ソケットのグループも名前で渡せます
+- Docker は、ホストのサービスを Docker でまとめて管理しているときや、ホストに uv と Python を
+  入れたくないときに選びます
+- 両方を同時に動かさないでください。同じトークンで 2 つの Bot が動き、データベースも別々になるので、
+  同じ投稿を二重に転送します
+- rootful の Docker を使います。rootless の Docker や userns-remap では、`group_add` に書いた GID が
+  コンテナの中でソケットのグループにならず、つながりません
+- `docker` グループは root と同じ権限なので、Muse のアカウント (`muse`) を入れてはいけません。
+  下の手順は管理用のアカウントから `sudo` で実行します
+
+### 準備と起動
+
+「musegadget の導入」「Discord Bot の作成」を済ませてから行います。`muse-bridge` アカウントは要りません
+(イメージの中の UID 10001 で動きます)。
+
+1. コードを置き、設定ファイルを作ります。中身は「設定」の節と同じです。`BRIDGE_DB_PATH` と
+   `MUSEGADGET_SOCKET` は `compose.yaml` が決めるので書きません。
+
+   ```sh
+   sudo git clone <REPO_URL> /opt/muse-discord-bridge
+   sudo install -d -m 0700 /etc/muse-discord-bridge
+   sudo install -m 0600 /opt/muse-discord-bridge/.env.example /etc/muse-discord-bridge/env
+   sudoedit /etc/muse-discord-bridge/env
+   ```
+
+2. musegadget が再起動しても、ソケットのディレクトリを残すようにします。
+
+   ```sh
+   sudo install -d /etc/systemd/system/musegadget.service.d
+   printf '[Service]\nRuntimeDirectoryPreserve=yes\n' \
+       | sudo tee /etc/systemd/system/musegadget.service.d/preserve-runtime-dir.conf
+   sudo systemctl daemon-reload
+   ```
+
+   コンテナには `/run/musegadget` をディレクトリごと読み取り専用で渡します。bind mount は渡したときの
+   ディレクトリを指し続けますが、musegadget のユニットは止まるたびに `/run/musegadget` を消して
+   作り直す (`RuntimeDirectory=`) ので、そのままでは musegadget を再起動したあと、Bot から新しいソケットが
+   見えなくなります。ソケットのファイルだけを渡しても同じことが起きます。この設定を入れない場合は、
+   musegadget を再起動するたびに `sudo docker compose restart` します
+
+3. ソケットのグループの GID を、`compose.yaml` の隣の `.env` に書きます。コンテナにグループの名前は
+   無いので、数値で渡します。この `.env` には GID だけを書き、トークンは書きません。
+
+   ```sh
+   cd /opt/muse-discord-bridge/deploy/docker
+   echo "MUSEGADGET_SOCKET_GID=$(stat -c %g /run/musegadget/musegadget.sock)" | sudo tee .env
+   ```
+
+   musegadget を別の `--run-as` で入れ直すと GID も変わるので、書き直して `sudo docker compose up -d` します
+
+4. イメージを作って起動し、ログを見ます。
+
+   ```sh
+   sudo docker compose up -d --build
+   sudo docker compose logs -f --no-log-prefix bridge | jq -R 'fromjson? // .'
+   ```
+
+SELinux が有効なホスト (Fedora・RHEL など) では、コンテナからホストのソケットにつなぐことを
+ポリシーが止めることがあります (この構成では確かめていません)。`/run/musegadget` に `:z`・`:Z` を
+付けると、musegadget が使うディレクトリのラベルが書き換わるので付けません。止められるときは systemd で
+動かします。AppArmor (Ubuntu の `docker-default`) は、このソケットへの接続を止めません。
+
+### 終了コード 2 で止まったとき
+
+systemd のユニットと違い、Compose には「この終了コードなら再起動しない」(`RestartPreventExitStatus=`) を
+書けません。設定の誤りやトークンの拒否で終了コード 2 になっても、Docker は間隔を延ばしながら
+(最長 1 分おきに) 再起動し続けます。再起動を繰り返していたら、終了コードとログを見ます。
+
+```sh
+sudo docker inspect -f '{{.State.ExitCode}} restarts={{.RestartCount}}' muse-discord-bridge
+sudo docker compose logs --no-log-prefix --tail 20 bridge
+```
+
+2 なら「サービスが起動しない」の項目を見て env ファイルを直し、`sudo docker compose up -d` で
+作り直します (env ファイルを変えると作り直されます)。すぐに直せないときは `sudo docker compose stop` で止めておきます。
+
+### バックアップと戻し方
+
+データベースは名前付きボリューム `muse-discord-bridge_bridge-data` の中にあります。イメージに sqlite3 の
+コマンドは無いので、Python の `sqlite3` で `.backup` と同じことをします。Bot と同じ UID で開くので、
+`-wal`・`-shm` の持ち主も変わりません。
+
+```sh
+cd /opt/muse-discord-bridge/deploy/docker
+sudo install -d -m 0700 -o 10001 -g 10001 /var/backups/muse-discord-bridge
+sudo docker compose run --rm --no-deps -v /var/backups/muse-discord-bridge:/backup \
+    --entrypoint python bridge -c \
+    'import sqlite3, sys; sqlite3.connect("/data/bridge.sqlite3").backup(sqlite3.connect(sys.argv[1]))' \
+    "/backup/bridge-$(date +%Y%m%d).sqlite3"
+```
+
+戻すときは、Bot を止め、残っている `-wal`・`-shm` を消してから入れ替えます (理由は「バックアップ」の節)。
+
+```sh
+sudo docker compose stop bridge
+sudo docker compose run --rm --no-deps -v /var/backups/muse-discord-bridge:/backup:ro \
+    --entrypoint sh bridge -c \
+    'rm -f /data/bridge.sqlite3-wal /data/bridge.sqlite3-shm && cp /backup/bridge-YYYYMMDD.sqlite3 /data/bridge.sqlite3'
+sudo docker compose start bridge
+```
+
+`sudo docker compose down` はボリュームを残しますが、`-v` を付けるとデータベースも消えます。
+
+### 更新
+
+先にバックアップを取ります。
+
+```sh
+cd /opt/muse-discord-bridge/deploy/docker
+sudo git -C /opt/muse-discord-bridge pull --ff-only
+# 設定のひな形と Docker の設定の変更を確かめる
+sudo git -C /opt/muse-discord-bridge diff ORIG_HEAD HEAD -- .env.example deploy/
+sudo docker compose build --pull
+sudo docker compose up -d
+sudo docker image prune -f   # 古いイメージ (タグの外れたもの) を消す
+```
+
 ## 開発
 
 [uv](https://docs.astral.sh/uv/) を使います。
