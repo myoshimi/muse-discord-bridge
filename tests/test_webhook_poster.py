@@ -83,6 +83,12 @@ class Recorder:
     async def start(self) -> None:
         pass
 
+    def thread_update(self, *args: Any) -> None:
+        pass
+
+    def thread_delete(self, *args: Any) -> None:
+        pass
+
 
 @pytest.fixture
 def recorder() -> Recorder:
@@ -101,6 +107,8 @@ async def bot(recorder, forum, monkeypatch) -> Any:
         policy=AccessPolicy(user_ids=frozenset({USER_ID})),
         on_forum_message=recorder,
         on_first_ready=recorder.start,
+        on_thread_update=recorder.thread_update,
+        on_thread_delete=recorder.thread_delete,
     )
     client._connection.user = FakeMember(id=BOT_USER_ID, bot=True)
     monkeypatch.setattr(

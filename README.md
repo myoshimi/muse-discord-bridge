@@ -155,6 +155,7 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
 | `LOG_LEVEL` | | `INFO` | ログの水準 (`DEBUG`・`INFO`・`WARNING`・`ERROR`・`CRITICAL`) |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 調査用。受けた生のイベントを、このファイルに JSONL で追記する |
 | `BRIDGE_POST_VIA_WEBHOOK` | | `false` | `true` にすると、返答を Webhook から Muse の名前で投稿する (「返答を Muse の名前で投稿する」) |
+| `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` (7 日) | 投稿も返答もこの時間ないスレッドの、Muse の購読を閉じる。次の投稿で購読し直すが、閉じている間に Muse が自分から送った返答はそれまで届かない。`0` なら閉じない |
 
 - △ の 3 つは、少なくとも 1 つを設定します。Muse はこのホストでシェルを実行できるので、
   フォーラムに書ける人をそのまま通すと、その人がホストを操作できます。2 つのリストがどちらも空で
