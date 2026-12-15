@@ -27,6 +27,7 @@ from muse_discord_bridge.muse.client import (
     MuseNotSent,
     MuseRejected,
     MuseSendUnknown,
+    MuseSubscriptionError,
 )
 from muse_discord_bridge.muse.events import AssistantReply, ReplyAssembler
 from muse_discord_bridge.store import OutboundRecord, Store
@@ -98,8 +99,8 @@ class Timing:
     resubscribe: Backoff = field(default_factory=lambda: Backoff(1.0, 60.0))
     post_retry: Backoff = field(default_factory=lambda: Backoff(1.0, 30.0))
     healthy_after_s: float = 60.0
-    # A side chat that may not exist (its sends all ended "unknown") is given up after this
-    # many failed opens in a row, unless it opened once in this process.
+    # A side chat that may not exist (its sends all ended "unknown") is given up after the
+    # service refused to open it this many times, unless it opened once in this process.
     subscribe_give_up_after: int = 5
     post_max_attempts: int = 5
     shutdown_grace_s: float = 10.0
@@ -343,6 +344,14 @@ class Bridge:
             "length": len(text),
         }
         while True:
+            if msg.thread_id in self._deleted:
+                # Its replies could not be posted anywhere, and nobody is left to warn.
+                self._store.mark_inbound_failed(msg.message_id, "the thread was deleted")
+                log.info(
+                    "not sending a post: its thread was deleted",
+                    extra={**fields, "state": "failed"},
+                )
+                return
             attempt = self._store.mark_inbound_sending(msg.message_id)
             # From here until the outcome is recorded the row says "sending". Anything other
             # than a MuseError (a bug, or cancellation at shutdown) leaves it there, and the
@@ -512,9 +521,10 @@ class Bridge:
         """Keep one subscription to the side chat open, opening it again when it ends."""
         loop = asyncio.get_running_loop()
         failures = 0
-        unopened = 0  # failed opens in a row
+        refusals = 0  # since it last opened; outages do not count
         while True:
             opened_at: float | None = None
+            refused = False
             try:
                 async with self._muse.subscribe(session_id) as events:
                     opened_at = loop.time()
@@ -526,26 +536,28 @@ class Bridge:
                             self._accept_reply(thread_id, reply)
             except MuseError as exc:
                 reason = str(exc)
+                refused = isinstance(exc, MuseSubscriptionError) and exc.refused
             except Exception as exc:
                 log.exception("muse subscription broke", extra={"session_id": session_id})
                 reason = type(exc).__name__
             else:
                 reason = "closed"
             if opened_at is None:
-                unopened += 1
-                if self._may_not_exist(thread_id, session_id, unopened):
+                if refused:
+                    refusals += 1
+                if refused and self._may_not_exist(thread_id, session_id, refusals):
                     log.warning(
                         "giving up subscribing to a muse chat that may not exist",
                         extra={
                             "thread_id": thread_id,
                             "session_id": session_id,
-                            "attempt": unopened,
+                            "attempt": refusals,
                             "reason": reason,
                         },
                     )
                     return  # the next send to it starts it again
             else:
-                unopened = 0
+                refusals = 0
                 self._ever_subscribed.add(session_id)
                 if loop.time() - opened_at >= self._timing.healthy_after_s:
                     failures = 0
@@ -563,16 +575,17 @@ class Bridge:
             if not await self._pause(delay):
                 return
 
-    def _may_not_exist(self, thread_id: int, session_id: str, unopened: int) -> bool:
-        """Whether to stop trying to open a subscription that keeps failing.
+    def _may_not_exist(self, thread_id: int, session_id: str, refusals: int) -> bool:
+        """Whether to stop trying to open a subscription the service keeps refusing.
 
-        Only a side chat whose sends all ended ``unknown`` may be missing on the Muse side.
-        One the Muse acknowledged a send to, or that opened once in this process, exists:
-        its failures are the service's (restarting, not connected to the Muse), and giving
-        up would miss its replies.
+        Only refusals count (the service's answer for a side chat that does not exist), never
+        outages: a send that ended ``unknown`` because the service went away may well have
+        reached the Muse, and giving up then would miss its reply. Only a side chat whose
+        sends all ended ``unknown`` may be missing; one the Muse acknowledged a send to, or
+        that opened once in this process, exists.
         """
         return (
-            unopened >= self._timing.subscribe_give_up_after
+            refusals >= self._timing.subscribe_give_up_after
             and session_id not in self._ever_subscribed
             and not self._store.has_sent_inbound(thread_id)
         )

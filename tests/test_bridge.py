@@ -900,6 +900,43 @@ async def test_a_given_up_subscription_starts_again_on_the_next_send(
     assert [p.content for p in await port.wait_posts(1)] == ["やっと届いた返答"]
 
 
+REFUSED = FakeSubscribeScript(fail="Muse chat subscription failed")  # no such side chat
+OUTAGE = FakeSubscribeScript(fail="not connected to the Muse")  # the service lost the Muse
+
+
+async def test_a_long_outage_never_gives_up_on_a_side_chat_that_may_not_exist(
+    fake, store, port, bridge, caplog
+):
+    # The first send ended "unknown" because the service went away, yet the Muse got it: the
+    # side chat exists, and its reply must reach Discord once the service is back.
+    caplog.set_level(logging.INFO)
+    fake.script_send(fail(status=502))
+    bridge.handle_message(forum_message())
+    session = session_of(store)
+    fake.known_sessions.add(session)
+    fake.script_subscribe(session, *[OUTAGE] * 10)
+
+    sub = await fake.wait_subscribed(session)
+
+    assert subscribe_count(fake, session) == 11
+    assert logged(caplog, GAVE_UP) == []
+    await sub.push(reply_event(session, "a-1", "復旧の後の返答"))
+    assert [p.content for p in await port.wait_posts(1)] == ["復旧の後の返答"]
+
+
+async def test_only_refusals_count_towards_giving_up(fake, store, port, bridge, caplog):
+    caplog.set_level(logging.INFO)
+    fake.script_send(fail(status=502))
+    bridge.handle_message(forum_message())
+    session = session_of(store)  # never known: after the script, refused every time
+    fake.script_subscribe(session, REFUSED, OUTAGE, REFUSED, OUTAGE, OUTAGE, REFUSED, REFUSED)
+
+    await wait_until(lambda: logged(caplog, GAVE_UP))
+    await asyncio.sleep(0.03)
+
+    assert subscribe_count(fake, session) == 8  # the fifth refusal is the eighth try
+
+
 async def test_a_side_chat_known_to_exist_is_never_given_up(fake, store, port, bridge):
     # A send the Muse acknowledged proves the side chat exists: failures to subscribe are the
     # service's trouble (it restarts, it lost the Muse), so keep trying however long it takes.
@@ -1203,3 +1240,18 @@ async def test_without_an_idle_limit_subscriptions_stay_open(fake, clocked_store
         assert sub.open
     finally:
         await bridge.stop()
+
+
+async def test_a_post_of_a_deleted_thread_still_queued_is_not_sent(fake, store, port, bridge):
+    fake.script_send(Reply(ack("m-1").body, delay=0.05))
+    first, second = forum_message(), forum_message()
+    bridge.handle_message(first)
+    bridge.handle_message(second)
+    await fake.wait_sent(1)
+
+    bridge.handle_thread_delete(THREAD_ID)
+
+    await wait_until(lambda: store.get_inbound(second.message_id).state == "failed")
+    assert store.get_inbound(first.message_id).state == "sent"  # it was on its way already
+    assert len(fake.sent) == 1
+    assert port.reactions == []  # there is nobody left to warn
