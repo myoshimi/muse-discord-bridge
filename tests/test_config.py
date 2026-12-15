@@ -176,6 +176,23 @@ def test_repr_shows_the_allowlists():
     assert "token-value" not in text
 
 
+def test_posting_via_webhook_is_off_by_default():
+    assert load_settings(REQUIRED).post_via_webhook is False
+
+
+@pytest.mark.parametrize("raw", ["true", "1", "YES"])
+def test_posting_via_webhook_can_be_turned_on(raw):
+    settings = load_settings({**REQUIRED, "BRIDGE_POST_VIA_WEBHOOK": raw})
+    assert settings.post_via_webhook is True
+    assert "post_via_webhook=True" in repr(settings)
+
+
+def test_an_invalid_webhook_flag_is_reported():
+    with pytest.raises(ConfigError) as info:
+        load_settings({**REQUIRED, "BRIDGE_POST_VIA_WEBHOOK": "maybe"})
+    assert info.value.problems == ["BRIDGE_POST_VIA_WEBHOOK must be true or false"]
+
+
 # --- startup backfill (issue #13) --------------------------------------------
 
 
