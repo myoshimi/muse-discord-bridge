@@ -109,7 +109,10 @@ services:
     security_opt:
       - no-new-privileges:true
     restart: on-failure
-    stop_grace_period: 30s
+    # Room for the wait for Muse replies on stop (BRIDGE_STOP_REPLY_WAIT_S, 60 s
+    # by default) plus the 10 s grace; see ../compose.yaml. depends_on stops this
+    # service before musegadget, so the replies can still arrive meanwhile.
+    stop_grace_period: 90s
     logging:
       driver: json-file
       options:
