@@ -915,3 +915,11 @@ def test_user_messages_and_replies_come_in_arrival_order():
         ("AssistantReply", "m1"),
         ("UserMessage", "u2"),
     ]
+
+
+def test_a_user_row_does_not_silently_evict_an_unfinished_reply(caplog):
+    assembler = ReplyAssembler(SESSION, max_tracked=1, relay_user_messages=True)
+    assembler.feed(ev("delta.message_start", 1, session_id=SESSION, message_id="m1"))
+    with caplog.at_level(logging.WARNING):
+        assembler.feed(ev("message.user", 1, session_id=SESSION, message_id="u1", content="hi"))
+    assert any("unfinished reply" in r.getMessage() for r in caplog.records)

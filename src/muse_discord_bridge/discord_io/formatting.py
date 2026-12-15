@@ -5,11 +5,22 @@ from __future__ import annotations
 import re
 
 from muse_discord_bridge.discord_io.models import Attachment, ForumMessage
+from muse_discord_bridge.muse.events import comparable_text
 
 STARTER_NOTE = (
     "このサイドチャットは Discord のフォーラムスレッドと連携しています。"
     "あなたの返答は、そのスレッドへ投稿されます。"
 )
+
+
+SENT_PREFIX = "[Discord] スレッド「"
+"""How every message the bridge sends to Muse begins (see :func:`format_for_muse`). The
+echo of such a send comes back as a ``message.user`` row that starts the same way."""
+
+
+def is_bridge_send(text: str) -> bool:
+    """Whether ``text`` begins like a message this bridge sent to Muse (its own echo)."""
+    return comparable_text(text).startswith(SENT_PREFIX)
 
 
 def format_for_muse(msg: ForumMessage) -> str:
@@ -20,7 +31,7 @@ def format_for_muse(msg: ForumMessage) -> str:
     out when there is no text, so an attachments-only post has no empty gap.
     """
     lines = [
-        f"[Discord] スレッド「{msg.thread_title}」 "
+        f"{SENT_PREFIX}{msg.thread_title}」 "
         f"(thread_id: {msg.thread_id}, message_id: {msg.message_id})"
     ]
     if msg.is_starter:

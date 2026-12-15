@@ -904,3 +904,18 @@ def test_is_own_muse_message_matches_an_acknowledged_id_of_that_session_only(sto
 def test_has_unidentified_send(store, state, muse_id, expected):
     _inbound(store, 1, state, muse_id)
     assert store.has_unidentified_send(store.get_thread(100).session_id) is expected
+
+
+def test_an_old_unidentified_send_stops_blocking_after_ten_minutes(store, clock):
+    _inbound(store, 1, "unknown")
+    _inbound(store, 2, "sent", None)
+    session = store.get_thread(100).session_id
+    assert store.has_unidentified_send(session) is True
+    clock.advance(11 * 60)
+    assert store.has_unidentified_send(session) is False
+
+
+def test_a_send_still_in_flight_blocks_however_old(store, clock):
+    _inbound(store, 1, "sending")
+    clock.advance(3600)
+    assert store.has_unidentified_send(store.get_thread(100).session_id) is True

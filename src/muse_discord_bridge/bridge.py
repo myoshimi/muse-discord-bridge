@@ -22,6 +22,7 @@ from typing import Any, Protocol, TextIO
 from muse_discord_bridge.discord_io.formatting import (
     format_for_muse,
     format_muse_user_message,
+    is_bridge_send,
     split_for_discord,
 )
 from muse_discord_bridge.discord_io.images import load_image
@@ -221,6 +222,7 @@ class Bridge:
         self._relay_user_messages = relay_muse_user_messages
         # What was sent to each side chat lately (comparable_text): the echo of a send is
         # also told by its text, should its message id not match the acknowledged one.
+        self._unidentified_noted: set[str] = set()  # sessions already told about at INFO
         self._sent_texts: dict[str, deque[str]] = {}
         self._idle_watch: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
@@ -733,11 +735,19 @@ class Bridge:
         if self._store.is_own_muse_message(message.session_id, message.message_id):
             log.debug("not relaying a user message: the echo of our own send", extra=fields)
             return
+        if is_bridge_send(message.text):
+            log.debug("not relaying a user message: it begins like a send of ours", extra=fields)
+            return
         if comparable_text(message.text) in self._sent_texts.get(message.session_id, ()):
             log.debug("not relaying a user message: its text was sent by us", extra=fields)
             return
         if self._store.has_unidentified_send(message.session_id):
-            log.debug(
+            level = logging.DEBUG
+            if message.session_id not in self._unidentified_noted:
+                self._unidentified_noted.add(message.session_id)
+                level = logging.INFO
+            log.log(
+                level,
                 "not relaying a user message: it may be the echo of a send with no known id",
                 extra=fields,
             )

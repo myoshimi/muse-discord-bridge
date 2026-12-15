@@ -293,17 +293,21 @@ class Store:
         ).fetchone()
         return row is not None
 
-    def has_unidentified_send(self, session_id: str) -> bool:
-        """Whether some message sent to the side chat may have reached the Muse without its
-        Muse message id being known: one still ``sending``, one ``unknown``, or one ``sent``
-        whose acknowledgement named no id. Its echo cannot be told from a person's message by
-        id, so a ``message.user`` row is not relayed while this is true (#17)."""
+    def has_unidentified_send(
+        self, session_id: str, *, within: timedelta = timedelta(minutes=10)
+    ) -> bool:
+        """Whether a message sent to the side chat may have reached the Muse without its
+        Muse message id being known: one still ``sending``, or one ``unknown`` / ``sent``
+        with no id that changed within ``within``. Its echo cannot be told from a person's
+        message by id, so a ``message.user`` row is not relayed meanwhile (#17). Older ones
+        no longer count: their echoes begin like every send (``is_bridge_send``)."""
         row = self._conn.execute(
             "SELECT 1 FROM inbound_messages i JOIN thread_map t "
             "ON t.discord_thread_id = i.discord_thread_id "
-            "WHERE t.muse_session_id = ? AND (i.state IN ('sending', 'unknown') "
-            "OR (i.state = 'sent' AND i.muse_message_id IS NULL)) LIMIT 1",
-            (session_id,),
+            "WHERE t.muse_session_id = ? AND (i.state = 'sending' "
+            "OR (i.updated_at >= ? AND (i.state = 'unknown' "
+            "OR (i.state = 'sent' AND i.muse_message_id IS NULL)))) LIMIT 1",
+            (session_id, self._format(self._now() - within)),
         ).fetchone()
         return row is not None
 

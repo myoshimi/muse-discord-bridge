@@ -357,10 +357,7 @@ class ReplyAssembler:
                 break
         if not text:
             return []
-        self._tracked[message_id] = _Final(text)
-        self._tracked.move_to_end(message_id)
-        while len(self._tracked) > self._max_tracked:
-            self._tracked.popitem(last=False)
+        self._track(message_id, _Final(text))
         return [
             UserMessage(
                 session_id=self._session_id,
@@ -427,7 +424,13 @@ class ReplyAssembler:
             self._tracked.move_to_end(message_id)
             return self._tracked[message_id]
         progress = _InProgress()
-        self._tracked[message_id] = progress
+        self._track(message_id, progress)
+        return progress
+
+    def _track(self, message_id: str, entry: _InProgress | _Final) -> None:
+        """Remember ``entry``, forgetting the least recently seen ids beyond ``max_tracked``."""
+        self._tracked[message_id] = entry
+        self._tracked.move_to_end(message_id)
         while len(self._tracked) > self._max_tracked:
             dropped_id, dropped = self._tracked.popitem(last=False)
             if isinstance(dropped, _InProgress):
@@ -435,4 +438,3 @@ class ReplyAssembler:
                     "forgot an unfinished reply to stay within max_tracked",
                     extra={"session_id": self._session_id, "muse_message_id": dropped_id},
                 )
-        return progress

@@ -1934,3 +1934,53 @@ async def test_an_unposted_user_message_is_posted_after_a_restart(fake, store, p
         assert posts[0].content == body
     finally:
         await b.stop()
+
+
+async def test_the_replayed_echo_of_a_send_before_a_restart_is_not_posted(
+    fake, store, port, db_path
+):
+    """After a restart nothing is in memory, and the replayed row has another id."""
+    first = make_bridge(fake, store, port, relay_muse_user_messages=True)
+    await first.start()
+    msg = forum_message()
+    first.handle_message(msg)
+    await fake.wait_sent(1)
+    session = session_of(store)
+    await fake.wait_subscribed(session)
+    await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+    await first.stop()
+
+    echo = user_event(session, "not-the-ack-id", format_for_muse(msg))
+    fake.script_subscribe(session, FakeSubscribeScript(replay=(echo,)))
+    fake.known_sessions.add(session)
+    second = make_bridge(fake, store, port, relay_muse_user_messages=True)
+    await second.start()
+    try:
+        await wait_until(lambda: [r.get("op") for r in fake.requests].count("subscribe_chat") == 2)
+        sub = await fake.wait_subscribed(session)
+        await sub.push(reply_event(session, "a-1", "返答"))
+        await port.wait_posts(1)
+        await asyncio.sleep(0.02)
+        assert [p.content for p in port.posts] == ["返答"]
+    finally:
+        await second.stop()
+
+
+async def test_the_first_block_by_an_unidentified_send_is_logged_at_info_once(
+    fake, store, port, relaying, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    fake.script_send(NoReply())
+    relaying.handle_message(forum_message())
+    await port.wait_reactions(1)
+    session = session_of(store)
+    fake.known_sessions.add(session)
+    sub = await fake.wait_subscribed(session)
+
+    await sub.push(user_event(session, "x-1", "one"))
+    await sub.push(user_event(session, "x-2", "two"))
+    await sub.push(reply_event(session, "a-1", "返答"))
+    await port.wait_posts(1)
+
+    levels = [r.levelno for r in caplog.records if "may be the echo" in r.getMessage()]
+    assert levels == [logging.INFO, logging.DEBUG]
