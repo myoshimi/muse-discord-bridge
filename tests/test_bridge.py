@@ -48,6 +48,7 @@ FAST = Timing(
     post_max_attempts=3,
     shutdown_grace_s=0.5,
     idle_check_s=0.002,
+    subscribe_give_up_min_s=0.0,
 )
 
 _message_ids = itertools.count(5001)
@@ -1120,6 +1121,43 @@ async def test_a_side_chat_that_never_opens_is_given_up_after_a_few_tries(
     assert [(r.levelno, r.session_id) for r in logged(caplog, GAVE_UP)] == [
         (logging.WARNING, session)
     ]
+
+
+async def test_refusals_before_the_time_floor_never_give_up(fake, store, port, caplog):
+    # An upstream outage is answered like a missing side chat: past the count, but within the
+    # floor, keep trying.
+    caplog.set_level(logging.INFO)
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, subscribe_give_up_min_s=60.0))
+    await bridge.start()
+    try:
+        fake.script_send(fail(status=502))
+        bridge.handle_message(forum_message())
+        session = session_of(store)  # never known: refused every time
+        await wait_until(lambda: subscribe_count(fake, session) >= 12)
+        assert logged(caplog, GAVE_UP) == []
+    finally:
+        await bridge.stop()
+
+
+async def test_refusals_past_the_count_and_the_floor_give_up_once(fake, store, port, caplog):
+    caplog.set_level(logging.INFO)
+    floor = 0.15
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, subscribe_give_up_min_s=floor))
+    await bridge.start()
+    try:
+        fake.script_send(fail(status=502))
+        started = time.monotonic()
+        bridge.handle_message(forum_message())
+        session = session_of(store)
+        await wait_until(lambda: logged(caplog, GAVE_UP))
+        assert time.monotonic() - started >= floor
+        tries = subscribe_count(fake, session)
+        await asyncio.sleep(0.05)
+        assert subscribe_count(fake, session) == tries  # stopped
+        assert [r.levelno for r in logged(caplog, GAVE_UP)] == [logging.WARNING]
+        assert tries > 5
+    finally:
+        await bridge.stop()
 
 
 async def test_a_given_up_subscription_starts_again_on_the_next_send(
