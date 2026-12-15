@@ -28,8 +28,8 @@ from muse_discord_bridge.muse.client import (
     MuseRejected,
     MuseSendUnknown,
 )
-from muse_discord_bridge.muse.events import AssistantReply, ReplyAssembler
-from muse_discord_bridge.store import OutboundRecord, Store, ThreadMapping
+from muse_discord_bridge.muse.events import AssistantCorrection, AssistantReply, ReplyAssembler
+from muse_discord_bridge.store import OutboundRecord, Store, ThreadMapping, text_sha256
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +75,18 @@ class DiscordPort(Protocol):
 
     async def add_reaction(self, thread_id: int, message_id: int, emoji: str) -> None:
         """React to a message in the thread."""
+
+    async def edit_message(self, thread_id: int, message_id: int, content: str) -> bool:
+        """Replace the content of a message the bot posted, with every mention disabled.
+
+        False when the message (or its thread) no longer exists, as when a moderator deleted it.
+
+        Raises :class:`DiscordError` when the edit failed."""
+
+    async def delete_message(self, thread_id: int, message_id: int) -> None:
+        """Delete a message the bot posted; one that no longer exists counts as deleted.
+
+        Raises :class:`DiscordError` when the delete failed."""
 
 
 @dataclass(frozen=True)
@@ -476,7 +488,11 @@ class Bridge:
             )
             self._record_events_path = None
 
-    def _accept_reply(self, thread_id: int, reply: AssistantReply) -> None:
+    def _accept_reply(self, thread_id: int, reply: AssistantReply | AssistantCorrection) -> None:
+        if isinstance(reply, AssistantCorrection):
+            # Behind the reply's own posting in the same worker: by then it is posted.
+            self._outbound.submit(reply.session_id, partial(self._edit, thread_id, reply))
+            return
         record = self._store.accept_outbound(reply.message_id, reply.session_id, reply.text)
         if record is None:
             return
@@ -525,4 +541,111 @@ class Bridge:
         log.info(
             "relayed to discord",
             extra={**fields, "state": "posted", "chunks": len(chunks), "length": len(record.body)},
+        )
+
+    async def _edit(self, thread_id: int, correction: AssistantCorrection) -> None:
+        """Make a posted reply show its corrected text (#16).
+
+        The text is split again. Chunk ``i`` is edited in place, extra chunks are posted (with
+        nonces of this correction's own, so Discord never hands back an earlier message), and
+        surplus chunks are deleted, last first. A chunk someone else deleted is skipped. The
+        chunk IDs are recorded as they change; the text's hash only once all is done, so a
+        correction cut short is applied again if it comes back. Only a ``posted`` reply is
+        edited, and only when its hash differs from the new text's.
+        """
+        key = correction.message_id
+        fields = {
+            "thread_id": thread_id,
+            "session_id": correction.session_id,
+            "muse_message_id": key,
+        }
+        record = self._store.get_outbound(key)
+        if record is None or record.state != "posted":
+            log.info(
+                "not applying a correction to a reply that is not posted",
+                extra={**fields, "state": None if record is None else record.state},
+            )
+            return
+        digest = text_sha256(correction.text)
+        if record.text_sha256 == digest:
+            log.debug("the reply already shows the corrected text", extra=fields)
+            return
+        old = record.text_sha256
+        chunks = split_for_discord(correction.text)
+        ids = list(record.discord_message_ids)
+        failures = 0
+
+        async def attempt[T](call: Callable[[], Awaitable[T]]) -> tuple[bool, T | None]:
+            """(True, result), or (False, None) once the edit is given up."""
+            nonlocal failures
+            while True:
+                try:
+                    return True, await call()
+                except Exception as exc:
+                    if isinstance(exc, DiscordError) and exc.permanent:
+                        log.warning(
+                            "discord refused editing the reply", extra={**fields, "error": str(exc)}
+                        )
+                        return False, None
+                    if not isinstance(exc, DiscordError):
+                        log.exception("editing the reply broke", extra=fields)
+                    failures += 1
+                    if failures >= self._timing.post_max_attempts:
+                        log.warning(
+                            "giving up editing the reply", extra={**fields, "attempt": failures}
+                        )
+                        return False, None
+                    delay = self._timing.post_retry.delay(failures)
+                    log.info(
+                        "will edit the reply again",
+                        extra={**fields, "attempt": failures, "delay_s": round(delay, 3)},
+                    )
+                    if not await self._pause(delay):
+                        return False, None
+
+        edited = skipped = added = deleted = 0
+        for index, chunk in enumerate(chunks):
+            if index < len(ids):
+                ok, found = await attempt(
+                    partial(self._discord.edit_message, thread_id, ids[index], chunk)
+                )
+                if not ok:
+                    return
+                if found:
+                    edited += 1
+                else:
+                    skipped += 1
+                    log.info(
+                        "a chunk of the reply is gone; not editing it",
+                        extra={**fields, "message_id": ids[index]},
+                    )
+                continue
+            nonce = chunk_nonce(f"{key}:{old}>{digest}", index)
+            ok, message_id = await attempt(
+                partial(self._discord.post, thread_id, chunk, nonce=nonce)
+            )
+            if not ok or message_id is None:
+                return
+            ids.append(message_id)
+            self._store.record_outbound_edit(key, ids, old)
+            added += 1
+        while len(ids) > len(chunks):
+            ok, _ = await attempt(partial(self._discord.delete_message, thread_id, ids[-1]))
+            if not ok:
+                return
+            ids.pop()
+            self._store.record_outbound_edit(key, ids, old)
+            deleted += 1
+        self._store.record_outbound_edit(key, ids, digest)
+        log.info(
+            "edited the reply on discord",
+            extra={
+                **fields,
+                "chunks": len(chunks),
+                "edited": edited,
+                "skipped": skipped,
+                "posted": added,
+                "deleted": deleted,
+                "length": len(correction.text),
+            },
         )
