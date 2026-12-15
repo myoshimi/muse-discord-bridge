@@ -21,7 +21,7 @@ from muse_discord_bridge.config import Settings
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.logging_setup import JsonFormatter
 from muse_discord_bridge.store import Store
-from tests.fakes.fake_discord import BOT_USER_ID, FakeMember
+from tests.fakes.fake_discord import BOT_USER_ID, FakeClientUser, FakeMember
 from tests.fakes.fake_musegadget import FakeMusegadget
 from tests.fakes.fake_webhook import WEBHOOK_TOKEN, FakeForum, http_error
 
@@ -440,3 +440,86 @@ async def test_threads_closed_or_deleted_while_down_are_applied_before_the_read_
     assert await asyncio.wait_for(running, 5) == 0
     assert order == ["sync", "backfill", "start"]
     assert seen == {"ids": [1000], "timeout_s": 90.0}
+
+
+# --- the bot's avatar and username (#65) -------------------------------------------------
+
+AVATAR = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16  # synthetic: a magic number and padding
+
+
+class ProfileBot(WebhookBot):
+    """A WebhookBot whose user can be edited."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.user = FakeClientUser()
+
+
+@pytest.fixture
+def avatar_settings(settings: Settings, tmp_path: Path) -> Settings:
+    WebhookBot.forum = FakeForum()
+    path = tmp_path / "avatar.png"
+    path.write_bytes(AVATAR)
+    return replace(settings, bot_avatar=str(path), bot_name_from_muse=True)
+
+
+async def test_the_avatar_and_username_are_applied_after_ready(avatar_settings, fake):
+    fake.muse_name = "Mira"
+    running = asyncio.create_task(app.run(avatar_settings, bot_factory=ProfileBot))
+    await asyncio.wait_for(_until(lambda: bool(FakeBot.instances)), 2)
+    user = FakeBot.instances[0].user
+    await asyncio.wait_for(_until(lambda: len(user.edits) == 2), 2)
+
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert await asyncio.wait_for(running, 5) == 0
+    assert user.edits == [{"avatar": AVATAR}, {"username": "Mira"}]
+    with Store(avatar_settings.db_path) as store:
+        assert store.get_state("bot_avatar_sha256") is not None
+
+
+async def test_without_the_settings_the_profile_is_left_alone(settings, fake):
+    running = asyncio.create_task(app.run(settings, bot_factory=ProfileBot))
+    await asyncio.wait_for(_until(lambda: bool(FakeBot.instances)), 2)
+    await asyncio.wait_for(FakeBot.instances[0].ready.wait(), 2)
+    await asyncio.sleep(0.05)
+
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert await asyncio.wait_for(running, 5) == 0
+    assert FakeBot.instances[0].user.edits == []
+
+
+async def test_a_held_back_profile_change_does_not_hold_up_the_bridge(
+    avatar_settings, fake, monkeypatch
+):
+    # discord.py waits out a rate limit itself; the bridge must start all the same, and
+    # stopping must not wait for the change either.
+    FakeBot.post_on_ready = forum_post()
+    real_init = ProfileBot.__init__
+
+    def hanging_init(self: Any, **kwargs: Any) -> None:
+        real_init(self, **kwargs)
+        self.user.hang = True
+
+    monkeypatch.setattr(ProfileBot, "__init__", hanging_init)
+    running = asyncio.create_task(app.run(avatar_settings, bot_factory=ProfileBot))
+    await fake.wait_sent(1)  # the bridge started and relayed the post
+
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert await asyncio.wait_for(running, 5) == 0
+    assert FakeBot.instances[0].user.edits == []
+
+
+async def test_with_webhooks_on_the_webhook_gets_the_avatar(avatar_settings, fake):
+    fake.muse_name = "Mira"
+    settings = replace(avatar_settings, post_via_webhook=True)
+    running = asyncio.create_task(app.run(settings, bot_factory=ProfileBot))
+    await asyncio.wait_for(_until(lambda: bool(WebhookBot.forum.created)), 2)
+    [hook] = WebhookBot.forum.created
+    await asyncio.wait_for(_until(lambda: hook.avatar == AVATAR), 2)
+
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert await asyncio.wait_for(running, 5) == 0
