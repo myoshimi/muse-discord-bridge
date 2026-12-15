@@ -365,7 +365,15 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
 5. 本文を 2000 字以内に分割してスレッドへ投稿し、`posted` にする。分割した 1 通を投稿するたびに
    その ID を記録する (`Store.record_outbound_chunk`)。途中で止まったら、記録した数の次の 1 通から再開する
    (分割は同じ本文から同じ結果になる)。
-   投稿は `allowed_mentions=AllowedMentions.none()` で行い、誰にも通知を飛ばさない
+   投稿は `allowed_mentions=AllowedMentions.none()` で行い、誰にも通知を飛ばさない。
+   `BRIDGE_POST_VIA_WEBHOOK=true` なら、Bot ではなくフォーラムの Webhook から、Muse の名前で投稿する
+   (`discord_io/webhook_poster.py` の `WebhookPort`、#19)。Bot が作った `muse-bridge` という名前の
+   Webhook を探し、無ければ作って使い回す (名前に `discord` を含む Webhook は Discord が拒む)。
+   `thread=` で対象のスレッドを、`wait=True` で投稿の ID を受け取る。名前は `muse_name` (3.2) で、
+   最初の `on_ready` と、その後は 1 時間たった後の投稿で聞き直す。聞けない (5 秒で時間切れ) ときは
+   前の名前を、まだ無ければ `Muse` を使う。Discord が拒む名前 (`discord`・`clyde` を含む、
+   `everyone`・`here`、80 字を超える分) も `Muse` にする (超える分は切る)。
+   Webhook が消されていたら (Unknown Webhook) 作り直して再試行する
 6. サイドチャットごとに投稿は直列に行う (購読 1 本につきワーカー 1 つ)。購読の読み取りは
    投稿を待たない。3 と 4 だけを行って投稿はワーカーのキューに渡すので、Discord が遅くても
    読み取りは止まらない (サービスは、10 秒読まない購読者を切る)
@@ -397,7 +405,8 @@ Discord へは Muse の返答本文をそのまま投稿する。2000 字を超�
 
 **無限ループ防止**: 二重にかける。
 
-- Discord 側: Bot・自分自身・Webhook の投稿は転送しない
+- Discord 側: Bot・自分自身・Webhook の投稿は転送しない。Webhook で返答を投稿するとき (9.2 の 5) も、
+  その投稿は `webhook_id` を持つので、ここで捨てる
 - Muse 側: 転送するのは `role = assistant` の返答だけ。Bot が送ったメッセージは `message.user` として
   戻ってくるが、転送しない
 
@@ -441,6 +450,8 @@ Discord への投稿は discord.py がレート制限 (429) を扱う。5xx と�
 (返答の ID と分割の番号の BLAKE2b、24 字) を付けて送る。discord.py は nonce を付けると
 `enforce_nonce` も付け、Discord は少し前に同じ nonce で作ったメッセージを作り直さずに返す。
 Discord が nonce を覚えているのは数分なので、再起動をまたいだ再開では二重になりうる。
+Webhook での投稿 (`BRIDGE_POST_VIA_WEBHOOK=true`) は nonce を受け付けないので、この守りが無い。
+実は届いていた投稿を再試行すると、時間を置かずに二重になる。
 
 **構造化ログ**: 標準ライブラリの `logging` に JSON フォーマッタを付け、1 行 1 レコードで標準出力へ出す
 (systemd なら journald が拾う)。`thread_id`、`message_id`、`session_id`、`muse_message_id`、
@@ -479,6 +490,7 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 | `MUSE_ACK_TIMEOUT_S` | | `65` | 送信してから受理の確認を待つ時間。サービス側が Muse の応答を待つ上限 (60 秒) より長くする |
 | `LOG_LEVEL` | | `INFO` | ログの水準 |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 設定すると、受けた生イベントをこのファイルに JSONL で追記する (13 章の調査用) |
+| `BRIDGE_POST_VIA_WEBHOOK` | | `false` | `true` なら、返答をフォーラムの Webhook から Muse の名前で投稿する (9.2 の 5)。Bot に「ウェブフックの管理」が要る |
 
 △ の 3 つは少なくとも 1 つが要る。2 つのリストがどちらも空で、`BRIDGE_ALLOW_EVERYONE` も
 `true` でなければ、設定の誤りとして起動しない (終了コード 2)。誰でも通すことは明示したときだけ許す。
@@ -492,6 +504,8 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 Discord 側の準備: Developer Portal で Bot を作り、**Message Content Intent** を有効にする。
 Gateway の intents は `guilds`、`guild_messages`、`message_content`。
 フォーラムでの権限は「チャンネルを見る」「スレッドでメッセージを送信」「メッセージ履歴を読む」「リアクションの追加」。
+`BRIDGE_POST_VIA_WEBHOOK=true` のときは「ウェブフックの管理」(Manage Webhooks) も要る。
+無ければ、最初の `on_ready` で Webhook を探せず、ヒントをログに出して終了コード 2 で止まる。
 
 ## 12. テスト方針
 
@@ -549,4 +563,5 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。
 - Muse アプリから人が打ったメッセージの Discord への転送 (確認の ID でエコーを除く)
 - スレッドのアーカイブ・削除の追従、使われない購読を閉じる
 - Webhook を使い、Muse の名前 (`muse_name`) で投稿する
+  (#19 で、`BRIDGE_POST_VIA_WEBHOOK=true` のときだけ行うようにした。9.2 の 5 と 11 章)
 - Docker での常駐

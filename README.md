@@ -113,6 +113,29 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
 フォーラムにチャンネル単位の権限を付けている場合は、Bot (または Bot のロール) に
 上の 4 つが許可されているかも確かめます。
 
+### 返答を Muse の名前で投稿する (任意)
+
+既定では、Muse の返答は Bot の名前で投稿します。`BRIDGE_POST_VIA_WEBHOOK=true` にすると、
+フォーラムの Webhook から、Muse に付けた名前で投稿します (名前が分からないときは `Muse`)。
+
+- Bot に **Manage Webhooks (ウェブフックの管理)** を、フォーラムチャンネルで許可します。
+  上の 4 つに足した URL は次のとおりです
+
+  ```text
+  https://discord.com/oauth2/authorize?client_id=<APPLICATION_ID>&scope=bot&permissions=275414844480
+  ```
+
+  既にサーバにいる Bot には、フォーラムチャンネルの **権限** で Bot (または Bot のロール) に足します
+- 起動すると、Bot は自分が作った `muse-bridge` という Webhook をフォーラムで探し、無ければ作ります。
+  消しても、次の返答のときに作り直します
+- 権限が無いと、ログに `replies cannot go through a webhook` と `Manage Webhooks` のヒントを出し、
+  終了コード 2 で止まります
+- Muse の名前は起動時に musegadget に聞き、その後は 1 時間ごとに聞き直します。
+  Discord が使わせない名前 (`discord` や `clyde` を含むもの、`everyone`、`here`) のときも `Muse` になります
+- Webhook の投稿は Discord の重複防止 (nonce) が効きません。投稿の応答が返らずに再試行したとき、
+  同じ返答が 2 回並ぶことがあります
+- Webhook の投稿は Muse へ転送しません (Bot の投稿と同じく、往復を防ぐため)
+
 ## 設定
 
 設定は環境変数で渡します。常駐させるときは `/etc/muse-discord-bridge/env` に書き、systemd が
@@ -131,6 +154,7 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
 | `MUSE_ACK_TIMEOUT_S` | | `65` | 送信してから受理の確認を待つ秒数 |
 | `LOG_LEVEL` | | `INFO` | ログの水準 (`DEBUG`・`INFO`・`WARNING`・`ERROR`・`CRITICAL`) |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 調査用。受けた生のイベントを、このファイルに JSONL で追記する |
+| `BRIDGE_POST_VIA_WEBHOOK` | | `false` | `true` にすると、返答を Webhook から Muse の名前で投稿する (「返答を Muse の名前で投稿する」) |
 
 - △ の 3 つは、少なくとも 1 つを設定します。Muse はこのホストでシェルを実行できるので、
   フォーラムに書ける人をそのまま通すと、その人がホストを操作できます。2 つのリストがどちらも空で
@@ -138,7 +162,7 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
   ID は、開発者モードでユーザーやロールを右クリックしてコピーします
 - 許可されていない投稿は転送しません。ログには投稿者の ID と理由 (`author_not_allowed`) だけを出し、
   本文は出しません
-- `BRIDGE_ALLOW_EVERYONE` に書けるのは `true`・`false`・`1`・`0`・`yes`・`no` (大文字小文字は問いません)
+- `BRIDGE_ALLOW_EVERYONE` と `BRIDGE_POST_VIA_WEBHOOK` に書けるのは `true`・`false`・`1`・`0`・`yes`・`no` (大文字小文字は問いません)
 - Muse の資格情報は要りません。ペアリングと SDK トークンは musegadget が持っています
 - `BRIDGE_DB_PATH` はユニットが設定するので、env ファイルには書きません
 - サービスが書き込めるのは `/var/lib/muse-discord-bridge/` の下だけです。
@@ -363,6 +387,8 @@ Bot が起動してすぐ、ログに `discord refused the privileged intents` �
   `sudo systemctl restart muse-discord-bridge` します
 - 終了コード 2 で止まり、ログに `discord login failed` と出る: Discord がトークンを受け付けませんでした。
   Developer Portal でトークンを発行し直し、`DISCORD_BOT_TOKEN` を直してから起動し直します
+- 終了コード 2 で止まり、ログに `replies cannot go through a webhook` と出る: `BRIDGE_POST_VIA_WEBHOOK=true` なのに、
+  Bot がフォーラムで Manage Webhooks を持っていません。権限を足すか、設定を `false` に戻します
 - `203/EXEC`: `/opt/muse-discord-bridge/.venv` が無いか、その Python がサービスから見えない場所にあります。
   `readlink -f /opt/muse-discord-bridge/.venv/bin/python` が `/opt` か `/usr` の下を指しているか確かめます。
   違えば `.venv` を消してから (`sudo rm -r /opt/muse-discord-bridge/.venv`)、`UV_PYTHON_INSTALL_DIR` を付けて
