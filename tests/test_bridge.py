@@ -563,22 +563,49 @@ async def test_startup_runs_once(fake, store, port):
         await bridge.stop()
 
 
-async def test_a_post_taken_live_before_startup_is_not_queued_twice(fake, store, port):
+async def test_posts_taken_before_startup_wait_for_it_and_go_oldest_first(fake, store, port):
+    # discord.py delivers messages before on_ready. A live post must not be sent before
+    # startup has recovered the last run's rows, or recovery would take its "sending" for an
+    # interrupted send (and older pending posts would go after it).
     seed_thread(store)
+    old = forum_message(content="前回の残り")
+    store.accept_inbound(old.message_id, THREAD_ID)
+    port.messages[old.message_id] = old
+    live = forum_message(content="起動前の投稿")
     bridge = make_bridge(fake, store, port)
-    fake.script_send(Reply(ack("slow").body, delay=0.05))
-    msg = forum_message()
-    port.messages[msg.message_id] = msg
+    fake.script_send(Reply(ack("m-old").body, delay=0.05), Reply(ack("m-live").body, delay=0.05))
 
-    bridge.handle_message(msg)  # arrives before startup ran: still pending in the store
+    assert bridge.handle_message(live) is True
+    await asyncio.sleep(0.02)
+    assert fake.sent == []  # recorded, but held until startup
+    assert store.get_inbound(live.message_id).state == "pending"
     await bridge.start()
     try:
-        await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
-        await asyncio.sleep(0.02)
-        assert len(fake.sent) == 1
-        assert port.fetches == []
+        await wait_until(lambda: store.get_inbound(live.message_id).state == "sent")
+        assert store.get_inbound(old.message_id).state == "sent"
+        assert [r["message"].rsplit("\n", 1)[-1] for r in fake.sent] == [
+            "前回の残り",
+            "起動前の投稿",
+        ]
+        assert port.reactions == []
+        assert port.fetches == [old.message_id]  # the live post is not read again
     finally:
         await bridge.stop()
+
+
+async def test_start_after_stop_does_nothing(fake, store, port):
+    seed_thread(store)
+    msg = forum_message()
+    store.accept_inbound(msg.message_id, THREAD_ID)
+    port.messages[msg.message_id] = msg
+    bridge = make_bridge(fake, store, port)
+
+    await bridge.stop()
+    await bridge.start()
+
+    await asyncio.sleep(0.02)
+    assert fake.sent == []
+    assert store.get_inbound(msg.message_id).state == "pending"
 
 
 # --- recording raw events ---------------------------------------------------------------

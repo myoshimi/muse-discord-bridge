@@ -87,52 +87,34 @@ class Timing:
 
 
 class _SerialQueues:
-    """One worker task per key; each runs its key's jobs in order, then exits when idle.
-
-    A job may carry an ``ident`` (a message ID); :meth:`holds` tells whether it is queued
-    or running, so startup does not queue again what a live event already queued.
-    """
+    """One worker task per key; each runs its key's jobs in order, then exits when idle."""
 
     def __init__(self, stopping: asyncio.Event) -> None:
         self._stopping = stopping  # once set, workers finish their current job and exit
-        self._jobs: dict[Hashable, deque[tuple[Hashable, Callable[[], Awaitable[None]]]]] = {}
-        self._idents: set[Hashable] = set()
+        self._jobs: dict[Hashable, deque[Callable[[], Awaitable[None]]]] = {}
         self.tasks: set[asyncio.Task[None]] = set()
 
-    def holds(self, ident: Hashable) -> bool:
-        return ident in self._idents
-
-    def submit(
-        self, key: Hashable, job: Callable[[], Awaitable[None]], ident: Hashable = None
-    ) -> None:
+    def submit(self, key: Hashable, job: Callable[[], Awaitable[None]]) -> None:
         jobs = self._jobs.get(key)
         if jobs is None:
             jobs = self._jobs[key] = deque()
             task = asyncio.create_task(self._run(key, jobs))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
-        if ident is not None:
-            self._idents.add(ident)
-        jobs.append((ident, job))
+        jobs.append(job)
 
-    async def _run(
-        self, key: Hashable, jobs: deque[tuple[Hashable, Callable[[], Awaitable[None]]]]
-    ) -> None:
+    async def _run(self, key: Hashable, jobs: deque[Callable[[], Awaitable[None]]]) -> None:
         try:
             while jobs and not self._stopping.is_set():
-                ident, job = jobs.popleft()
+                job = jobs.popleft()
                 try:
                     await job()
                 except Exception:
                     log.exception("a bridge job failed", extra={"key": str(key)})
-                finally:
-                    self._idents.discard(ident)
         finally:
             # No await between the last check of ``jobs`` and this: a job submitted from
             # now on starts a new worker.
             del self._jobs[key]
-            for ident, _ in jobs:  # left behind when cancelled
-                self._idents.discard(ident)
 
 
 class Bridge:
@@ -158,13 +140,16 @@ class Bridge:
         self._record_events_path = record_events_path
         self._record_file: TextIO | None = None
         self._started = False
+        # Posts taken before start(): recorded as pending, sent once start() recovered the
+        # last run's rows (discord.py delivers messages before on_ready).
+        self._held: dict[int, ForumMessage] = {}
 
     async def start(self) -> None:
         """Pick up what the last run left (design 10). Runs once; later calls do nothing.
 
         Call it once Discord is ready: re-reading posts and posting replies need it.
         """
-        if self._started:
+        if self._started or self._stopping.is_set():
             return
         self._started = True
         recovered = self._store.recover_interrupted()
@@ -180,29 +165,25 @@ class Bridge:
             self._inbound.submit(
                 record.thread_id, partial(self._warn, record.thread_id, record.message_id)
             )
-        pending = [
-            r for r in self._store.pending_inbound() if not self._inbound.holds(r.message_id)
-        ]
+        # Oldest first, the last run's rows and the posts held since this run began alike.
+        pending = self._store.pending_inbound()
         for record in pending:
-            self._inbound.submit(
-                record.thread_id,
-                partial(self._deliver_again, record.thread_id, record.message_id),
-                record.message_id,
+            held = self._held.pop(record.message_id, None)
+            job = (
+                partial(self._deliver, held)
+                if held is not None
+                else partial(self._deliver_again, record.thread_id, record.message_id)
             )
+            self._inbound.submit(record.thread_id, job)
+        self._held.clear()
         subscribable = self._store.subscribable_threads()
         for mapping in subscribable:
             self._ensure_subscription(mapping)
-        outbound = [
-            r for r in self._store.pending_outbound() if not self._outbound.holds(r.muse_message_id)
-        ]
+        outbound = self._store.pending_outbound()
         for record in outbound:
             mapping = self._store.get_thread_by_session(record.session_id)
             assert mapping is not None  # the foreign key guarantees it
-            self._outbound.submit(
-                record.session_id,
-                partial(self._post, mapping.thread_id, record),
-                record.muse_message_id,
-            )
+            self._outbound.submit(record.session_id, partial(self._post, mapping.thread_id, record))
         log.info(
             "bridge started",
             extra={
@@ -245,7 +226,10 @@ class Bridge:
 
     def handle_message(self, msg: ForumMessage) -> bool:
         """Take a post from the bridged forum; False if it was seen before or the bridge is
-        stopping (a post that is not recorded is not relayed later either)."""
+        stopping (a post that is not recorded is not relayed later either).
+
+        Before :meth:`start` the post is only recorded; start sends it in turn.
+        """
         if self._stopping.is_set():
             return False
         mapping = self._store.ensure_thread(
@@ -259,7 +243,10 @@ class Bridge:
             self._store.set_thread_status(msg.thread_id, "active")
         if not self._store.accept_inbound(msg.message_id, msg.thread_id):
             return False
-        self._inbound.submit(msg.thread_id, partial(self._deliver, msg), msg.message_id)
+        if not self._started:
+            self._held[msg.message_id] = msg
+            return True
+        self._inbound.submit(msg.thread_id, partial(self._deliver, msg))
         return True
 
     async def _deliver_again(self, thread_id: int, message_id: int) -> None:
@@ -443,9 +430,7 @@ class Bridge:
         record = self._store.accept_outbound(reply.message_id, reply.session_id, reply.text)
         if record is None:
             return
-        self._outbound.submit(
-            reply.session_id, partial(self._post, thread_id, record), record.muse_message_id
-        )
+        self._outbound.submit(reply.session_id, partial(self._post, thread_id, record))
 
     async def _post(self, thread_id: int, record: OutboundRecord) -> None:
         """Post a reply, chunk by chunk, resuming after the chunks already recorded."""
