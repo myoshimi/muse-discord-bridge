@@ -126,6 +126,9 @@ class Timing:
     # A side chat that may not exist (its sends all ended "unknown") is given up after the
     # service refused to open it this many times, unless it opened once in this process.
     subscribe_give_up_after: int = 5
+    # ...and only once this long has passed since the first of those refusals: the service
+    # answers an upstream outage the same way, and one lasts longer than a few backoffs.
+    subscribe_give_up_min_s: float = 600.0
     post_max_attempts: int = 5
     shutdown_grace_s: float = 10.0
     # How often to look for subscriptions that went idle (see Bridge's subscription_idle).
@@ -573,6 +576,7 @@ class Bridge:
         loop = asyncio.get_running_loop()
         failures = 0
         refusals = 0  # since it last opened; outages do not count
+        first_refused_at: float | None = None
         while True:
             opened_at: float | None = None
             refused = False
@@ -605,7 +609,13 @@ class Bridge:
             if opened_at is None:
                 if refused:
                     refusals += 1
-                if refused and self._may_not_exist(thread_id, session_id, refusals):
+                    if first_refused_at is None:
+                        first_refused_at = loop.time()
+                if (
+                    refused
+                    and self._may_not_exist(thread_id, session_id, refusals)
+                    and loop.time() - first_refused_at >= self._timing.subscribe_give_up_min_s
+                ):
                     log.warning(
                         "giving up subscribing to a muse chat that may not exist",
                         extra={
@@ -618,6 +628,7 @@ class Bridge:
                     return  # the next send to it starts it again
             else:
                 refusals = 0
+                first_refused_at = None
                 self._ever_subscribed.add(session_id)
                 if loop.time() - opened_at >= self._timing.healthy_after_s:
                     failures = 0
@@ -642,7 +653,8 @@ class Bridge:
         outages: a send that ended ``unknown`` because the service went away may well have
         reached the Muse, and giving up then would miss its reply. Only a side chat whose
         sends all ended ``unknown`` may be missing; one the Muse acknowledged a send to, or
-        that opened once in this process, exists.
+        that opened once in this process, exists. The caller also waits out
+        ``subscribe_give_up_min_s`` from the first refusal.
         """
         return (
             refusals >= self._timing.subscribe_give_up_after
