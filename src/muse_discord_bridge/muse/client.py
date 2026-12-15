@@ -3,19 +3,20 @@
 One request per connection; a request is one JSON line. A failed send is
 classified as in the design doc's retry table (section 10):
 
-- :class:`MuseNotSent`: could not connect or write, the service says it was not
-  sent / not connected, or Muse answered 5xx (or 429): retry with backoff
+- :class:`MuseNotSent`: could not connect, could not write the request within
+  ``write_timeout_s``, the service says it was not sent / not connected, or Muse
+  answered 5xx (except 502 and 504) or 429: retry with backoff
 - :class:`MuseRejected`: Muse answered 4xx, or the request failed the service's
   checks: don't retry
 - :class:`MuseSendUnknown`: anything after the request was written that is not a
-  clear answer (timeout, EOF, unreadable or unknown reply): don't resend
+  clear answer (timeout, EOF, unreadable or unknown reply, or a gateway's 502 / 504,
+  behind which Muse may have taken the message): don't resend
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import json
 import logging
 import re
@@ -27,6 +28,8 @@ log = logging.getLogger(__name__)
 
 # A chat event can be up to 256 KiB; leave room for the record around it.
 STREAM_LIMIT = 1024 * 1024
+# How long a graceful close may wait for buffered bytes to go out before aborting.
+_CLOSE_TIMEOUT_S = 1.0
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
 
 # Error texts that say the service never passed the message on. "not connected"
@@ -99,14 +102,18 @@ class MuseClient:
         self,
         socket_path: Path | str,
         *,
-        ack_timeout_s: float = 30.0,
+        ack_timeout_s: float = 65.0,
         connect_timeout_s: float = 5.0,
         ready_timeout_s: float = 30.0,
+        write_timeout_s: float = 10.0,
     ) -> None:
+        # The service waits up to 60 s for Muse's answer to a send; wait a little longer
+        # so that a slow but successful send is not taken for an unknown one.
         self.socket_path = Path(socket_path)
         self.ack_timeout_s = ack_timeout_s
         self.connect_timeout_s = connect_timeout_s
         self.ready_timeout_s = ready_timeout_s
+        self.write_timeout_s = write_timeout_s
 
     def subscribe(self, session_id: str | None = None) -> Subscription:
         """Follow the side chat ``session_id`` (or the main chat); see :class:`Subscription`."""
@@ -123,12 +130,14 @@ class MuseClient:
             raise MuseError(f"could not connect to the musegadget service: {exc!r}") from exc
         try:
             writer.write(b'{"op": "muse_name"}\n')
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), self.write_timeout_s)
             reply = await self._read_reply(reader)
-        except (OSError, MuseSendUnknown) as exc:
-            raise MuseError(f"asking for the Muse's name failed: {exc}") from exc
-        finally:
-            await _close(writer)
+        except BaseException as exc:
+            _abort(writer)
+            if isinstance(exc, OSError | MuseSendUnknown):  # TimeoutError is an OSError
+                raise MuseError(f"asking for the Muse's name failed: {exc}") from exc
+            raise
+        await _close(writer)
         if reply.get("ok") is not True:
             raise MuseError(f"asking for the Muse's name failed: {reply.get('error')}")
         name = reply.get("muse_name")
@@ -147,6 +156,12 @@ class MuseClient:
 
         Raises :class:`MuseNotSent` (safe to retry), :class:`MuseRejected` (don't
         retry) or :class:`MuseSendUnknown` (may have been delivered; don't resend).
+
+        Cancelling a send (directly or through an outer timeout) drops the
+        connection at once, but once the request may have been written the
+        message may still reach Muse: treat a cancelled send as unknown, never
+        retry it. Use ``ack_timeout_s`` rather than an outer timeout, so the
+        outcome comes back classified.
         """
         if not isinstance(message, str) or not message.strip():
             raise MuseRejected("the message is blank")
@@ -182,12 +197,16 @@ class MuseClient:
         try:
             try:
                 writer.write(json.dumps(request).encode() + b"\n")
-                await writer.drain()
-            except OSError as exc:
+                await asyncio.wait_for(writer.drain(), self.write_timeout_s)
+            except OSError as exc:  # includes TimeoutError
+                # drain() did not return, so the end of the line (its newline) is still in
+                # our buffer; aborting drops it, and the service acts only on whole lines.
                 raise MuseNotSent(f"the request could not be written: {exc!r}") from exc
             reply = await self._read_reply(reader)
-        finally:
-            await _close(writer)
+        except BaseException:
+            _abort(writer)  # never wait on a stalled service, not even when cancelled
+            raise
+        await _close(writer)
         result = _classify(reply)
         log.info("sent to muse", extra={**fields, "muse_message_id": result.message_id})
         return result
@@ -333,9 +352,20 @@ class Subscription:
 
 
 async def _close(writer: asyncio.StreamWriter) -> None:
+    """Close gracefully, but abort if that takes longer than ``_CLOSE_TIMEOUT_S``."""
     writer.close()
-    with contextlib.suppress(OSError):
-        await writer.wait_closed()
+    try:
+        await asyncio.wait_for(writer.wait_closed(), _CLOSE_TIMEOUT_S)
+    except OSError:  # includes TimeoutError
+        _abort(writer)
+    except BaseException:
+        _abort(writer)
+        raise
+
+
+def _abort(writer: asyncio.StreamWriter) -> None:
+    """Drop the connection at once, discarding anything not yet written."""
+    writer.transport.abort()
 
 
 def _classify(reply: dict[str, Any]) -> SendAck:
@@ -347,6 +377,8 @@ def _classify(reply: dict[str, Any]) -> SendAck:
     error = reply.get("error")
     status = reply.get("status")
     if reply.get("ok") is False and isinstance(status, int) and not isinstance(status, bool):
+        if status in (502, 504):  # a gateway's answer: Muse behind it may have taken it
+            raise MuseSendUnknown(f"Muse answered HTTP {status}")
         if 500 <= status <= 599 or status == 429:  # 429: Muse asks us to come back later
             raise MuseNotSent(f"Muse answered HTTP {status}")
         if 400 <= status <= 499:

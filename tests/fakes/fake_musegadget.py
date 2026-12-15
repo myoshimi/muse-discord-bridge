@@ -27,6 +27,7 @@ script is empty, sends are auto-acked again)::
         Hangup(),                                 # read it, close without answering
     )
     fake.reset_next_connection()                  # close the next connection unread
+    fake.stall_next_connection()                  # accept it, never read it
 
 Subscriptions::
 
@@ -41,9 +42,16 @@ Subscriptions::
 ``muse_name`` answers ``fake.muse_name``; ``script_muse_name`` takes the same
 behaviours as ``script_send``.
 
-With ``require_existing_chat=True`` a side chat can be subscribed to only after
-a send to it was acked (or after its ID was put in ``fake.known_sessions``),
-as with the real service, which cannot subscribe to a chat that does not exist yet.
+As with the real service, a side chat can be subscribed to only after a send to
+it was acked (or after its ID was put in ``fake.known_sessions``): a chat that
+does not exist yet cannot be subscribed to. Pass ``require_existing_chat=False``
+to allow any side chat.
+
+Also as with the service, a subscriber that does not read is dropped: when a
+write to it does not finish within ``subscription_write_timeout_s`` (10 s), the
+fake queues an error record and closes the connection. Kernel socket buffers can
+hold megabytes; set ``socket_send_buffer`` (bytes) to make the fake's writes
+block sooner.
 """
 
 from __future__ import annotations
@@ -55,6 +63,7 @@ import contextlib
 import json
 import re
 import shutil
+import socket
 import tempfile
 from collections import defaultdict, deque
 from collections.abc import Sequence
@@ -154,9 +163,14 @@ class FakeSubscription:
     """The fake's end of one open subscription."""
 
     def __init__(
-        self, session_id: str | None, request: dict[str, Any], writer: asyncio.StreamWriter
+        self,
+        session_id: str | None,
+        request: dict[str, Any],
+        writer: asyncio.StreamWriter,
+        write_timeout_s: float = 10.0,
     ) -> None:
         self.session_id = session_id
+        self.write_timeout_s = write_timeout_s
         self.request = request
         self.delivered: list[dict[str, Any]] = []  # chat events written to the client
         self.ready = asyncio.Event()  # set once ready and the replay were written
@@ -190,7 +204,12 @@ class FakeSubscription:
         async with self._lock:
             try:
                 self._writer.write(_line(record))
-                await self._writer.drain()
+                await asyncio.wait_for(self._writer.drain(), self.write_timeout_s)
+            except TimeoutError:
+                # The service's words for it; the record waits behind the unread ones.
+                self._writer.write(_line(_error(_SUBSCRIPTION_FAILED)))
+                self._close()
+                return False
             except (ConnectionError, OSError):
                 self._close()
                 return False
@@ -222,7 +241,9 @@ class FakeMusegadget:
         path: Path | str | None = None,
         *,
         muse_name: str | None = "Muse",
-        require_existing_chat: bool = False,
+        require_existing_chat: bool = True,
+        subscription_write_timeout_s: float = 10.0,
+        socket_send_buffer: int | None = None,
     ) -> None:
         self._tmpdir: str | None = None
         if path is None:
@@ -232,6 +253,8 @@ class FakeMusegadget:
         self.path = Path(path)
         self.muse_name = muse_name
         self.require_existing_chat = require_existing_chat
+        self.subscription_write_timeout_s = subscription_write_timeout_s
+        self.socket_send_buffer = socket_send_buffer
         self.known_sessions: set[str] = set()
         self.requests: list[dict[str, Any]] = []
         self.sent: list[dict[str, Any]] = []
@@ -242,6 +265,7 @@ class FakeMusegadget:
             deque
         )
         self._resets = 0
+        self._stalls = 0
         self._subscriptions: list[FakeSubscription] = []
         self._changed = asyncio.Condition()
         self._handlers: set[asyncio.Task[None]] = set()
@@ -298,6 +322,10 @@ class FakeMusegadget:
         """Close the next ``count`` connections at once, without reading the request."""
         self._resets += count
 
+    def stall_next_connection(self, count: int = 1) -> None:
+        """Accept the next ``count`` connections but never read them (until the fake stops)."""
+        self._stalls += count
+
     # -- waiting and pushing
 
     async def wait_sent(self, count: int = 1, *, within_s: float = 2.0) -> list[dict[str, Any]]:
@@ -347,9 +375,18 @@ class FakeMusegadget:
         self._writers.add(writer)
         self.connections += 1
         try:
+            if self.socket_send_buffer is not None:
+                writer.get_extra_info("socket").setsockopt(
+                    socket.SOL_SOCKET, socket.SO_SNDBUF, self.socket_send_buffer
+                )
             if self._resets:
                 self._resets -= 1
                 return
+            if self._stalls:
+                self._stalls -= 1
+                # asyncio buffers incoming data on its own; stop that, too.
+                writer.transport.pause_reading()
+                await asyncio.Event().wait()
             await self._serve(reader, writer)
         except (ConnectionError, OSError, asyncio.CancelledError):
             pass
@@ -447,7 +484,7 @@ class FakeMusegadget:
         if script.never_ready:
             await _until_eof(reader)
             return
-        sub = FakeSubscription(session_id, request, writer)
+        sub = FakeSubscription(session_id, request, writer, self.subscription_write_timeout_s)
         self._subscriptions.append(sub)
         try:
             await sub._write({"type": "ready"})

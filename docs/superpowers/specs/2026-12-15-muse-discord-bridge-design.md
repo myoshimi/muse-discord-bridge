@@ -404,7 +404,7 @@ Docker はソケットとグループの受け渡しが増えるので MVP で�
 | `MUSEGADGET_SOCKET` | | `/run/musegadget/musegadget.sock` | `musegadget` サービスのソケット。SDK と同じ変数名 |
 | `BRIDGE_DB_PATH` | | `./data/bridge.sqlite3` | SQLite のファイル |
 | `BRIDGE_SEND_MAX_ATTEMPTS` | | `5` | Muse への送信の再試行の上限 |
-| `MUSE_ACK_TIMEOUT_S` | | `30` | 送信してから受理の確認を待つ時間 |
+| `MUSE_ACK_TIMEOUT_S` | | `65` | 送信してから受理の確認を待つ時間。サービス側が Muse の応答を待つ上限 (60 秒) より長くする |
 | `LOG_LEVEL` | | `INFO` | ログの水準 |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 設定すると、受けた生イベントをこのファイルに JSONL で追記する (13 章の調査用) |
 

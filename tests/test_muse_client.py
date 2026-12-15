@@ -35,7 +35,8 @@ from tests.fakes.fake_musegadget import (
 
 @pytest.fixture
 async def fake() -> AsyncIterator[FakeMusegadget]:
-    async with FakeMusegadget() as server:
+    # Most tests subscribe to chats they never sent to; the realistic default is tested below.
+    async with FakeMusegadget(require_existing_chat=False) as server:
         yield server
 
 
@@ -185,7 +186,7 @@ async def test_error_saying_it_was_not_sent_is_not_sent(fake, client, error):
         await client.send("hi", "chat-1")
 
 
-@pytest.mark.parametrize("status", [500, 502, 503, 599, 429])
+@pytest.mark.parametrize("status", [500, 503, 599, 429])
 async def test_server_error_or_rate_limit_status_is_not_sent(fake, client, status):
     fake.script_send(fail(status=status, response=None))
 
@@ -234,6 +235,9 @@ async def test_validation_error_is_rejected(fake, client, error):
         {"ok": False, "error": "RuntimeError: something new"},
         {"ok": False},
         {"ok": False, "status": 302},
+        # a gateway error: the request may have been processed behind it
+        {"ok": False, "status": 502},
+        {"ok": False, "status": 504},
         {"ok": False, "status": "500"},
         {"ok": False, "status": True},
         {"response": {"message_id": "m-1"}},
@@ -329,6 +333,57 @@ async def test_connection_lost_before_the_request_is_written_is_not_sent(fake, c
         await client.send("look", "chat-1")
 
     assert fake.sent == []
+
+
+def shrink_send_buffer(monkeypatch, size: int = 64 * 1024) -> None:
+    """Give the client's socket a small send buffer, so a stalled reader blocks its writes."""
+    real_open = asyncio.open_unix_connection
+
+    async def open_small(*args, **kwargs):
+        reader, writer = await real_open(*args, **kwargs)
+        writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, size)
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_unix_connection", open_small)
+
+
+BIG_IMAGE = ImagePayload("image/png", bytes(2 * 1024 * 1024))  # ~2.7 MiB as base64
+
+
+async def test_write_the_service_never_reads_times_out_as_not_sent(fake, monkeypatch):
+    shrink_send_buffer(monkeypatch)
+    fake.stall_next_connection()  # accepts, never reads
+    client = MuseClient(fake.path, write_timeout_s=0.05, ack_timeout_s=5)
+
+    with pytest.raises(MuseNotSent):
+        await asyncio.wait_for(client.send("look", "chat-1", image=BIG_IMAGE), 2)
+
+
+async def test_cancelling_a_stalled_send_returns_promptly(fake, monkeypatch):
+    shrink_send_buffer(monkeypatch)
+    fake.stall_next_connection()
+    client = MuseClient(fake.path, write_timeout_s=60, ack_timeout_s=60)
+    sending = asyncio.ensure_future(client.send("look", "chat-1", image=BIG_IMAGE))
+    await asyncio.sleep(0.05)
+
+    sending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(sending, 1)
+
+
+async def test_cancelling_while_waiting_for_the_ack_returns_promptly(fake):
+    fake.script_send(NoReply())
+    client = MuseClient(fake.path, ack_timeout_s=60)
+    sending = asyncio.ensure_future(client.send("hi", "chat-1"))
+    await fake.wait_sent()
+
+    sending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(sending, 1)
+
+
+async def test_default_ack_timeout_outlasts_the_services_own_request_timeout():
+    assert MuseClient("/nonexistent").ack_timeout_s > 60
 
 
 async def test_server_closing_unread_is_unknown(fake, client):
@@ -450,7 +505,7 @@ async def test_error_before_ready_fails_the_enter_with_its_reason(fake, client):
 
 
 async def test_unknown_side_chat_cannot_be_subscribed_until_sent_to():
-    async with FakeMusegadget(require_existing_chat=True) as fake:
+    async with FakeMusegadget() as fake:  # the default, as with the real service
         client = MuseClient(fake.path, ack_timeout_s=0.2)
         with pytest.raises(MuseSubscriptionError):
             async with client.subscribe("chat-new"):
@@ -627,3 +682,19 @@ async def test_muse_name_failure_raises_muse_error(fake, client, behaviour):
 async def test_muse_name_without_the_service_raises_muse_error(short_dir):
     with pytest.raises(MuseError):
         await MuseClient(short_dir / "absent.sock").muse_name()
+
+
+async def test_consumer_too_slow_for_the_service_gets_an_error(fake, client):
+    # The service gives up on a subscriber it cannot write to within 10 s.
+    fake.subscription_write_timeout_s = 0.05
+    fake.socket_send_buffer = 64 * 1024
+    padding = "x" * (200 * 1024)
+
+    async with client.subscribe("chat-1") as events:
+        await fake.wait_subscribed("chat-1")
+        delivered = [await fake.push_event("chat-1", event(n, pad=padding)) for n in range(30)]
+        assert delivered[-1] == 0  # the fake dropped the subscriber
+
+        with pytest.raises(MuseSubscriptionError, match="subscription failed"):
+            async for _ in events:
+                pass
