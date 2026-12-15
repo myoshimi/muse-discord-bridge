@@ -267,3 +267,20 @@ async def test_the_idle_limit_reaches_the_bridge(settings, monkeypatch, hours, i
     await app.run(replace(settings, subscription_idle_hours=hours), bot_factory=FakeBot)
 
     assert seen["subscription_idle"] == idle
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_the_edit_corrections_setting_reaches_the_bridge(settings, monkeypatch, enabled):
+    seen: dict[str, Any] = {}
+    real_bridge = app.Bridge
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs)
+        return real_bridge(*args, **kwargs)
+
+    monkeypatch.setattr(app, "Bridge", spy)
+    FakeBot.start_error = RuntimeError("stop right after the wiring")
+
+    await app.run(replace(settings, edit_corrections=enabled), bot_factory=FakeBot)
+
+    assert seen["edit_corrections"] is enabled

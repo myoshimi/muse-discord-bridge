@@ -54,6 +54,9 @@ class Settings:
     backfill_max_messages: int = 50
     backfill_max_age_hours: float = 24.0
     backfill_timeout_s: float = 90.0  # startup waits for it; cut short after this
+    # Edit the Discord messages of a reply Muse corrected later (#16). Off until the
+    # event behaviour is checked on a real device (design 13).
+    edit_corrections: bool = False
 
     def __repr__(self) -> str:
         # Keep the token out of reprs, tracebacks and debug logs.
@@ -70,7 +73,8 @@ class Settings:
             f"allow_everyone={self.allow_everyone}, "
             f"backfill_max_messages={self.backfill_max_messages}, "
             f"backfill_max_age_hours={self.backfill_max_age_hours}, "
-            f"backfill_timeout_s={self.backfill_timeout_s})"
+            f"backfill_timeout_s={self.backfill_timeout_s}, "
+            f"edit_corrections={self.edit_corrections})"
         )
 
 
@@ -138,12 +142,13 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     backfill_timeout_s = _positive_float(
         text("BRIDGE_BACKFILL_TIMEOUT_S"), "BRIDGE_BACKFILL_TIMEOUT_S", problems, default=90.0
     )
+    edit_corrections = _flag(text("BRIDGE_EDIT_CORRECTIONS"), "BRIDGE_EDIT_CORRECTIONS", problems)
 
     if problems:
         raise ConfigError(problems)
     assert token is not None and forum_channel_id is not None
     assert allowed_user_ids is not None and allowed_role_ids is not None
-    assert allow_everyone is not None
+    assert allow_everyone is not None and edit_corrections is not None
     return Settings(
         discord_bot_token=token,
         discord_forum_channel_id=forum_channel_id,
@@ -160,6 +165,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         backfill_max_messages=backfill_max_messages,
         backfill_max_age_hours=backfill_max_age_hours,
         backfill_timeout_s=backfill_timeout_s,
+        edit_corrections=edit_corrections,
     )
 
 

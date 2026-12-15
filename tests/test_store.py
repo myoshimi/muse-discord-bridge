@@ -1,3 +1,4 @@
+import hashlib
 import sqlite3
 import uuid
 from collections.abc import Iterator
@@ -7,6 +8,7 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 
 from muse_discord_bridge.store import (
+    _MIGRATIONS,
     MAX_ERROR_LENGTH,
     SCHEMA_VERSION,
     InboundRecord,
@@ -14,6 +16,7 @@ from muse_discord_bridge.store import (
     OutboundRecord,
     Store,
     StoreError,
+    text_sha256,
 )
 
 
@@ -63,7 +66,7 @@ def raw(db_path) -> Iterator[sqlite3.Connection]:
 def test_new_database_is_at_current_schema_version(store, db_path):
     store.close()
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 2
 
 
 def test_new_database_uses_wal(store, db_path):
@@ -109,6 +112,7 @@ def test_schema_has_the_tables_and_columns_of_the_design(store, db_path):
             "last_error",
             "created_at",
             "updated_at",
+            "text_sha256",
         ]
         indexes = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
@@ -129,7 +133,7 @@ def test_schema_checks_reject_unknown_states(store, db_path):
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 "INSERT INTO outbound_messages "
-                "VALUES ('m', 's', 'sent', 0, NULL, NULL, NULL, 'x', 'x')"
+                "VALUES ('m', 's', 'sent', 0, NULL, NULL, NULL, 'x', 'x', NULL)"
             )
 
 
@@ -172,6 +176,27 @@ def test_database_from_a_newer_version_is_refused(db_path, clock):
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
     with pytest.raises(StoreError, match="newer"):
         Store(db_path, now=clock)
+
+
+def test_a_version_1_database_is_raised_to_the_current_version_keeping_its_rows(db_path, clock):
+    with raw(db_path) as conn:
+        for statement in _MIGRATIONS[0]:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 1")
+        conn.execute("INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x')")
+        conn.execute(
+            "INSERT INTO outbound_messages VALUES "
+            "('m', 's', 'posted', 1, NULL, '[7, 8]', NULL, 'x', 'x')"
+        )
+    with Store(db_path, now=clock) as s:
+        record = s.get_outbound("m")
+    assert (record.state, record.discord_message_ids, record.text_sha256) == (
+        "posted",
+        [7, 8],
+        None,
+    )
+    with raw(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
 # --- thread_map --------------------------------------------------------------
@@ -478,6 +503,42 @@ def test_posted_keeps_the_discord_ids_and_drops_the_body(store, thread):
     assert (record.state, record.body, record.discord_message_ids) == ("posted", None, [big, 5])
 
 
+def test_text_sha256_is_the_hex_sha256_of_the_utf8_text():
+    assert text_sha256("本文") == hashlib.sha256("本文".encode()).hexdigest()
+
+
+def test_posted_keeps_a_hash_of_the_body_it_drops(store, thread):
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    assert store.get_outbound("muse-1").text_sha256 is None
+    store.mark_outbound_posted("muse-1", [1])
+    assert store.get_outbound("muse-1").text_sha256 == text_sha256("hello")
+
+
+def test_an_edit_of_a_posted_reply_replaces_its_chunks_and_hash(store, thread):
+    store.accept_outbound("muse-1", thread.session_id, "hello")
+    store.mark_outbound_posted("muse-1", [1, 2])
+    store.record_outbound_edit("muse-1", [1, 2, 3], text_sha256("hello, world"))
+    record = store.get_outbound("muse-1")
+    assert (record.state, record.body, record.discord_message_ids, record.text_sha256) == (
+        "posted",
+        None,
+        [1, 2, 3],
+        text_sha256("hello, world"),
+    )
+
+
+@pytest.mark.parametrize("finish", ["failed", None, "pending"])
+def test_only_a_posted_reply_can_be_edited(store, thread, finish):
+    if finish is not None:
+        store.accept_outbound("muse-1", thread.session_id, "hello")
+        if finish == "failed":
+            store.mark_outbound_failed("muse-1", "e")
+    before = store.get_outbound("muse-1")
+    with pytest.raises(InvalidTransitionError):
+        store.record_outbound_edit("muse-1", [1], text_sha256("x"))
+    assert store.get_outbound("muse-1") == before
+
+
 def test_retry_counts_attempts_and_stays_pending(store, thread):
     store.accept_outbound("muse-1", thread.session_id, "hello")
     assert store.mark_outbound_retry("muse-1", "503") == 1
@@ -722,3 +783,8 @@ def test_a_reply_posted_long_after_it_came_counts_from_the_post(store, clock):
     store.mark_outbound_posted("a-1")
 
     assert store.is_subscribable(1, idle_after=timedelta(hours=1)) is True
+
+
+def test_text_sha256_ignores_whitespace_only_differences():
+    assert text_sha256("a  b \n\n\n\nc") == text_sha256("a b\n\nc")
+    assert text_sha256("a b\n\nc") != text_sha256("a b\n\nd")

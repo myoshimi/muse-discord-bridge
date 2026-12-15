@@ -86,6 +86,7 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
             if settings.subscription_idle_hours > 0
             else None
         ),
+        edit_corrections=settings.edit_corrections,
     )
     # The cursors are read now, before Discord starts delivering posts (issue #13).
     backfill = Backfill(
