@@ -7,6 +7,7 @@ import contextlib
 import logging
 import os
 import signal
+import sqlite3
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -652,7 +653,7 @@ def _bound_to(settings: Settings, binding: Binding) -> None:
     "recorded",
     [
         Binding(forum_channel_id=200, instance_name=None),
-        Binding(forum_channel_id=100, instance_name="muse-b"),
+        Binding(forum_channel_id=200, instance_name="muse-b"),
     ],
 )
 async def test_a_database_of_another_bridge_exits_2_before_discord(settings, json_logs, recorded):
@@ -668,6 +669,29 @@ async def test_a_database_of_another_bridge_exits_2_before_discord(settings, jso
     assert record.recorded_instance_name == recorded.instance_name
     assert "BRIDGE_DB_PATH" in record.hint and "BRIDGE_REBIND_FORUM" in record.hint
     assert TOKEN not in json_logs.text
+    with Store(settings.db_path) as store:
+        assert store.binding() == recorded
+
+
+@pytest.mark.parametrize(
+    ("recorded_name", "current_name"), [("muse-b", None), (None, "muse-a"), ("muse-b", "muse-a")]
+)
+async def test_only_a_changed_instance_name_exits_2_with_its_own_hint(
+    settings, json_logs, recorded_name, current_name
+):
+    recorded = Binding(forum_channel_id=100, instance_name=recorded_name)
+    _bound_to(settings, recorded)
+
+    code = await app.run(replace(settings, instance_name=current_name), bot_factory=FakeBot)
+
+    assert code == 2
+    assert FakeBot.instances == []
+    [record] = [r for r in json_logs.records if r.levelno == logging.ERROR]
+    assert record.getMessage() == "the database belongs to another forum or instance"
+    assert record.recorded_instance_name == recorded_name
+    assert record.instance_name == current_name
+    assert record.hint.startswith("only the instance name differs")
+    assert "start once with BRIDGE_REBIND_FORUM=true" in record.hint
     with Store(settings.db_path) as store:
         assert store.binding() == recorded
 
@@ -719,3 +743,58 @@ async def test_a_binding_record_that_cannot_be_read_exits_1_before_discord(setti
 
     assert await app.run(settings, bot_factory=FakeBot) == 1
     assert FakeBot.instances == []
+
+
+# --- SQLite errors at startup are logged as one JSON line (#74) --------------
+
+
+def _database_errors(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    errors = [r for r in records if r.levelno == logging.ERROR]
+    assert all(r.exc_info is None for r in errors)  # no traceback in the log
+    return errors
+
+
+async def test_a_file_that_is_not_a_database_exits_1_with_a_json_line(settings, json_logs):
+    secret = "contents-that-must-never-be-logged"
+    settings.db_path.write_text(secret * 200)
+
+    assert await app.run(settings, bot_factory=FakeBot) == 1
+
+    assert FakeBot.instances == []
+    [record] = _database_errors(json_logs.records)
+    assert record.getMessage() == "could not open the database"
+    assert record.error_type == "DatabaseError"
+    assert secret not in json_logs.text
+
+
+async def test_a_locked_database_on_binding_exits_1_with_a_json_line(
+    settings, json_logs, monkeypatch
+):
+    def locked(*args: Any, **kwargs: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(Store, "bind", locked)
+
+    assert await app.run(settings, bot_factory=FakeBot) == 1
+
+    assert FakeBot.instances == []
+    [record] = _database_errors(json_logs.records)
+    assert record.getMessage() == "could not open the database"
+    assert record.error_type == "OperationalError"
+    assert "database is locked" in record.error
+
+
+async def test_a_failed_read_of_the_cursors_exits_1_with_a_json_line(
+    settings, json_logs, monkeypatch
+):
+    def failing(*args: Any, **kwargs: Any) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(Store, "backfill_cursors", failing)
+
+    assert await app.run(settings, bot_factory=FakeBot) == 1
+
+    assert FakeBot.instances == []  # Discord was never reached
+    [record] = _database_errors(json_logs.records)
+    assert record.getMessage() == "could not read the database"
+    assert record.error_type == "OperationalError"

@@ -4,7 +4,8 @@ Exit status: 0 after SIGTERM / SIGINT; 2 when Discord refuses the settings (the 
 or the Message Content Intent is not enabled, or, when replies go through a webhook, the
 forum channel cannot be seen or Manage Webhooks is missing), which restarting cannot fix;
 also 2, before Discord is reached, when the database belongs to another forum or instance
-name (#68); 1 for any other failure, including a bridge startup that failed.
+name (#68); 1 for any other failure, including a bridge startup that failed and a
+database that cannot be opened or read (#74).
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+import sqlite3
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
@@ -34,13 +36,18 @@ EXIT_OK = 0
 EXIT_FAILURE = 1
 EXIT_BAD_SETTINGS = 2
 
+# What opening or reading the database at startup can raise: the store's own errors, SQLite's
+# (``database is locked`` after the busy timeout, I/O errors, a file that is not a database),
+# and the file system's (the directory cannot be made).
+_DATABASE_ERRORS = (StoreError, sqlite3.Error, OSError)
+
 
 async def run(settings: Settings, *, bot_factory: Callable[..., Any] = BridgeBot) -> int:
     """Run the bridge. Returns the process exit status."""
     try:
         store = Store(settings.db_path)
-    except (StoreError, OSError) as exc:
-        log.error("could not open the database", extra={"error": repr(exc)})
+    except _DATABASE_ERRORS as exc:
+        _log_database_error("could not open the database", exc)
         return EXIT_FAILURE
     try:
         code = _bind_database(settings, store)
@@ -52,6 +59,15 @@ async def run(settings: Settings, *, bot_factory: Callable[..., Any] = BridgeBot
 
 
 async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]) -> int:
+    # The cursors are read now, before Discord starts delivering posts (issue #13). A thread
+    # an earlier run left unread keeps its old cursor (#48).
+    backfill_max_age = timedelta(hours=settings.backfill_max_age_hours)
+    try:
+        cursors = store.backfill_cursors(backfill_max_age)
+    except _DATABASE_ERRORS as exc:
+        _log_database_error("could not read the database", exc)
+        return EXIT_FAILURE
+
     muse = MuseClient(settings.musegadget_socket, ack_timeout_s=settings.muse_ack_timeout_s)
     bridge: Bridge | None = None
     webhook_port: WebhookPort | None = None
@@ -123,13 +139,10 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         relay_muse_user_messages=settings.relay_muse_user_messages,
         timing=Timing(reply_wait_on_stop_s=settings.stop_reply_wait_s),
     )
-    # The cursors are read now, before Discord starts delivering posts (issue #13). A thread
-    # an earlier run left unread keeps its old cursor (#48).
-    backfill_max_age = timedelta(hours=settings.backfill_max_age_hours)
     backfill = Backfill(
         bot,
         forum_channel_id=settings.discord_forum_channel_id,
-        cursors=store.backfill_cursors(backfill_max_age),
+        cursors=cursors,
         on_unread=store.record_backfill_unread,
         on_read=store.clear_backfill_unread,
         on_forum_message=lambda msg: bridge.handle_message(msg),
@@ -220,19 +233,30 @@ def _bind_database(settings: Settings, store: Store) -> int | None:
         first = store.binding() is None
         replaced = store.bind(current, rebind=settings.rebind_forum)
     except BindingMismatchError as exc:
+        if exc.recorded.forum_channel_id == current.forum_channel_id:
+            # Same forum: most likely BRIDGE_INSTANCE_NAME was added, changed or removed.
+            hint = (
+                "only the instance name differs (BRIDGE_INSTANCE_NAME); if the change is "
+                "intended, start once with BRIDGE_REBIND_FORUM=true; if another bridge uses "
+                "this database, give each bridge its own BRIDGE_DB_PATH"
+            )
+        else:
+            hint = (
+                "give each bridge its own BRIDGE_DB_PATH; if the change is intended, "
+                "start once with BRIDGE_REBIND_FORUM=true"
+            )
         log.error(
             "the database belongs to another forum or instance",
             extra={
                 "recorded_forum_channel_id": exc.recorded.forum_channel_id,
                 "recorded_instance_name": exc.recorded.instance_name,
                 **bound,
-                "hint": "give each bridge its own BRIDGE_DB_PATH; if the change is intended, "
-                "start once with BRIDGE_REBIND_FORUM=true",
+                "hint": hint,
             },
         )
         return EXIT_BAD_SETTINGS
-    except StoreError as exc:
-        log.error("could not open the database", extra={"error": repr(exc)})
+    except _DATABASE_ERRORS as exc:
+        _log_database_error("could not open the database", exc)
         return EXIT_FAILURE
     if replaced is not None:
         log.warning(
@@ -249,6 +273,14 @@ def _bind_database(settings: Settings, store: Store) -> int | None:
     if first:
         log.info("the database is now bound to this forum", extra=bound)
     return None
+
+
+def _log_database_error(message: str, exc: BaseException) -> None:
+    """One ERROR line, without a traceback, for a database that failed at startup (#74).
+
+    SQLite's messages name the condition (``database is locked``, ``disk I/O error``), never
+    what the file holds."""
+    log.error(message, extra={"error_type": type(exc).__name__, "error": repr(exc)})
 
 
 def _discord_outcome(task: asyncio.Task[Any]) -> int:
