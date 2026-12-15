@@ -10,8 +10,9 @@ import pytest
 
 from muse_discord_bridge.bridge import DiscordError
 from muse_discord_bridge.discord_io.images import (
+    MAX_CANDIDATES,
     MAX_IMAGE_BYTES,
-    choose_image,
+    image_candidates,
     image_type,
     load_image,
 )
@@ -70,7 +71,7 @@ class Reader:
         return found
 
 
-# --- choose_image ---------------------------------------------------------------------------
+# --- image_candidates ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -87,7 +88,7 @@ class Reader:
 def test_an_image_is_chosen_by_its_content_type(content_type, expected):
     picked = attachment(filename="noext", content_type=content_type)
 
-    assert choose_image([picked]) == (picked, expected)
+    assert image_candidates([picked]) == [(picked, expected)]
 
 
 @pytest.mark.parametrize(
@@ -104,10 +105,10 @@ def test_an_image_is_chosen_by_its_content_type(content_type, expected):
 def test_without_a_useful_content_type_the_extension_decides(filename, expected, content_type):
     picked = attachment(filename=filename, content_type=content_type)
 
-    assert choose_image([picked]) == (picked, expected)
+    assert image_candidates([picked]) == [(picked, expected)]
 
 
-def test_the_first_suitable_attachment_is_chosen():
+def test_the_suitable_attachments_are_candidates_in_order():
     pdf = attachment("doc.pdf", "application/pdf")
     svg = attachment("logo.svg", "image/svg+xml")
     big = attachment("big.png", "image/png", size=MAX_IMAGE_BYTES + 1)
@@ -115,15 +116,25 @@ def test_the_first_suitable_attachment_is_chosen():
     first = attachment("first.jpg", "image/jpeg", size=MAX_IMAGE_BYTES)
     second = attachment("second.png", "image/png")
 
-    assert choose_image([pdf, svg, big, empty, first, second]) == (first, "image/jpeg")
+    assert image_candidates([pdf, svg, big, empty, first, second]) == [
+        (first, "image/jpeg"),
+        (second, "image/png"),
+    ]
+
+
+def test_at_most_three_candidates_are_tried():
+    pngs = [attachment(f"{n}.png") for n in range(5)]
+
+    assert MAX_CANDIDATES == 3
+    assert [a for a, _ in image_candidates(pngs)] == pngs[:3]
 
 
 def test_a_declared_type_that_is_not_an_image_is_not_overridden_by_the_extension():
-    assert choose_image([attachment("clip.png", "video/mp4")]) is None
+    assert image_candidates([attachment("clip.png", "video/mp4")]) == []
 
 
 def test_no_attachments_means_no_image():
-    assert choose_image([]) is None
+    assert image_candidates([]) == []
 
 
 # --- image_type -----------------------------------------------------------------------------
@@ -204,13 +215,12 @@ async def test_a_download_that_hangs_is_given_up():
 @pytest.mark.parametrize(
     "data",
     [
-        JPEG,  # labelled PNG but a JPEG: the service could refuse the whole message
         b"not an image at all",
         b"",
         PNG + b"\x00" * MAX_IMAGE_BYTES,  # bigger than the attachment said
     ],
 )
-async def test_bytes_that_do_not_match_the_type_are_not_sent(caplog, data):
+async def test_bytes_that_are_not_an_image_muse_takes_are_not_sent(caplog, data):
     png = attachment()
     read = Reader({png.url: data})
 
@@ -221,6 +231,44 @@ async def test_bytes_that_do_not_match_the_type_are_not_sent(caplog, data):
     assert record.levelno == logging.WARNING
     assert record.mime_type == "image/png"
     assert record.image_bytes == len(data)
+
+
+async def test_an_image_mislabelled_as_another_supported_type_is_sent_as_what_it_is():
+    # Sent as labelled, the service could refuse the whole message.
+    labelled_png = attachment("photo.png", "image/png")
+    read = Reader({labelled_png.url: JPEG})
+
+    image = await load_image(forum_message(labelled_png), read)
+
+    assert image == ImagePayload(mime_type="image/jpeg", data=JPEG, filename="photo.png")
+
+
+async def test_when_a_candidate_fails_the_next_one_is_tried(caplog):
+    broken = attachment("broken.png", url="https://cdn.example.com/broken")
+    fake = attachment("fake.png", url="https://cdn.example.com/fake")
+    good = attachment("good.gif", "image/gif", url="https://cdn.example.com/good")
+    read = Reader(
+        {
+            broken.url: DiscordError("discord answered HTTP 404 (NotFound)", permanent=True),
+            fake.url: b"not an image",
+            good.url: GIF,
+        }
+    )
+
+    with caplog.at_level(logging.WARNING):
+        image = await load_image(forum_message(broken, fake, good), read)
+
+    assert image == ImagePayload(mime_type="image/gif", data=GIF, filename="good.gif")
+    assert read.read == [broken.url, fake.url, good.url]
+    assert len(caplog.records) == 2
+
+
+async def test_no_more_than_three_candidates_are_downloaded():
+    pngs = [attachment(f"{n}.png", url=f"https://cdn.example.com/{n}") for n in range(5)]
+    read = Reader({a.url: b"not an image" for a in pngs})
+
+    assert await load_image(forum_message(*pngs), read) is None
+    assert read.read == [a.url for a in pngs[:3]]
 
 
 async def test_cancelling_a_download_propagates():

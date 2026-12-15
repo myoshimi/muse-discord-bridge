@@ -1,8 +1,9 @@
 """The image sent to Muse with a post: chosen from its attachments, downloaded, checked.
 
 The musegadget service takes one JPEG, PNG, GIF or WebP of up to 2 MiB per message
-(design 3.2). The first attachment that fits is sent; every attachment stays listed in the
-text all the same. Anything that goes wrong here leaves the post text-only, with a warning.
+(design 3.2). The first attachment that fits and downloads as an image is sent (trying at
+most :data:`MAX_CANDIDATES`); every attachment stays listed in the text all the same.
+Anything that goes wrong here leaves the post text-only, with a warning.
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ log = logging.getLogger(__name__)
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 # Discord's CDN is quick; a stalled download must not hold the thread's queue for long.
 DOWNLOAD_TIMEOUT_S = 30.0
+# Attachments downloaded at most per post, so a post full of broken files stays quick.
+MAX_CANDIDATES = 3
 
 _TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
 _ALIASES = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg"}
@@ -34,17 +37,22 @@ _EXTENSIONS = {
 _UNTYPED = frozenset({"", "application/octet-stream"})
 
 
-def choose_image(attachments: Iterable[Attachment]) -> tuple[Attachment, str] | None:
-    """The first attachment Muse can take as an image, with its MIME type; None if none.
+def image_candidates(attachments: Iterable[Attachment]) -> list[tuple[Attachment, str]]:
+    """The first :data:`MAX_CANDIDATES` attachments Muse can take as images, in order,
+    each with its declared MIME type.
 
     The type comes from ``content_type``, or from the file name's extension when Discord
-    gave no useful type. Attachments over :data:`MAX_IMAGE_BYTES` are passed over.
+    gave no useful type. Empty attachments and those over :data:`MAX_IMAGE_BYTES` are
+    passed over.
     """
+    found: list[tuple[Attachment, str]] = []
     for attachment in attachments:
         mime_type = _declared_type(attachment)
         if mime_type is not None and 0 < attachment.size <= MAX_IMAGE_BYTES:
-            return attachment, mime_type
-    return None
+            found.append((attachment, mime_type))
+            if len(found) == MAX_CANDIDATES:
+                break
+    return found
 
 
 def _declared_type(attachment: Attachment) -> str | None:
@@ -74,31 +82,36 @@ async def load_image(
     *,
     timeout_s: float = DOWNLOAD_TIMEOUT_S,
 ) -> ImagePayload | None:
-    """Download the image to send with ``msg``; None if it has none or it cannot be sent.
+    """Download the image to send with ``msg``; None if it has none or none can be sent.
 
     ``read`` downloads an attachment's URL (``DiscordPort.read_attachment``). Discord's
-    attachment URLs expire, so call this right before sending. A failed or stalled
-    download, or bytes that are not the declared type, give None and a WARNING (without
-    the URL: it carries a signature that grants access to the file).
+    attachment URLs expire, so call this right before sending. Each candidate is tried in
+    turn: a failed or stalled download, or bytes that are not an image Muse takes, give a
+    WARNING (without the URL: it carries a signature that grants access to the file) and
+    move on to the next. The type sent is the one the bytes' magic number says, so a file
+    labelled with the wrong one of the four types still goes.
     """
-    chosen = choose_image(msg.attachments)
-    if chosen is None:
-        return None
-    attachment, mime_type = chosen
-    fields = {"thread_id": msg.thread_id, "message_id": msg.message_id, "mime_type": mime_type}
-    try:
-        async with asyncio.timeout(timeout_s):
-            data = await read(attachment.url)
-    except Exception as exc:  # includes TimeoutError; cancellation goes through
-        log.warning(
-            "could not download the image; sending the post without it",
-            extra={**fields, "error": type(exc).__name__},
-        )
-        return None
-    if len(data) > MAX_IMAGE_BYTES or image_type(data) != mime_type:
-        log.warning(
-            "the image is not what it says it is; sending the post without it",
-            extra={**fields, "image_bytes": len(data), "detected": image_type(data)},
-        )
-        return None
-    return ImagePayload(mime_type=mime_type, data=data, filename=attachment.filename)
+    for attachment, declared in image_candidates(msg.attachments):
+        fields = {"thread_id": msg.thread_id, "message_id": msg.message_id, "mime_type": declared}
+        try:
+            async with asyncio.timeout(timeout_s):
+                data = await read(attachment.url)
+        except Exception as exc:  # includes TimeoutError; cancellation goes through
+            log.warning(
+                "could not download the image; not sending it",
+                extra={**fields, "error": type(exc).__name__},
+            )
+            continue
+        detected = image_type(data)
+        if len(data) > MAX_IMAGE_BYTES or detected is None:
+            log.warning(
+                "the image is not what it says it is; not sending it",
+                extra={**fields, "image_bytes": len(data), "detected": detected},
+            )
+            continue
+        if detected != declared:
+            log.info(
+                "the image is labelled with another type", extra={**fields, "detected": detected}
+            )
+        return ImagePayload(mime_type=detected, data=data, filename=attachment.filename)
+    return None
