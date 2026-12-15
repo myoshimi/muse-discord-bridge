@@ -844,3 +844,84 @@ async def test_resubscribe_backoff_grows_and_resets_after_a_healthy_period(fake,
         assert backoff.attempts == [1, 2, 1]
     finally:
         await bridge.stop()
+
+
+# --- side chats that may not exist (issue #18) --------------------------------------------
+
+GAVE_UP = "giving up subscribing to a muse chat that may not exist"
+
+
+def subscribe_count(fake: FakeMusegadget, session: str | None = None) -> int:
+    return sum(
+        1
+        for r in fake.requests
+        if r.get("op") == "subscribe_chat" and session in (None, r.get("session_id"))
+    )
+
+
+def logged(caplog: pytest.LogCaptureFixture, message: str) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage() == message]
+
+
+async def test_a_side_chat_that_never_opens_is_given_up_after_a_few_tries(
+    fake, store, port, bridge, caplog
+):
+    # The only send ended "unknown" and in fact never reached the Muse: the side chat does
+    # not exist, and subscribing to it fails every time.
+    caplog.set_level(logging.INFO)
+    fake.script_send(fail(status=502))  # a gateway's answer: it may or may not have gone
+    bridge.handle_message(forum_message())
+    await port.wait_reactions(1)
+    session = session_of(store)
+
+    await wait_until(lambda: logged(caplog, GAVE_UP))
+    await asyncio.sleep(0.03)
+
+    assert subscribe_count(fake, session) == 5
+    assert [(r.levelno, r.session_id) for r in logged(caplog, GAVE_UP)] == [
+        (logging.WARNING, session)
+    ]
+
+
+async def test_a_given_up_subscription_starts_again_on_the_next_send(
+    fake, store, port, bridge, caplog
+):
+    caplog.set_level(logging.INFO)
+    fake.script_send(fail(status=502))
+    bridge.handle_message(forum_message())
+    await wait_until(lambda: logged(caplog, GAVE_UP))
+    session = session_of(store)
+
+    bridge.handle_message(forum_message(content="2 通目"))  # acked: the side chat exists now
+
+    sub = await fake.wait_subscribed(session)
+    await sub.push(reply_event(session, "a-1", "やっと届いた返答"))
+    assert [p.content for p in await port.wait_posts(1)] == ["やっと届いた返答"]
+
+
+async def test_a_side_chat_known_to_exist_is_never_given_up(fake, store, port, bridge):
+    # A send the Muse acknowledged proves the side chat exists: failures to subscribe are the
+    # service's trouble (it restarts, it lost the Muse), so keep trying however long it takes.
+    sub, session = await subscribed(fake, store, bridge)
+    fake.script_subscribe(session, *[FakeSubscribeScript(fail="Muse chat subscription failed")] * 7)
+
+    await fake.end_subscriptions(session)
+    await sub.wait_closed()
+
+    await fake.wait_subscribed(session)
+    assert subscribe_count(fake, session) == 1 + 7 + 1
+
+
+async def test_a_side_chat_that_opened_once_is_never_given_up(fake, store, port, bridge):
+    fake.script_send(fail(status=502))
+    bridge.handle_message(forum_message())
+    await port.wait_reactions(1)
+    session = session_of(store)
+    fake.known_sessions.add(session)  # the unknown send did create it
+    sub = await fake.wait_subscribed(session)
+    fake.script_subscribe(session, *[FakeSubscribeScript(fail="Muse chat subscription failed")] * 7)
+
+    await fake.end_subscriptions(session)
+    await sub.wait_closed()
+
+    await fake.wait_subscribed(session)

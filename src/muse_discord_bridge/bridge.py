@@ -98,6 +98,9 @@ class Timing:
     resubscribe: Backoff = field(default_factory=lambda: Backoff(1.0, 60.0))
     post_retry: Backoff = field(default_factory=lambda: Backoff(1.0, 30.0))
     healthy_after_s: float = 60.0
+    # A side chat that may not exist (its sends all ended "unknown") is given up after this
+    # many failed opens in a row, unless it opened once in this process.
+    subscribe_give_up_after: int = 5
     post_max_attempts: int = 5
     shutdown_grace_s: float = 10.0
 
@@ -158,6 +161,7 @@ class Bridge:
         self._inbound = _SerialQueues(self._stopping)
         self._outbound = _SerialQueues(self._stopping)
         self._subscriptions: dict[str, asyncio.Task[None]] = {}
+        self._ever_subscribed: set[str] = set()  # sessions whose subscription opened once
         self._record_events_path = record_events_path
         self._record_file: TextIO | None = None
         self._started = False
@@ -418,6 +422,7 @@ class Bridge:
         """Keep one subscription to the side chat open, opening it again when it ends."""
         loop = asyncio.get_running_loop()
         failures = 0
+        unopened = 0  # failed opens in a row
         while True:
             opened_at: float | None = None
             try:
@@ -436,8 +441,24 @@ class Bridge:
                 reason = type(exc).__name__
             else:
                 reason = "closed"
-            if opened_at is not None and loop.time() - opened_at >= self._timing.healthy_after_s:
-                failures = 0
+            if opened_at is None:
+                unopened += 1
+                if self._may_not_exist(thread_id, session_id, unopened):
+                    log.warning(
+                        "giving up subscribing to a muse chat that may not exist",
+                        extra={
+                            "thread_id": thread_id,
+                            "session_id": session_id,
+                            "attempt": unopened,
+                            "reason": reason,
+                        },
+                    )
+                    return  # the next send to it starts it again
+            else:
+                unopened = 0
+                self._ever_subscribed.add(session_id)
+                if loop.time() - opened_at >= self._timing.healthy_after_s:
+                    failures = 0
             failures += 1
             delay = self._timing.resubscribe.delay(failures)
             log.info(
@@ -451,6 +472,20 @@ class Bridge:
             )
             if not await self._pause(delay):
                 return
+
+    def _may_not_exist(self, thread_id: int, session_id: str, unopened: int) -> bool:
+        """Whether to stop trying to open a subscription that keeps failing.
+
+        Only a side chat whose sends all ended ``unknown`` may be missing on the Muse side.
+        One the Muse acknowledged a send to, or that opened once in this process, exists:
+        its failures are the service's (restarting, not connected to the Muse), and giving
+        up would miss its replies.
+        """
+        return (
+            unopened >= self._timing.subscribe_give_up_after
+            and session_id not in self._ever_subscribed
+            and not self._store.has_sent_inbound(thread_id)
+        )
 
     def _record(self, session_id: str, event: dict[str, Any]) -> None:
         """Append the raw event to ``record_events_path`` (design 13), if set."""
