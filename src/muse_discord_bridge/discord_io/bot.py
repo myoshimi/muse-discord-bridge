@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 import aiohttp
 import discord
 
-from muse_discord_bridge.bridge import DiscordError
+from muse_discord_bridge.bridge import DiscordError, Refused
 from muse_discord_bridge.discord_io.access import AccessPolicy
 from muse_discord_bridge.discord_io.filters import skip_reason
 from muse_discord_bridge.discord_io.models import ForumMessage, to_forum_message
@@ -20,6 +20,8 @@ from muse_discord_bridge.discord_io.models import ForumMessage, to_forum_message
 log = logging.getLogger(__name__)
 
 _NETWORK_ERRORS = (aiohttp.ClientError, OSError)  # OSError includes TimeoutError
+
+AUTHOR_LEFT = "author_left"
 
 
 def _intents() -> discord.Intents:
@@ -94,6 +96,26 @@ class BridgeBot(discord.Client):
         )
         self._on_forum_message(forum_message)
 
+    async def refusal(self, message: discord.Message) -> str | None:
+        """Why a message read back through the REST API is not relayed, or None.
+
+        The same checks as :meth:`on_message`. REST gives the author as a plain ``User``
+        without roles, so the member is looked up first; one who left the server is refused.
+        Lookup errors other than 404 propagate.
+        """
+        reason = self._skip_reason(message)
+        if reason is not None:
+            return reason
+        guild = message.channel.guild
+        author_id = message.author.id
+        member = guild.get_member(author_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(author_id)
+            except discord.NotFound:
+                return AUTHOR_LEFT
+        return self._policy.denial_reason(member)
+
     def _skip_reason(self, message: discord.Message) -> str | None:
         return skip_reason(
             message,
@@ -127,12 +149,12 @@ class BridgeBot(discord.Client):
 
 
 class DiscordClientPort:
-    """The bridge's :class:`~muse_discord_bridge.bridge.DiscordPort` over a discord.Client."""
+    """The bridge's :class:`~muse_discord_bridge.bridge.DiscordPort` over a BridgeBot."""
 
-    def __init__(self, client: discord.Client) -> None:
+    def __init__(self, client: BridgeBot) -> None:
         self._client = client
 
-    async def fetch_message(self, thread_id: int, message_id: int) -> ForumMessage | None:
+    async def fetch_message(self, thread_id: int, message_id: int) -> ForumMessage | Refused | None:
         try:
             thread = await self._thread(thread_id)
             message = await thread.fetch_message(message_id)
@@ -140,6 +162,12 @@ class DiscordClientPort:
             return None
         except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
+        try:
+            reason = await self._client.refusal(message)
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+        if reason is not None:
+            return Refused(reason=reason, author_id=message.author.id)
         return to_forum_message(message)
 
     async def post(self, thread_id: int, content: str) -> int:

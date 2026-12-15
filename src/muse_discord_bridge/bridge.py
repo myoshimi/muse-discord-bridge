@@ -44,11 +44,23 @@ class DiscordError(Exception):
         self.permanent = permanent
 
 
+@dataclass(frozen=True)
+class Refused:
+    """A post read again from Discord that must not be relayed: it fails the checks a live
+    post goes through (``reason`` is a log token such as ``author_not_allowed``)."""
+
+    reason: str
+    author_id: int
+
+
 class DiscordPort(Protocol):
     """What the bridge needs from Discord."""
 
-    async def fetch_message(self, thread_id: int, message_id: int) -> ForumMessage | None:
+    async def fetch_message(self, thread_id: int, message_id: int) -> ForumMessage | Refused | None:
         """Read a message again; None when it (or its thread) no longer exists.
+
+        It must pass the same checks as a live post (filters and the author allowlist);
+        :class:`Refused` says it does not.
 
         Raises :class:`DiscordError` when Discord cannot be asked."""
 
@@ -252,16 +264,44 @@ class Bridge:
     async def _deliver_again(self, thread_id: int, message_id: int) -> None:
         """Send a post left pending by the last run; its text is read from Discord again."""
         fields = {"thread_id": thread_id, "message_id": message_id}
-        try:
-            msg = await self._discord.fetch_message(thread_id, message_id)
-        except DiscordError as exc:
-            self._store.mark_inbound_failed(message_id, f"reading it again failed: {exc}")
-            log.warning("could not read a pending post again", extra={**fields, "state": "failed"})
-            await self._warn(thread_id, message_id)
-            return
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                msg = await self._discord.fetch_message(thread_id, message_id)
+            except DiscordError as exc:
+                if not exc.permanent and attempt < self._send_max_attempts:
+                    delay = self._timing.send_retry.delay(attempt)
+                    log.info(
+                        "will read a pending post again",
+                        extra={**fields, "attempt": attempt, "delay_s": round(delay, 3)},
+                    )
+                    if not await self._pause(delay):
+                        return  # stopping: still pending
+                    continue
+                self._store.mark_inbound_failed(message_id, f"reading it again failed: {exc}")
+                log.warning(
+                    "could not read a pending post again",
+                    extra={**fields, "attempt": attempt, "state": "failed"},
+                )
+                await self._warn(thread_id, message_id)
+                return
+            break
         if msg is None:
             self._store.mark_inbound_failed(message_id, "deleted before it was sent")
             log.info("a pending post was deleted", extra={**fields, "state": "failed"})
+            return
+        if isinstance(msg, Refused):
+            self._store.mark_inbound_failed(message_id, f"not relayed: {msg.reason}")
+            log.info(
+                "not relaying a pending post",
+                extra={
+                    **fields,
+                    "author_id": msg.author_id,
+                    "reason": msg.reason,
+                    "state": "failed",
+                },
+            )
             return
         await self._deliver(msg)
 

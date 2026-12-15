@@ -9,7 +9,7 @@ from typing import Any
 import discord
 import pytest
 
-from muse_discord_bridge.bridge import DiscordError
+from muse_discord_bridge.bridge import DiscordError, Refused
 from muse_discord_bridge.discord_io.access import AccessPolicy
 from muse_discord_bridge.discord_io.bot import BridgeBot, DiscordClientPort
 from muse_discord_bridge.discord_io.models import ForumMessage
@@ -17,10 +17,12 @@ from tests.fakes.fake_discord import (
     BOT_USER_ID,
     FORUM_CHANNEL_ID,
     GUILD_ID,
+    ROLE_ID,
     THREAD_ID,
     USER_ID,
     FakeMember,
     FakeMessage,
+    FakeRole,
     FakeThread,
 )
 
@@ -207,15 +209,72 @@ async def test_posting_to_a_thread_that_is_gone_fails_for_good(bot, monkeypatch)
     assert caught.value.permanent is True
 
 
-async def test_fetch_message_reads_a_post_again(bot, monkeypatch):
+def thread_with_post(author: FakeMember, *members: FakeMember) -> tuple[FakeThread, FakeMessage]:
+    """A thread holding one post by ``author`` as REST gives it back: a plain User, no roles."""
     thread = FakeThread()
-    original = FakeMessage(channel=thread, content="もう一度")
+    thread.guild.members.update({m.id: m for m in members})
+    original = FakeMessage(channel=thread, author=author, content="もう一度")
     thread.messages[original.id] = original
+    return thread, original
+
+
+async def test_fetch_message_reads_a_post_again(bot, monkeypatch):
+    thread, original = thread_with_post(FakeMember(id=USER_ID), FakeMember(id=USER_ID, roles=[]))
     monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
 
     msg = await DiscordClientPort(bot).fetch_message(THREAD_ID, original.id)
 
-    assert msg is not None and (msg.message_id, msg.content) == (original.id, "もう一度")
+    assert isinstance(msg, ForumMessage)
+    assert (msg.message_id, msg.content) == (original.id, "もう一度")
+
+
+async def test_a_post_read_again_is_allowed_by_the_authors_roles(recorder, monkeypatch):
+    bot = BridgeBot(
+        forum_channel_id=FORUM_CHANNEL_ID,
+        policy=AccessPolicy(role_ids=frozenset({ROLE_ID})),
+        on_forum_message=recorder,
+        on_first_ready=recorder.start,
+    )
+    bot._connection.user = FakeMember(id=BOT_USER_ID, bot=True)
+    # REST returns the author without roles; the member is looked up to see them.
+    thread, original = thread_with_post(
+        FakeMember(id=USER_ID), FakeMember(id=USER_ID, roles=[FakeRole(ROLE_ID)])
+    )
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+    try:
+        msg = await DiscordClientPort(bot).fetch_message(THREAD_ID, original.id)
+    finally:
+        await bot.close()
+
+    assert isinstance(msg, ForumMessage)
+    assert thread.guild.fetched == [USER_ID]
+
+
+async def test_a_post_read_again_by_an_author_not_allowed_is_refused(bot, monkeypatch):
+    thread, original = thread_with_post(FakeMember(id=501), FakeMember(id=501, roles=[]))
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    msg = await DiscordClientPort(bot).fetch_message(THREAD_ID, original.id)
+
+    assert msg == Refused(reason="author_not_allowed", author_id=501)
+
+
+async def test_a_post_read_again_by_an_author_who_left_is_refused(bot, monkeypatch):
+    thread, original = thread_with_post(FakeMember(id=USER_ID))  # no longer a member
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    msg = await DiscordClientPort(bot).fetch_message(THREAD_ID, original.id)
+
+    assert msg == Refused(reason="author_left", author_id=USER_ID)
+
+
+async def test_a_bot_post_read_again_is_refused(bot, monkeypatch):
+    thread, original = thread_with_post(FakeMember(id=777, bot=True))
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    msg = await DiscordClientPort(bot).fetch_message(THREAD_ID, original.id)
+
+    assert msg == Refused(reason="bot_author", author_id=777)
 
 
 async def test_fetch_message_of_a_deleted_post_is_none(bot, monkeypatch):

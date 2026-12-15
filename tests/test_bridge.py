@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import logging
 import os
 import stat
 import time
@@ -16,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from muse_discord_bridge.bridge import Backoff, Bridge, DiscordError, Timing
+from muse_discord_bridge.bridge import Backoff, Bridge, DiscordError, Refused, Timing
 from muse_discord_bridge.discord_io.formatting import format_for_muse
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import MuseClient
@@ -481,6 +482,60 @@ async def test_startup_fails_a_pending_post_discord_cannot_give_back(fake, store
     await bridge.start()
     try:
         await wait_until(lambda: store.get_inbound(5999).state == "failed")
+        await port.wait_reactions(1)
+    finally:
+        await bridge.stop()
+
+
+async def test_startup_does_not_send_a_pending_post_whose_author_is_refused_now(
+    fake, store, port, caplog
+):
+    # Re-read posts pass the same checks as live ones (the allowlist, issue #29).
+    caplog.set_level(logging.INFO)
+    seed_thread(store)
+    store.accept_inbound(5999, THREAD_ID)
+    port.messages[5999] = Refused(reason="author_not_allowed", author_id=501)
+    bridge = make_bridge(fake, store, port)
+
+    await bridge.start()
+    try:
+        await wait_until(lambda: store.get_inbound(5999).state == "failed")
+        await asyncio.sleep(0.02)
+        assert fake.sent == []
+        assert port.reactions == []
+        refused = [r for r in caplog.records if getattr(r, "reason", None) == "author_not_allowed"]
+        assert [(r.levelno, r.author_id) for r in refused] == [(logging.INFO, 501)]
+    finally:
+        await bridge.stop()
+
+
+async def test_startup_retries_reading_a_pending_post_after_a_transient_error(fake, store, port):
+    seed_thread(store)
+    msg = forum_message()
+    store.accept_inbound(msg.message_id, THREAD_ID)
+    port.messages[msg.message_id] = msg
+    port.script_fetch(DiscordError("503", permanent=False))
+    bridge = make_bridge(fake, store, port)
+
+    await bridge.start()
+    try:
+        await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+        assert port.fetches == [msg.message_id, msg.message_id]
+        assert port.reactions == []
+    finally:
+        await bridge.stop()
+
+
+async def test_startup_gives_up_reading_a_pending_post_at_the_limit(fake, store, port):
+    seed_thread(store)
+    store.accept_inbound(5999, THREAD_ID)
+    port.script_fetch(*[DiscordError("503", permanent=False)] * 3)  # send_max_attempts
+    bridge = make_bridge(fake, store, port)
+
+    await bridge.start()
+    try:
+        await wait_until(lambda: store.get_inbound(5999).state == "failed")
+        assert len(port.fetches) == 3
         await port.wait_reactions(1)
     finally:
         await bridge.stop()

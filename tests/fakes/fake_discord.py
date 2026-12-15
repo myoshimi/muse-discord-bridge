@@ -33,7 +33,22 @@ _message_ids = itertools.count(5000)
 
 @dataclass
 class FakeGuild:
+    """Members are looked up in ``members``; fetch_member of anyone else is a 404."""
+
     id: int = GUILD_ID
+    members: dict[int, FakeMember] = field(default_factory=dict)
+    fetched: list[int] = field(default_factory=list)
+
+    def get_member(self, user_id: int, /) -> FakeMember | None:
+        return None
+
+    async def fetch_member(self, member_id: int, /) -> FakeMember:
+        self.fetched.append(member_id)
+        if member_id not in self.members:
+            raise discord.NotFound(
+                SimpleNamespace(status=404, reason="Not Found"), "Unknown Member"
+            )
+        return self.members[member_id]
 
 
 @dataclass
