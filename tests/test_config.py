@@ -350,3 +350,33 @@ def test_stop_reply_wait_over_five_minutes_is_reported():
 def test_repr_shows_the_stop_reply_wait():
     settings = load_settings({**REQUIRED, "BRIDGE_STOP_REPLY_WAIT_S": "5"})
     assert "stop_reply_wait_s=5.0" in repr(settings)
+
+
+def test_instance_name_is_unset_by_default():
+    assert load_settings(REQUIRED).instance_name is None
+
+
+@pytest.mark.parametrize("name", ["b", "muse-b", "home_2", "0", "a" * 32])
+def test_instance_name_is_read(name):
+    settings = load_settings({**REQUIRED, "BRIDGE_INSTANCE_NAME": name})
+    assert settings.instance_name == name
+    assert f"instance_name={name!r}" in repr(settings)
+
+
+@pytest.mark.parametrize("name", ["Muse", "muse b", "-b", "_b", "a" * 33, "b/c", "b.c"])
+def test_invalid_instance_name_is_reported(name):
+    # The name labels the logs and can name the systemd instance and the compose project,
+    # so it keeps to what all three take.
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_INSTANCE_NAME": name})
+    assert caught.value.problems == [
+        "BRIDGE_INSTANCE_NAME must be 1 to 32 lowercase letters, digits, '-' or '_', "
+        "starting with a letter or digit"
+    ]
+
+
+def test_instance_name_does_not_change_the_default_paths():
+    # Adding a name to a running setup must not move it to a new, empty database.
+    settings = load_settings({**REQUIRED, "BRIDGE_INSTANCE_NAME": "b"})
+    assert settings.db_path == DEFAULT_DB_PATH
+    assert settings.musegadget_socket == DEFAULT_MUSEGADGET_SOCKET

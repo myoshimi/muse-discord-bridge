@@ -583,6 +583,15 @@ sudo docker image prune -f   # 古いイメージ (タグの外れたもの) を
 データベースの版は一方向にしか上がりません。更新を取り消すときは、更新の前のバックアップも戻します
 (上の「更新」の節と同じ)。
 
+## 複数の Muse をつなぐ
+
+Muse ごとに、musegadget・Bot・フォーラム・データベースを 1 組ずつ用意し、ブリッジのプロセスを
+1 つずつ動かします。**同じフォーラムを 2 つのブリッジに見せてはいけません** (人の投稿が両方の Muse に
+送られます)。systemd ではテンプレートユニット `deploy/systemd/muse-discord-bridge@.service` を、
+Docker では `compose.yaml` をプロジェクト名を変えて使います。`BRIDGE_INSTANCE_NAME` を設定すると、
+ログの全行に `instance` が付きます。2 つ目の Muse では確かめていません。手順と未確認の点は
+`docs/research/2026-12-16-multi-muse.md` にあります。
+
 ## 開発
 
 [uv](https://docs.astral.sh/uv/) を使います。

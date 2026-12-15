@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,12 @@ SUBSCRIPTION_IDLE_LIMIT_HOURS = 8760.0  # 365 days; far more would overflow a ti
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 _TRUE = frozenset({"true", "1", "yes"})
 _FALSE = frozenset({"false", "0", "no"})
+# Kept to what a systemd instance, a compose project and a log field all take as is (#54).
+_INSTANCE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+BAD_INSTANCE_NAME = (
+    "BRIDGE_INSTANCE_NAME must be 1 to 32 lowercase letters, digits, '-' or '_', "
+    "starting with a letter or digit"
+)
 NO_ALLOWLIST = (
     "set BRIDGE_ALLOWED_USER_IDS or BRIDGE_ALLOWED_ROLE_IDS, or BRIDGE_ALLOW_EVERYONE=true"
 )
@@ -71,6 +78,8 @@ class Settings:
     # Post what a person types in the side chat from the Muse app to the thread (#17).
     # Off until the event behaviour is checked on a real device (design 13).
     relay_muse_user_messages: bool = False
+    # Tells side-by-side bridges apart in the logs (#54). None: one bridge, no label.
+    instance_name: str | None = None
 
     def __repr__(self) -> str:
         # Keep the token out of reprs, tracebacks and debug logs.
@@ -91,7 +100,8 @@ class Settings:
             f"backfill_max_age_hours={self.backfill_max_age_hours}, "
             f"backfill_timeout_s={self.backfill_timeout_s}, "
             f"edit_corrections={self.edit_corrections}, "
-            f"relay_muse_user_messages={self.relay_muse_user_messages})"
+            f"relay_muse_user_messages={self.relay_muse_user_messages}, "
+            f"instance_name={self.instance_name!r})"
         )
 
 
@@ -177,6 +187,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     relay_muse_user_messages = _flag(
         text("BRIDGE_RELAY_MUSE_USER_MESSAGES"), "BRIDGE_RELAY_MUSE_USER_MESSAGES", problems
     )
+    instance_name = text("BRIDGE_INSTANCE_NAME")
+    if instance_name is not None and not _INSTANCE_NAME.fullmatch(instance_name):
+        problems.append(BAD_INSTANCE_NAME)
 
     if problems:
         raise ConfigError(problems)
@@ -205,6 +218,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         backfill_timeout_s=backfill_timeout_s,
         edit_corrections=edit_corrections,
         relay_muse_user_messages=relay_muse_user_messages,
+        instance_name=instance_name,
     )
 
 

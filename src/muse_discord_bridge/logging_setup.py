@@ -26,6 +26,12 @@ _RESERVED = frozenset(vars(logging.LogRecord("", 0, "", 0, "", None, None))) | {
 
 
 class JsonFormatter(logging.Formatter):
+    """``instance``, when given, goes into every record as the field ``instance``."""
+
+    def __init__(self, instance: str | None = None) -> None:
+        super().__init__()
+        self._instance = instance
+
     def format(self, record: logging.LogRecord) -> str:
         entry: dict[str, Any] = {
             "ts": datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds"),
@@ -33,6 +39,8 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "msg": record.getMessage(),
         }
+        if self._instance is not None:
+            entry["instance"] = self._instance
         for key, value in vars(record).items():
             if key not in _RESERVED and key not in entry:
                 entry[key] = value
@@ -41,10 +49,16 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(entry, ensure_ascii=False, default=str)
 
 
-def setup_logging(level: str = "INFO", stream: TextIO | None = None) -> None:
-    """Send every logger's records to ``stream`` (stdout by default) as JSON lines."""
+def setup_logging(
+    level: str = "INFO", stream: TextIO | None = None, *, instance: str | None = None
+) -> None:
+    """Send every logger's records to ``stream`` (stdout by default) as JSON lines.
+
+    ``instance`` (``BRIDGE_INSTANCE_NAME``) labels every line, so that the lines of bridges
+    running side by side can be told apart (#54).
+    """
     handler = logging.StreamHandler(stream or sys.stdout)
-    handler.setFormatter(JsonFormatter())
+    handler.setFormatter(JsonFormatter(instance))
     root = logging.getLogger()
     for existing in list(root.handlers):
         root.removeHandler(existing)
