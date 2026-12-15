@@ -15,8 +15,8 @@ Discord's webhook API takes no ``nonce``, so Discord cannot drop a retried post.
 when a post with a given nonce ended in an error, the next post with that nonce first reads
 the thread's recent messages and returns the one this webhook already posted with the same
 text, if any. That covers a retry by the bridge in this run. Not covered: a post retried
-after a restart, and discord.py's own retries inside one ``send`` (on 5xx and on a reset
-connection), either of which can post a reply twice.
+after a restart, and discord.py's own retries inside one ``send`` (up to 5 tries on 5xx,
+and on a reset connection on macOS and Windows), either of which can post a reply twice.
 
 The webhook's token is a credential; nothing here logs the webhook object, its URL or the
 reply text.

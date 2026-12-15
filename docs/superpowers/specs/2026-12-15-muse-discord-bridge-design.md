@@ -381,11 +381,17 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
    `BRIDGE_POST_VIA_WEBHOOK=true` なら、Bot ではなくフォーラムの Webhook から、Muse の名前で投稿する
    (`discord_io/webhook_poster.py` の `WebhookPort`、#19)。Bot が作った `muse-bridge` という名前の
    Webhook を探し、無ければ作って使い回す (名前に `discord` を含む Webhook は Discord が拒む)。
+   名前の問い合わせは Webhook を探すのと同時に行い、Webhook を探すのを待たせない。
    `thread=` で対象のスレッドを、`wait=True` で投稿の ID を受け取る。名前は `muse_name` (3.2) で、
    最初の `on_ready` と、その後は 1 時間たった後の投稿で聞き直す。聞けない (5 秒で時間切れ) ときは
    前の名前を、まだ無ければ `Muse` を使う。Discord が拒む名前 (`discord`・`clyde` を含む、
    `everyone`・`here`、80 字を超える分) も `Muse` にする (超える分は切る)。
-   Webhook が消されていたら (Unknown Webhook) 作り直して再試行する
+   Webhook が消されていたら (Unknown Webhook) 作り直して再試行する。
+   `WebhookPort` が Bot に任せるのは、読み直し・リアクション・「入力中」・添付の読み込み
+   (`BOT_SAFE_METHODS`) だけにする。Bot は Webhook の投稿を編集・削除できないので、
+   `DiscordPort` に操作を足したら `WebhookPort` にも書くか、Bot に任せてよいと明示する
+   (足し忘れはテストが落とす)。
+   Webhook で投稿すると、Bot が出した「入力中」(#15) は返答では消えず、10 秒ほど残ることがある
 6. サイドチャットごとに投稿は直列に行う (購読 1 本につきワーカー 1 つ)。購読の読み取りは
    投稿を待たない。3 と 4 だけを行って投稿はワーカーのキューに渡すので、Discord が遅くても
    読み取りは止まらない (サービスは、10 秒読まない購読者を切る)
@@ -502,7 +508,14 @@ Discord への投稿は discord.py がレート制限 (429) を扱う。5xx と�
 `enforce_nonce` も付け、Discord は少し前に同じ nonce で作ったメッセージを作り直さずに返す。
 Discord が nonce を覚えているのは数分なので、再起動をまたいだ再開では二重になりうる。
 Webhook での投稿 (`BRIDGE_POST_VIA_WEBHOOK=true`) は nonce を受け付けないので、この守りが無い。
-実は届いていた投稿を再試行すると、時間を置かずに二重になる。
+代わりに `WebhookPort` は、投稿が例外で終わった nonce と最初の試行の時刻を覚えておく。
+同じ nonce を再試行するときは、先にスレッドの直近 15 件 (最初の試行の 2 秒前から) を読み、
+その Webhook が同じ本文で投稿していれば、送らずにその ID を返す。読めなければ、返答を落とすより
+よいので投稿する。次の 2 つは防げず、二重になりうる。
+
+- 再起動をまたいだ再試行 (覚えた nonce はプロセスと一緒に消える)
+- discord.py が 1 回の送信の中で行う再送。Webhook の実行は、5xx を受けると最大 5 回まで送り直す
+  (macOS・Windows では接続のリセットでも)。Discord が投稿を作ってから 5xx を返していれば、二重になる
 
 **構造化ログ**: 標準ライブラリの `logging` に JSON フォーマッタを付け、1 行 1 レコードで標準出力へ出す
 (systemd なら journald が拾う)。`thread_id`、`message_id`、`session_id`、`muse_message_id`、
@@ -560,6 +573,8 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
 フォーラムでの権限は「チャンネルを見る」「スレッドでメッセージを送信」「メッセージ履歴を読む」「リアクションの追加」。
 `BRIDGE_POST_VIA_WEBHOOK=true` のときは「ウェブフックの管理」(Manage Webhooks) も要る。
 無ければ、最初の `on_ready` で Webhook を探せず、ヒントをログに出して終了コード 2 で止まる。
+フォーラムが見えない・無い (`fetch_channel` の 403・404) ときも、`DISCORD_FORUM_CHANNEL_ID` を
+確かめるよう促す別のヒントを出して、終了コード 2 で止まる。
 
 ## 12. テスト方針
 

@@ -129,11 +129,16 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
 - 起動すると、Bot は自分が作った `muse-bridge` という Webhook をフォーラムで探し、無ければ作ります。
   消しても、次の返答のときに作り直します
 - 権限が無いと、ログに `replies cannot go through a webhook` と `Manage Webhooks` のヒントを出し、
-  終了コード 2 で止まります
+  終了コード 2 で止まります。フォーラムが見えないときは、同じログに `DISCORD_FORUM_CHANNEL_ID` を
+  確かめるヒントが出ます
 - Muse の名前は起動時に musegadget に聞き、その後は 1 時間ごとに聞き直します。
   Discord が使わせない名前 (`discord` や `clyde` を含むもの、`everyone`、`here`) のときも `Muse` になります
-- Webhook の投稿は Discord の重複防止 (nonce) が効きません。投稿の応答が返らずに再試行したとき、
-  同じ返答が 2 回並ぶことがあります
+- Webhook の投稿には Discord の重複防止 (nonce) が効きません。同じ返答が 2 回並ぶことがあります。
+  再試行の前にスレッドの直近の投稿を読み、届いていたら送り直さないようにしていますが、
+  次の場合は防げません
+  - 投稿の途中で Bot を再起動したとき
+  - Discord が 5xx を返し、discord.py が内部で送り直したとき (投稿が実は作られていた場合)
+- Bot が出した「入力中…」は、Webhook の返答では消えず、10 秒ほど残ることがあります
 - Webhook の投稿は Muse へ転送しません (Bot の投稿と同じく、往復を防ぐため)
 
 ## 設定
@@ -389,7 +394,9 @@ Bot が起動してすぐ、ログに `discord refused the privileged intents` �
 - 終了コード 2 で止まり、ログに `discord login failed` と出る: Discord がトークンを受け付けませんでした。
   Developer Portal でトークンを発行し直し、`DISCORD_BOT_TOKEN` を直してから起動し直します
 - 終了コード 2 で止まり、ログに `replies cannot go through a webhook` と出る: `BRIDGE_POST_VIA_WEBHOOK=true` なのに、
-  Bot がフォーラムで Manage Webhooks を持っていません。権限を足すか、設定を `false` に戻します
+  Webhook を使えません。`hint` が `Manage Webhooks` なら、Bot がフォーラムでその権限を持っていません。
+  権限を足すか、設定を `false` に戻します。`hint` が `DISCORD_FORUM_CHANNEL_ID` なら、Bot がフォーラムを
+  見られないか、ID が違います
 - `203/EXEC`: `/opt/muse-discord-bridge/.venv` が無いか、その Python がサービスから見えない場所にあります。
   `readlink -f /opt/muse-discord-bridge/.venv/bin/python` が `/opt` か `/usr` の下を指しているか確かめます。
   違えば `.venv` を消してから (`sudo rm -r /opt/muse-discord-bridge/.venv`)、`UV_PYTHON_INSTALL_DIR` を付けて
