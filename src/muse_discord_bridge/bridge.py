@@ -6,13 +6,17 @@ It knows Discord only through :class:`DiscordPort`, so tests drive it with fakes
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import random as _random
 from collections import deque
 from collections.abc import Awaitable, Callable, Hashable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from functools import partial
-from typing import Protocol
+from pathlib import Path
+from typing import Any, Protocol, TextIO
 
 from muse_discord_bridge.discord_io.formatting import format_for_muse, split_for_discord
 from muse_discord_bridge.discord_io.models import ForumMessage
@@ -89,7 +93,8 @@ class _SerialQueues:
     or running, so startup does not queue again what a live event already queued.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, stopping: asyncio.Event) -> None:
+        self._stopping = stopping  # once set, workers finish their current job and exit
         self._jobs: dict[Hashable, deque[tuple[Hashable, Callable[[], Awaitable[None]]]]] = {}
         self._idents: set[Hashable] = set()
         self.tasks: set[asyncio.Task[None]] = set()
@@ -114,7 +119,7 @@ class _SerialQueues:
         self, key: Hashable, jobs: deque[tuple[Hashable, Callable[[], Awaitable[None]]]]
     ) -> None:
         try:
-            while jobs:
+            while jobs and not self._stopping.is_set():
                 ident, job = jobs.popleft()
                 try:
                     await job()
@@ -138,6 +143,7 @@ class Bridge:
         discord: DiscordPort,
         *,
         send_max_attempts: int = 5,
+        record_events_path: Path | None = None,
         timing: Timing | None = None,
     ) -> None:
         self._store = store
@@ -145,10 +151,12 @@ class Bridge:
         self._discord = discord
         self._send_max_attempts = send_max_attempts
         self._timing = timing or Timing()
-        self._inbound = _SerialQueues()
-        self._outbound = _SerialQueues()
-        self._subscriptions: dict[str, asyncio.Task[None]] = {}
         self._stopping = asyncio.Event()
+        self._inbound = _SerialQueues(self._stopping)
+        self._outbound = _SerialQueues(self._stopping)
+        self._subscriptions: dict[str, asyncio.Task[None]] = {}
+        self._record_events_path = record_events_path
+        self._record_file: TextIO | None = None
         self._started = False
 
     async def start(self) -> None:
@@ -206,17 +214,40 @@ class Bridge:
         )
 
     async def stop(self) -> None:
-        for task in self._subscriptions.values():
+        """Stop taking posts, close the subscriptions, and let sends and posts in flight
+        finish within ``shutdown_grace_s`` before cancelling them.
+
+        Queued work stays ``pending`` in the store and is picked up by the next start. A send
+        cancelled mid-flight stays ``sending``; the next start turns it into ``unknown``.
+        """
+        self._stopping.set()
+        subscriptions = list(self._subscriptions.values())
+        for task in subscriptions:
             task.cancel()
-        tasks = [*self._subscriptions.values(), *self._inbound.tasks, *self._outbound.tasks]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*subscriptions, return_exceptions=True)
+        workers = [*self._inbound.tasks, *self._outbound.tasks]
+        if workers:
+            _, unfinished = await asyncio.wait(workers, timeout=self._timing.shutdown_grace_s)
+            if unfinished:
+                log.warning(
+                    "cancelling sends and posts still running at shutdown",
+                    extra={"tasks": len(unfinished)},
+                )
+                for task in unfinished:
+                    task.cancel()
+                await asyncio.gather(*unfinished, return_exceptions=True)
+        if self._record_file is not None:
+            self._record_file.close()
+            self._record_file = None
+        log.info("bridge stopped")
 
     # --- Discord -> Muse ------------------------------------------------------------------
 
     def handle_message(self, msg: ForumMessage) -> bool:
-        """Take a post from the bridged forum; False if it was seen before."""
+        """Take a post from the bridged forum; False if it was seen before or the bridge is
+        stopping (a post that is not recorded is not relayed later either)."""
+        if self._stopping.is_set():
+            return False
         mapping = self._store.ensure_thread(
             thread_id=msg.thread_id,
             forum_channel_id=msg.forum_channel_id,
@@ -338,6 +369,8 @@ class Bridge:
     # --- Muse -> Discord ------------------------------------------------------------------
 
     def _ensure_subscription(self, mapping: ThreadMapping) -> None:
+        if self._stopping.is_set():
+            return
         task = self._subscriptions.get(mapping.session_id)
         if task is not None and not task.done():
             return
@@ -357,6 +390,7 @@ class Bridge:
                     # Replies already relayed come again in a replay; the store drops them.
                     assembler = ReplyAssembler(session_id)
                     async for event in events:
+                        self._record(session_id, event)
                         for reply in assembler.feed(event):
                             self._accept_reply(thread_id, reply)
             except MuseError as exc:
@@ -381,6 +415,29 @@ class Bridge:
             )
             if not await self._pause(delay):
                 return
+
+    def _record(self, session_id: str, event: dict[str, Any]) -> None:
+        """Append the raw event to ``record_events_path`` (design 13), if set."""
+        if self._record_events_path is None:
+            return
+        line = json.dumps(
+            {"ts": datetime.now(UTC).isoformat(), "session_id": session_id, "event": event},
+            ensure_ascii=False,
+        )
+        try:
+            if self._record_file is None:
+                path = self._record_events_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                # The events hold conversation text: readable by this account only.
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
+                self._record_file = os.fdopen(fd, "a", encoding="utf-8")
+            self._record_file.write(line + "\n")
+            self._record_file.flush()
+        except OSError as exc:
+            log.warning(
+                "recording muse events failed; stopped recording", extra={"error": repr(exc)}
+            )
+            self._record_events_path = None
 
     def _accept_reply(self, thread_id: int, reply: AssistantReply) -> None:
         record = self._store.accept_outbound(reply.message_id, reply.session_id, reply.text)

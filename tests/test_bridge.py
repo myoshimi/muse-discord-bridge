@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
+import os
+import stat
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -574,3 +579,89 @@ async def test_a_post_taken_live_before_startup_is_not_queued_twice(fake, store,
         assert port.fetches == []
     finally:
         await bridge.stop()
+
+
+# --- recording raw events ---------------------------------------------------------------
+
+
+async def test_raw_events_are_appended_to_the_record_file(fake, store, port, tmp_path):
+    path = tmp_path / "records" / "events.jsonl"
+    bridge = make_bridge(fake, store, port, record_events_path=path)
+    await bridge.start()
+    try:
+        sub, session = await subscribed(fake, store, bridge)
+        status = {"type": "event", "event": "agent.status", "payload": {"state": "thinking"}}
+        await sub.push(status)
+        await sub.push(reply_event(session, "a-1", "返答"))
+        await port.wait_posts(1)
+    finally:
+        await bridge.stop()
+
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [line["event"] for line in lines] == [status, sub.delivered[1]]
+    assert {line["session_id"] for line in lines} == {session}
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+# --- stopping -----------------------------------------------------------------------------
+
+
+async def test_stop_lets_a_send_in_flight_finish_and_leaves_the_queue_for_next_time(
+    fake, store, port, bridge
+):
+    fake.script_send(Reply(ack("m-1").body, delay=0.1))
+    first, second = forum_message(), forum_message()
+    bridge.handle_message(first)
+    bridge.handle_message(second)
+    await fake.wait_sent(1)
+
+    await bridge.stop()
+
+    assert store.get_inbound(first.message_id).state == "sent"
+    assert store.get_inbound(second.message_id).state == "pending"
+    assert len(fake.sent) == 1
+
+
+async def test_stop_gives_up_on_a_stuck_send_after_the_grace_period(fake, store, port):
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, shutdown_grace_s=0.1))
+    bridge._muse.ack_timeout_s = 30  # the send would wait far longer than the grace period
+    await bridge.start()
+    fake.script_send(NoReply())
+    msg = forum_message()
+    bridge.handle_message(msg)
+    await fake.wait_sent(1)
+
+    began = time.monotonic()
+    await bridge.stop()
+
+    assert time.monotonic() - began < 1.0
+    # It may have reached the Muse; the next start turns it into "unknown".
+    assert store.get_inbound(msg.message_id).state == "sending"
+
+
+async def test_stop_does_not_wait_out_a_retry_backoff(fake, store, port):
+    slow = replace(FAST, send_retry=Backoff(30.0, 30.0), shutdown_grace_s=5.0)
+    bridge = make_bridge(fake, store, port, timing=slow)
+    await bridge.start()
+    fake.script_send(fail("not connected to the Muse"))
+    msg = forum_message()
+    bridge.handle_message(msg)
+    await wait_until(lambda: store.get_inbound(msg.message_id).attempts == 1)
+    await wait_until(lambda: store.get_inbound(msg.message_id).state == "pending")
+
+    began = time.monotonic()
+    await bridge.stop()
+
+    assert time.monotonic() - began < 1.0
+    assert store.get_inbound(msg.message_id).state == "pending"
+
+
+async def test_stop_closes_the_subscriptions_and_takes_no_new_posts(fake, store, port, bridge):
+    sub, _ = await subscribed(fake, store, bridge)
+
+    await bridge.stop()
+
+    await sub.wait_closed()
+    msg = forum_message()
+    assert bridge.handle_message(msg) is False
+    assert store.get_inbound(msg.message_id) is None
