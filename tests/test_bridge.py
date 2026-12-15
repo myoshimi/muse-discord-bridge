@@ -2006,3 +2006,31 @@ def test_the_concrete_store_and_client_satisfy_the_ports():
             assert list(wanted) == list(actual), name
             for key, parameter in wanted.items():
                 assert parameter.kind == actual[key].kind, (name, key)
+                has_default = parameter.default is not inspect.Parameter.empty
+                assert has_default == (actual[key].default is not inspect.Parameter.empty), (
+                    name,
+                    key,
+                )
+            # CI has no type checker: a sync method turning async (or back) must fail here.
+            assert inspect.iscoroutinefunction(getattr(port, name)) == (
+                inspect.iscoroutinefunction(getattr(concrete, name))
+            ), name
+
+
+def test_the_bridge_calls_only_what_its_ports_declare():
+    # The tests hand Bridge a real Store and MuseClient, so a call to a method missing from
+    # the port would pass at runtime; read the source to catch it (#61).
+    import inspect
+    import re
+    import typing
+
+    from muse_discord_bridge import bridge as bridge_module
+    from muse_discord_bridge.bridge import MusePort, StorePort
+
+    source = inspect.getsource(bridge_module)
+    for attribute, port in (("_store", StorePort), ("_muse", MusePort)):
+        called = set(re.findall(rf"self\.{attribute}\.(\w+)", source))
+        assert called, attribute  # the pattern still matches how Bridge holds the port
+        assert called <= typing.get_protocol_members(port), sorted(
+            called - typing.get_protocol_members(port)
+        )
