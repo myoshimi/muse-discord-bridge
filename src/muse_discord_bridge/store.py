@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from muse_discord_bridge.muse.events import comparable_text
+
 # Each entry raises the schema by one version; entry ``i`` takes it from ``i`` to ``i + 1``.
 _MIGRATIONS: tuple[tuple[str, ...], ...] = (
     (
@@ -134,8 +136,10 @@ class OutboundRecord:
 
 
 def text_sha256(text: str) -> str:
-    """The hex SHA-256 of ``text`` in UTF-8: what a posted reply keeps of its text."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    """What a posted reply keeps of its text: the hex SHA-256 of its UTF-8
+    :func:`~muse_discord_bridge.muse.events.comparable_text`, so a difference in
+    whitespace alone is not taken as a correction."""
+    return hashlib.sha256(comparable_text(text).encode("utf-8")).hexdigest()
 
 
 def _utc_now() -> datetime:

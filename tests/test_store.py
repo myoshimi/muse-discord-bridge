@@ -765,3 +765,8 @@ def test_a_reply_posted_long_after_it_came_counts_from_the_post(store, clock):
     store.mark_outbound_posted("a-1")
 
     assert store.is_subscribable(1, idle_after=timedelta(hours=1)) is True
+
+
+def test_text_sha256_ignores_whitespace_only_differences():
+    assert text_sha256("a  b \n\n\n\nc") == text_sha256("a b\n\nc")
+    assert text_sha256("a b\n\nc") != text_sha256("a b\n\nd")

@@ -64,6 +64,21 @@ class AssistantCorrection:
     text: str
 
 
+_SPACE_RUNS = re.compile("[ \t]+")
+_BLANK_RUNS = re.compile("\n{3,}")
+
+
+def comparable_text(text: str) -> str:
+    """``text`` as compared to tell a real correction from a difference in whitespace.
+
+    Runs of spaces and tabs become one space, spaces at the start and end of each line
+    go, and runs of blank lines (and blank lines at either end) become one (none). Only for comparing: the
+    text relayed keeps its whitespace.
+    """
+    lines = (_SPACE_RUNS.sub(" ", line).strip(" ") for line in text.split("\n"))
+    return _BLANK_RUNS.sub("\n\n", "\n".join(lines)).strip("\n")
+
+
 def _payload(event: dict) -> dict:
     payload = event.get("payload")
     return payload if isinstance(payload, dict) else {}
@@ -193,7 +208,7 @@ class _Final:
 
 
 def _digest(text: str) -> bytes:
-    return hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
+    return hashlib.blake2b(comparable_text(text).encode("utf-8"), digest_size=16).digest()
 
 
 class ReplyAssembler:
@@ -223,8 +238,9 @@ class ReplyAssembler:
       and ends with a note saying so.
     * Each message id is returned at most once as an :class:`AssistantReply`. A later
       ``message.assistant`` row for it that is ready and whose final text (cleaned
-      and cut the same way) is non-empty and differs from the text last returned
-      gives an :class:`AssistantCorrection`. Other events for it are ignored.
+      and cut the same way) is non-empty and differs from the text last returned,
+      other than in whitespace (:func:`comparable_text`), gives an
+      :class:`AssistantCorrection`. Other events for it are ignored.
       Corrections are only seen within one subscription: a new assembler takes a
       replayed row for the first time and returns it as a reply.
     * ``seq`` repeats are replays and are dropped. Message rows (``message.user``,

@@ -17,6 +17,7 @@ from muse_discord_bridge.muse.events import (
     AssistantCorrection,
     AssistantReply,
     ReplyAssembler,
+    comparable_text,
     event_message_id,
     event_name,
     event_session_id,
@@ -701,6 +702,28 @@ def test_a_row_with_the_same_cleaned_text_is_not_a_correction(text):
     assembler = ReplyAssembler(SESSION)
     assert assembler.feed(final_row(display_text="first"))
     assert assembler.feed(final_row(display_text=text)) == []
+
+
+@pytest.mark.parametrize(
+    ("first", "again"),
+    [
+        ("a b", "a  b"),
+        ("a b", "a\tb"),
+        ("a\nb", "a  \nb"),
+        ("a\n\nb", "a\n\n\n\nb"),
+        ("a\n\nb", "a\n \n\t\nb"),
+    ],
+)
+def test_a_row_differing_only_in_whitespace_is_not_a_correction(first, again):
+    assembler = ReplyAssembler(SESSION)
+    assert assembler.feed(final_row(display_text=first))
+    assert assembler.feed(final_row(display_text=again)) == []
+
+
+def test_comparable_text_normalises_whitespace_only():
+    text = "  一行目   です \t\n\n\n\n二行目\t\tだ  \n"
+    assert comparable_text(text) == "一行目 です\n\n二行目 だ"
+    assert comparable_text("a\nb") != comparable_text("ab")
 
 
 def test_a_correction_back_to_an_earlier_text_is_a_correction_again():
