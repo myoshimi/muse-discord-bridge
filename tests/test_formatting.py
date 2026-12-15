@@ -243,3 +243,59 @@ def test_split_random_texts_stay_within_the_limit_and_keep_every_word():
 def test_split_rejects_a_non_positive_limit():
     with pytest.raises(ValueError):
         split_for_discord("text", limit=0)
+
+
+def test_split_inside_a_code_block_closes_and_reopens_it():
+    text = "```py\naaaa\nbbbb\ncccc\ndddd\n```"
+
+    assert split_for_discord(text, limit=20) == [
+        "```py\naaaa\nbbbb\n```",
+        "```py\ncccc\ndddd\n```",
+    ]
+
+
+def test_split_long_code_block_keeps_language_and_every_line():
+    code_lines = [f"print({i})  # 行 {i}" for i in range(300)]
+    text = "コードです。\n\n```python\n" + "\n".join(code_lines) + "\n```\n\n以上です。"
+
+    chunks = split_for_discord(text)
+
+    assert_valid_chunks(chunks, 2000)
+    assert len(chunks) > 2
+    assert chunks[0].startswith("コードです。")
+    for chunk in chunks[1:-1]:
+        assert chunk.startswith("```python\n")
+        assert chunk.endswith("\n```")
+    assert chunks[-1].endswith("```\n\n以上です。")
+    lines = [line for chunk in chunks for line in chunk.split("\n")]
+    assert [line for line in lines if line.startswith("print(")] == code_lines
+
+
+def test_split_does_not_end_a_chunk_with_an_empty_code_block():
+    text = "intro\n```\n" + "x" * 30 + "\n```"
+
+    assert split_for_discord(text, limit=20) == [
+        "intro",
+        "```\n" + "x" * 12 + "\n```",
+        "```\n" + "x" * 12 + "\n```",
+        "```\n" + "x" * 6 + "\n```",
+    ]
+
+
+def test_split_leaves_an_unclosed_block_that_fits_unchanged():
+    assert split_for_discord("```py\nprint(1)", limit=20) == ["```py\nprint(1)"]
+
+
+def test_split_random_texts_with_code_fences_stay_within_the_limit():
+    rng = random.Random(10)
+    pieces = ["word", "語", " ", "\n", "\n\n", "```", "```python", "x" * 25]
+    for _ in range(300):
+        text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 120)))
+        limit = rng.randint(1, 60)
+
+        chunks = split_for_discord(text, limit=limit)
+
+        if text.strip():
+            assert_valid_chunks(chunks, limit)
+        else:
+            assert chunks == []
