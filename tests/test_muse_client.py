@@ -728,3 +728,71 @@ async def test_consumer_too_slow_for_the_service_gets_an_error(fake, client):
         with pytest.raises(MuseSubscriptionError, match="subscription failed"):
             async for _ in events:
                 pass
+
+
+# --- subscribe: refused or not (issue #18) -------------------------------------------------
+# Only the service's own refusal of a side chat (its generic error before ready, which is what
+# it answers for a side chat that does not exist) is ``refused``. Any outage is not: the
+# bridge gives up on a side chat only for refusals.
+
+
+async def test_the_services_refusal_before_ready_is_refused(fake, client):
+    fake.script_subscribe("chat-1", SubscribeScript(fail="Muse chat subscription failed"))
+
+    with pytest.raises(MuseSubscriptionError) as caught:
+        async with client.subscribe("chat-1"):
+            pass
+
+    assert caught.value.refused is True
+
+
+async def test_another_error_before_ready_is_not_refused(fake, client):
+    fake.script_subscribe("chat-1", SubscribeScript(fail="not connected to the Muse"))
+
+    with pytest.raises(MuseSubscriptionError) as caught:
+        async with client.subscribe("chat-1"):
+            pass
+
+    assert caught.value.refused is False
+
+
+async def test_eof_before_ready_is_not_refused(fake, client):
+    fake.reset_next_connection()
+
+    with pytest.raises(MuseSubscriptionError) as caught:
+        async with client.subscribe("chat-1"):
+            pass
+
+    assert caught.value.refused is False
+
+
+async def test_no_ready_in_time_is_not_refused(fake):
+    fake.script_subscribe("chat-1", SubscribeScript(never_ready=True))
+    client = MuseClient(fake.path, ready_timeout_s=0.05)
+
+    with pytest.raises(MuseSubscriptionError) as caught:
+        async with client.subscribe("chat-1"):
+            pass
+
+    assert caught.value.refused is False
+
+
+async def test_a_missing_service_is_not_refused(short_dir):
+    client = MuseClient(short_dir / "absent.sock", connect_timeout_s=0.2)
+
+    with pytest.raises(MuseSubscriptionError) as caught:
+        async with client.subscribe("chat-1"):
+            pass
+
+    assert caught.value.refused is False
+
+
+async def test_the_generic_error_after_ready_is_not_refused(fake, client):
+    # The service also sends it when it drops a subscriber that does not read.
+    async with client.subscribe("chat-1") as events:
+        await fake.wait_subscribed("chat-1")
+        await fake.end_subscriptions("chat-1", error="Muse chat subscription failed")
+        with pytest.raises(MuseSubscriptionError) as caught:
+            await anext(events)
+
+    assert caught.value.refused is False
