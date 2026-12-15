@@ -178,14 +178,21 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         else:
             code = _discord_outcome(discord_task)
     finally:
+        # While the bridge waits for Muse replies (#64), a second SIGTERM / Ctrl-C ends the
+        # wait; the shutdown goes on as usual after it.
         for signum in signals:
-            loop.remove_signal_handler(signum)
+            loop.add_signal_handler(signum, bridge.cut_reply_wait_short)
         stop_task.cancel()
-        if profile_task is not None:
-            profile_task.cancel()
-            await asyncio.gather(profile_task, return_exceptions=True)
-        # Sends and posts in flight still need Discord; close it after the bridge.
-        await bridge.stop()
+        try:
+            if profile_task is not None:
+                profile_task.cancel()
+                await asyncio.gather(profile_task, return_exceptions=True)
+            # Sends and posts in flight still need Discord; close it after the bridge. With
+            # the client ended already, no reply could be posted: do not wait for any.
+            await bridge.stop(wait_for_replies=not discord_task.done())
+        finally:
+            for signum in signals:
+                loop.remove_signal_handler(signum)
         await bot.close()
         if not discord_task.done():
             discord_task.cancel()

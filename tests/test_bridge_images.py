@@ -16,13 +16,15 @@ from muse_discord_bridge.discord_io.formatting import format_for_muse
 from muse_discord_bridge.discord_io.images import MAX_IMAGE_BYTES
 from muse_discord_bridge.discord_io.models import Attachment
 from muse_discord_bridge.store import Store
-from tests.fakes.fake_musegadget import FakeMusegadget, fail
+from tests.fakes.fake_musegadget import FakeMusegadget, Reply, ack, fail
 from tests.fakes.fake_port import FakeDiscordPort
 from tests.test_bridge import (
     FAST,
     THREAD_ID,
+    WAIT_FOR_REPLIES,
     forum_message,
     make_bridge,
+    reply_event,
     seed_thread,
     session_of,
     wait_until,
@@ -248,3 +250,23 @@ async def test_a_download_that_ends_after_a_stop_began_sends_nothing(fake, store
     # A send started now could be cut off by the grace period and become "unknown".
     assert store.get_inbound(msg.message_id).state == "pending"
     assert fake.sent == []
+
+
+async def test_a_queued_image_is_not_downloaded_while_stop_waits_for_replies(fake, store, port):
+    port.attachments[PNG_URL] = PNG
+    bridge = make_bridge(fake, store, port, timing=WAIT_FOR_REPLIES)
+    await bridge.start()
+    fake.script_send(Reply(ack("m-1").body, delay=0.1))
+    bridge.handle_message(forum_message())
+    queued = replace(forum_message(), attachments=(png(),))
+    bridge.handle_message(queued)
+    await fake.wait_sent(1)
+
+    stopping = asyncio.create_task(bridge.stop())
+    sub = await fake.wait_subscribed(session_of(store))
+    await asyncio.sleep(0.05)
+    assert port.attachment_reads == []  # nothing is downloaded for a send that cannot start
+    await sub.push(reply_event(session_of(store), "a-1", "返答"))
+
+    await asyncio.wait_for(stopping, 1.0)
+    assert store.get_inbound(queued.message_id).state == "pending"

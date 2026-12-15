@@ -223,6 +223,9 @@ class Timing:
     # subscriptions (#64): the service never replays a reply written while none is open.
     # 0: do not wait.
     reply_wait_on_stop_s: float = 60.0
+    # ...and only for sends acknowledged this recently: Muse may never answer one, or its reply
+    # may have come before the acknowledgement, and later stops must not each wait for it.
+    reply_wait_window_s: float = 600.0
     # How often to look for subscriptions that went idle (see Bridge's subscription_idle).
     idle_check_s: float = 600.0
 
@@ -323,11 +326,13 @@ class Bridge:
         # Set first by stop(): no new posts, no new sends; replies are still taken and posted
         # while it waits for those still expected. _stopping follows once the wait is over.
         self._draining = False
-        # Side chats sent to in this process whose reply has not come yet (#64), and the sends
-        # running now (their reply is expected too once they go through).
-        self._awaiting: set[str] = set()
+        # Per side chat, when each send of this process still without its reply was
+        # acknowledged (loop time, oldest first; one reply ends the oldest) (#64), and the
+        # sends running now (their reply is expected too once they go through).
+        self._awaiting: dict[str, deque[float]] = {}
         self._sends_in_flight = 0
         self._awaiting_changed = asyncio.Event()
+        self._reply_wait_cut = False  # cut_reply_wait_short() was called
         self._stopping = asyncio.Event()
         self._inbound = _SerialQueues(self._stopping)
         # Stop's wait for replies also waits for the posting of those taken (#64).
@@ -412,21 +417,24 @@ class Bridge:
             },
         )
 
-    async def stop(self) -> None:
+    async def stop(self, *, wait_for_replies: bool = True) -> None:
         """Stop taking posts, wait for the replies still expected, close the subscriptions,
         and let sends and posts in flight finish within ``shutdown_grace_s`` before
         cancelling them.
 
         The service never replays a reply written while no subscription is open (#64), so
-        while some side chat sent to in this process has not replied yet (or a send is
-        running), the subscriptions stay open for up to ``reply_wait_on_stop_s``. Replies
-        taken meanwhile are posted; no new post is taken or sent.
+        while some send of this process acknowledged within ``reply_wait_window_s`` has no
+        reply yet (one reply for each send), or a send is running, the subscriptions stay open
+        for up to ``reply_wait_on_stop_s``. Replies taken meanwhile are posted; no new post is
+        taken, read again or sent. ``wait_for_replies=False`` (the Discord client has ended,
+        so nothing could be posted) and :meth:`cut_reply_wait_short` skip the wait.
 
         Queued work stays ``pending`` in the store and is picked up by the next start. A send
         cancelled mid-flight stays ``sending``; the next start turns it into ``unknown``.
         """
         self._draining = True
-        await self._wait_for_replies()
+        if wait_for_replies:
+            await self._wait_for_replies()
         self._stopping.set()
         subscriptions = [*self._subscriptions.values(), *self._closing]
         if self._idle_watch is not None:
@@ -455,36 +463,77 @@ class Bridge:
         """Wait until no reply is expected, no send runs and the replies taken are posted, for
         ``reply_wait_on_stop_s`` at most."""
         wait_s = self._timing.reply_wait_on_stop_s
-        if wait_s <= 0 or not (self._awaiting or self._sends_in_flight):
+        # Sends acknowledged longer ago are not waited for (nor those acknowledged during
+        # the wait, should it outlast the window: the cut-off is taken once).
+        for session_id in list(self._awaiting):
+            self._forget_old_acks(session_id)
+        if wait_s <= 0 or self._reply_wait_cut or not (self._awaiting or self._sends_in_flight):
             return
         log.info(
             "waiting for muse replies before stopping",
             extra={
                 "sessions": len(self._awaiting),
+                "replies": sum(len(acks) for acks in self._awaiting.values()),
                 "sends": self._sends_in_flight,
                 "timeout_s": wait_s,
             },
         )
         try:
             async with asyncio.timeout(wait_s):
-                while self._awaiting or self._sends_in_flight or self._outbound.busy:
+                while not self._reply_wait_cut and (
+                    self._awaiting or self._sends_in_flight or self._outbound.busy
+                ):
                     # Nothing changes between the check and the clear: no await in between.
                     self._awaiting_changed.clear()
                     await self._awaiting_changed.wait()
         except TimeoutError:
+            pass
+        if self._reply_wait_cut or self._awaiting or self._sends_in_flight:
             # They are lost: the next start marks their posts with the warning reaction.
             log.warning(
                 "stopping without the muse replies still expected",
-                extra={"sessions": len(self._awaiting), "sends": self._sends_in_flight},
+                extra={
+                    "sessions": len(self._awaiting),
+                    "replies": sum(len(acks) for acks in self._awaiting.values()),
+                    "sends": self._sends_in_flight,
+                    "cut_short": self._reply_wait_cut,
+                },
             )
 
+    def cut_reply_wait_short(self) -> None:
+        """End stop's wait for replies now (a second SIGTERM / Ctrl-C), or skip it if not
+        begun yet."""
+        self._reply_wait_cut = True
+        self._awaiting_changed.set()
+
     def _expect_reply(self, session_id: str) -> None:
-        self._awaiting.add(session_id)
+        """A send to the side chat was acknowledged: one more reply is due."""
+        self._awaiting.setdefault(session_id, deque()).append(asyncio.get_running_loop().time())
+        self._forget_old_acks(session_id)
+        self._awaiting_changed.set()
+
+    def _forget_old_acks(self, session_id: str) -> None:
+        acks = self._awaiting.get(session_id)
+        if acks is None:
+            return
+        cutoff = asyncio.get_running_loop().time() - self._timing.reply_wait_window_s
+        while acks and acks[0] < cutoff:
+            acks.popleft()
+        if not acks:
+            del self._awaiting[session_id]
+
+    def _reply_came(self, session_id: str) -> None:
+        """A reply was finalised in the side chat: the oldest send still waiting has it."""
+        acks = self._awaiting.get(session_id)
+        if acks:
+            acks.popleft()
+            if not acks:
+                del self._awaiting[session_id]
         self._awaiting_changed.set()
 
     def _no_reply_expected(self, session_id: str) -> None:
-        """The side chat replied, or its reply can no longer be taken (no subscription)."""
-        self._awaiting.discard(session_id)
+        """No reply can be taken from the side chat any more (its subscription is gone)."""
+        self._awaiting.pop(session_id, None)
         self._awaiting_changed.set()
 
     # --- Discord -> Muse ------------------------------------------------------------------
@@ -516,6 +565,8 @@ class Bridge:
 
     async def _deliver_again(self, thread_id: int, message_id: int) -> None:
         """Send a post left pending by the last run; its text is read from Discord again."""
+        if self._draining:
+            return  # stopping: still pending, read again after the restart
         fields = {"thread_id": thread_id, "message_id": message_id}
         attempt = 0
         while True:
@@ -562,6 +613,8 @@ class Bridge:
         """Send one post to its side chat, following the retry table of design 10."""
         mapping = self._store.get_thread(msg.thread_id)
         assert mapping is not None
+        if self._draining:
+            return  # stopping: still pending; nothing is downloaded for a send that cannot start
         text = format_for_muse(msg)
         # Downloaded now, as attachment URLs expire; before "sending", so that a download
         # cut short by a stop leaves the row pending. A failed download sends text only.
@@ -809,7 +862,7 @@ class Bridge:
                             if isinstance(reply, AssistantReply):
                                 # A new reply ends the turn; a correction of an old one does not.
                                 self._typing.replied(session_id)
-                                self._no_reply_expected(session_id)
+                                self._reply_came(session_id)
                             self._accept_reply(thread_id, reply)
             except MuseError as exc:
                 reason = str(exc)

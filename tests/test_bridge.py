@@ -1153,6 +1153,104 @@ async def test_a_send_acknowledged_after_its_thread_closed_is_not_waited_for(fak
     assert time.monotonic() - began < 1.0
 
 
+async def test_a_send_acknowledged_longer_ago_than_the_window_is_not_waited_for(fake, store, port):
+    # Muse may never answer, or its reply may have come before the acknowledgement: the
+    # stops later in the process must not each wait the full time for it.
+    timing = replace(FAST, reply_wait_on_stop_s=30.0, reply_wait_window_s=0.05)
+    bridge = make_bridge(fake, store, port, timing=timing)
+    await bridge.start()
+    await subscribed(fake, store, bridge)
+    await asyncio.sleep(0.1)
+
+    began = time.monotonic()
+    await bridge.stop()
+
+    assert time.monotonic() - began < 1.0
+
+
+async def test_two_sends_wait_for_two_replies(fake, store, port):
+    bridge = make_bridge(fake, store, port, timing=WAIT_FOR_REPLIES)
+    await bridge.start()
+    sub, session = await subscribed(fake, store, bridge)  # the first send went through
+    second = forum_message()
+    bridge.handle_message(second)
+    await wait_until(lambda: store.get_inbound(second.message_id).state == "sent")
+
+    stopping = asyncio.create_task(bridge.stop())
+    await sub.push(reply_event(session, "a-1", "一つ目"))
+    await port.wait_posts(1)
+    await asyncio.sleep(0.05)
+    assert not stopping.done()  # one reply for each send
+    await sub.push(reply_event(session, "a-2", "二つ目"))
+
+    await asyncio.wait_for(stopping, 1.0)
+    assert [p.content for p in port.posts] == ["一つ目", "二つ目"]
+
+
+@pytest.mark.parametrize("event", ["archived", "deleted"])
+async def test_closing_the_thread_during_the_wait_ends_it(fake, store, port, event):
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, reply_wait_on_stop_s=30.0))
+    await bridge.start()
+    await subscribed(fake, store, bridge)
+    stopping = asyncio.create_task(bridge.stop())
+    await asyncio.sleep(0.05)
+    assert not stopping.done()
+
+    if event == "archived":
+        bridge.handle_thread_update(THREAD_ID, closed=True)
+    else:
+        bridge.handle_thread_delete(THREAD_ID)
+
+    await asyncio.wait_for(stopping, 1.0)
+
+
+async def test_the_wait_can_be_cut_short(fake, store, port):
+    # A second SIGTERM / Ctrl-C does this (app.py).
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, reply_wait_on_stop_s=30.0))
+    await bridge.start()
+    await subscribed(fake, store, bridge)
+    stopping = asyncio.create_task(bridge.stop())
+    await asyncio.sleep(0.05)
+    assert not stopping.done()
+
+    bridge.cut_reply_wait_short()
+
+    await asyncio.wait_for(stopping, 1.0)
+
+
+async def test_stop_can_be_told_not_to_wait(fake, store, port):
+    # When the Discord client has ended, no reply could be posted anyway.
+    bridge = make_bridge(fake, store, port, timing=replace(FAST, reply_wait_on_stop_s=30.0))
+    await bridge.start()
+    await subscribed(fake, store, bridge)
+
+    began = time.monotonic()
+    await bridge.stop(wait_for_replies=False)
+
+    assert time.monotonic() - began < 1.0
+
+
+async def test_posts_left_from_the_last_run_are_not_read_again_while_waiting(fake, store, port):
+    seed_thread(store)
+    first, second = forum_message(content="一つ目"), forum_message(content="二つ目")
+    for msg in (first, second):
+        store.accept_inbound(msg.message_id, THREAD_ID)
+        port.messages[msg.message_id] = msg
+    fake.script_send(Reply(ack("m-1").body, delay=0.1))
+    bridge = make_bridge(fake, store, port, timing=WAIT_FOR_REPLIES)
+    await bridge.start()
+    await fake.wait_sent(1)
+
+    stopping = asyncio.create_task(bridge.stop())
+    sub = await fake.wait_subscribed(session_of(store))
+    await asyncio.sleep(0.05)
+    assert port.fetches == [first.message_id]  # the second is not read while draining
+    await sub.push(reply_event(session_of(store), "a-1", "返答"))
+
+    await asyncio.wait_for(stopping, 1.0)
+    assert store.get_inbound(second.message_id).state == "pending"
+
+
 def sent_before(store: Store, thread_id: int = THREAD_ID) -> ForumMessage:
     """Record a post of the thread as acknowledged by the Muse, as a last run would have."""
     msg = forum_message(thread_id)

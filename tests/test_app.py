@@ -345,6 +345,70 @@ async def test_with_webhooks_on_replies_are_posted_under_the_muse_name(webhook_s
     assert await asyncio.wait_for(running, 5) == 0
 
 
+async def test_sigterm_waits_for_the_reply_awaited_and_posts_it(webhook_settings, fake):
+    FakeBot.post_on_ready = forum_post()
+    running = asyncio.create_task(
+        app.run(replace(webhook_settings, stop_reply_wait_s=2.0), bot_factory=WebhookBot)
+    )
+    [sent] = await fake.wait_sent(1)
+    session_id = sent["session_id"]
+    await fake.wait_subscribed(session_id)
+
+    os.kill(os.getpid(), signal.SIGTERM)
+    await asyncio.sleep(0.1)
+    assert not running.done()
+    await fake.push_event(session_id, reply_event(session_id))
+
+    assert await asyncio.wait_for(running, 2) == 0
+    [(content, _)] = WebhookBot.forum.created[0].sent
+    assert content == "返答"
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+
+
+async def test_a_second_sigterm_cuts_the_wait_for_replies_short(webhook_settings, fake):
+    FakeBot.post_on_ready = forum_post()
+    running = asyncio.create_task(
+        app.run(replace(webhook_settings, stop_reply_wait_s=30.0), bot_factory=WebhookBot)
+    )
+    [sent] = await fake.wait_sent(1)
+    await fake.wait_subscribed(sent["session_id"])
+
+    os.kill(os.getpid(), signal.SIGTERM)
+    await asyncio.sleep(0.1)
+    assert not running.done()
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert await asyncio.wait_for(running, 2) == 0
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+
+
+class EndingBot(FakeBot):
+    """A FakeBot whose client fails on its own once told to (``end``)."""
+
+    end: asyncio.Event
+
+    async def start(self, token: str) -> None:
+        with contextlib.suppress(Exception):
+            await self.kwargs["on_first_ready"]()
+        self.kwargs["on_forum_message"](forum_post())
+        self.ready.set()
+        await EndingBot.end.wait()
+        raise RuntimeError("the gateway went away")
+
+
+async def test_no_wait_for_replies_once_the_discord_client_ended(settings, fake):
+    EndingBot.end = asyncio.Event()
+    running = asyncio.create_task(
+        app.run(replace(settings, stop_reply_wait_s=30.0), bot_factory=EndingBot)
+    )
+    [sent] = await fake.wait_sent(1)
+    await fake.wait_subscribed(sent["session_id"])
+
+    EndingBot.end.set()
+
+    assert await asyncio.wait_for(running, 2) == 1
+
+
 async def test_with_webhooks_off_no_webhook_is_touched(settings):
     WebhookBot.forum = FakeForum()
     running = asyncio.create_task(app.run(settings, bot_factory=WebhookBot))
