@@ -26,7 +26,7 @@ def main() -> int:
         setup_logging("INFO")
         log.error("invalid configuration", extra={"problems": exc.problems})
         return 2
-    setup_logging(settings.log_level)
+    setup_logging(settings.log_level, instance=settings.instance_name)
     log.info("starting", extra={"version": __version__})
     return asyncio.run(app.run(settings))
 
