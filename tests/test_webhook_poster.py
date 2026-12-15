@@ -17,6 +17,7 @@ import discord
 import pytest
 
 from muse_discord_bridge.bridge import DiscordError, DiscordPort
+from muse_discord_bridge.discord_io import webhook_poster
 from muse_discord_bridge.discord_io.access import AccessPolicy
 from muse_discord_bridge.discord_io.bot import BridgeBot
 from muse_discord_bridge.discord_io.models import ForumMessage
@@ -743,3 +744,90 @@ async def test_a_retry_does_not_mistake_a_reply_for_a_person_message_with_the_sa
     await port.post(THREAD_ID, BODY, nonce="n0", username="Muse アプリ")
 
     assert [kw["username"] for _, kw in hook.sent] == ["Mira", "Muse アプリ"]
+
+
+# --- #55: duplicate lookup and the bounded setup ------------------------------------------
+
+
+async def test_a_retry_does_not_mistake_an_earlier_identical_reply_for_the_lost_one(
+    bot, forum, inner, clock
+):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    await port.prepare()
+    hook = forum.created[0]
+    first = await port.post(THREAD_ID, BODY, nonce="n0")
+    hook.errors.append(http_error(discord.DiscordServerError, 503))
+    with pytest.raises(DiscordError):
+        await port.post(THREAD_ID, BODY, nonce="n1")  # the same text again; nothing posted
+
+    second = await port.post(THREAD_ID, BODY, nonce="n1")
+
+    assert len(hook.sent) == 2  # the second reply was posted, not dropped
+    assert second != first
+
+
+async def test_a_lost_answer_is_still_found_when_an_identical_reply_came_before(
+    bot, forum, inner, clock
+):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    await port.prepare()
+    hook = forum.created[0]
+    first = await port.post(THREAD_ID, BODY, nonce="n0")
+    hook.lost_answers = 1
+    with pytest.raises(DiscordError):
+        await port.post(THREAD_ID, BODY, nonce="n1")  # went through, answer lost
+
+    second = await port.post(THREAD_ID, BODY, nonce="n1")
+
+    assert len(hook.sent) == 2  # not posted a third time
+    assert second == hook.messages[1].id != first
+
+
+async def test_a_name_change_between_the_tries_does_not_break_the_match(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira", "Nova"), clock)
+    await port.prepare()
+    hook = forum.created[0]
+    hook.lost_answers = 1
+    with pytest.raises(DiscordError):
+        await port.post(THREAD_ID, BODY, nonce="n0")
+    clock.now += 3601  # the name is asked again and has changed
+
+    await port.post(THREAD_ID, BODY, nonce="n0")
+
+    assert len(hook.sent) == 1
+
+
+async def test_a_user_message_username_is_compared_on_a_retry(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    await port.prepare()
+    hook = forum.created[0]
+    hook.lost_answers = 1
+    with pytest.raises(DiscordError):
+        await port.post(THREAD_ID, BODY, nonce="n0", username="Muse アプリ")
+
+    await port.post(THREAD_ID, BODY, nonce="n0", username="Muse アプリ")
+    assert len(hook.sent) == 1  # found by text and name
+
+    hook.errors.append(http_error(discord.DiscordServerError, 503))
+    with pytest.raises(DiscordError):
+        await port.post(THREAD_ID, BODY, nonce="n1", username="別の名前")
+    await port.post(THREAD_ID, BODY, nonce="n1", username="別の名前")
+    assert len(hook.sent) == 2  # same text under another name is not the same post
+
+
+async def test_a_hanging_webhook_lookup_does_not_hold_up_prepare(
+    bot, forum, inner, clock, monkeypatch, caplog
+):
+    monkeypatch.setattr(webhook_poster, "WEBHOOK_TIMEOUT_S", 0.05)
+
+    async def hang() -> list:
+        await asyncio.sleep(10)
+        return []
+
+    monkeypatch.setattr(forum, "webhooks", hang)
+    port = make_port(bot, inner, Names("Mira"), clock)
+
+    async with asyncio.timeout(2):
+        await port.prepare()  # logs, does not raise
+
+    assert any("could not set up" in r.getMessage() for r in caplog.records)
