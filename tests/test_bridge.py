@@ -474,6 +474,31 @@ async def test_slow_discord_posting_does_not_stall_the_subscription(fake, store,
 
 # --- corrections (#16) --------------------------------------------------------------------
 
+
+@pytest.fixture
+async def editing(fake, store, port) -> AsyncIterator[Bridge]:
+    """A bridge with BRIDGE_EDIT_CORRECTIONS on."""
+    b = make_bridge(fake, store, port, edit_corrections=True)
+    await b.start()
+    yield b
+    await b.stop()
+
+
+async def test_corrections_are_not_edited_unless_turned_on(fake, store, port, bridge, caplog):
+    caplog.set_level(logging.DEBUG)
+    sub, session = await subscribed(fake, store, bridge)
+    await sub.push(reply_event(session, "a-1", "最初"))
+    await wait_until(lambda: outbound_state(store, "a-1") == "posted")
+
+    await sub.push(reply_event(session, "a-1", "直した"))
+    await sub.push(reply_event(session, "a-2", "次の返答"))
+
+    await wait_until(lambda: outbound_state(store, "a-2") == "posted")
+    assert port.edits == []
+    assert store.get_outbound("a-1").text_sha256 == text_sha256("最初")
+    assert any(r.getMessage() == "not editing a corrected reply" for r in caplog.records)
+
+
 A = "あ" * 1500
 I = "い" * 1500  # noqa: E741
 U = "う" * 1500
@@ -500,8 +525,8 @@ async def wait_text(store: Store, key: str, text: str) -> None:
     await wait_until(shows)
 
 
-async def test_a_corrected_reply_is_edited_in_place(fake, store, port, bridge):
-    sub, session = await subscribed(fake, store, bridge)
+async def test_a_corrected_reply_is_edited_in_place(fake, store, port, editing):
+    sub, session = await subscribed(fake, store, editing)
     [first] = await posted_reply(sub, store, port, session, "最初の返答")
 
     await sub.push(reply_event(session, "a-1", "直した返答"))
@@ -513,9 +538,9 @@ async def test_a_corrected_reply_is_edited_in_place(fake, store, port, bridge):
 
 
 async def test_a_longer_correction_posts_the_extra_chunks_with_nonces_of_their_own(
-    fake, store, port, bridge
+    fake, store, port, editing
 ):
-    sub, session = await subscribed(fake, store, bridge)
+    sub, session = await subscribed(fake, store, editing)
     [first] = await posted_reply(sub, store, port, session, "短い返答")
 
     await sub.push(reply_event(session, "a-1", "\n\n".join([A, I, U])))
@@ -530,8 +555,8 @@ async def test_a_longer_correction_posts_the_extra_chunks_with_nonces_of_their_o
     assert all(0 < len(n) <= 25 for n in extra_nonces)
 
 
-async def test_a_shorter_correction_deletes_the_surplus_chunks(fake, store, port, bridge):
-    sub, session = await subscribed(fake, store, bridge)
+async def test_a_shorter_correction_deletes_the_surplus_chunks(fake, store, port, editing):
+    sub, session = await subscribed(fake, store, editing)
     ids = await posted_reply(sub, store, port, session, "\n\n".join([A, I, U]))
 
     await sub.push(reply_event(session, "a-1", "短くした"))
@@ -542,8 +567,8 @@ async def test_a_shorter_correction_deletes_the_surplus_chunks(fake, store, port
     assert shown(port, store, "a-1") == ["短くした"]
 
 
-async def test_a_chunk_deleted_by_a_moderator_is_skipped(fake, store, port, bridge):
-    sub, session = await subscribed(fake, store, bridge)
+async def test_a_chunk_deleted_by_a_moderator_is_skipped(fake, store, port, editing):
+    sub, session = await subscribed(fake, store, editing)
     ids = await posted_reply(sub, store, port, session, "\n\n".join([A, I]))
     port.gone.add(ids[1])
 
@@ -556,9 +581,9 @@ async def test_a_chunk_deleted_by_a_moderator_is_skipped(fake, store, port, brid
 
 
 async def test_a_correction_already_shown_is_not_applied_again_after_a_replay(
-    fake, store, port, bridge
+    fake, store, port, editing
 ):
-    sub, session = await subscribed(fake, store, bridge)
+    sub, session = await subscribed(fake, store, editing)
     ids = {"session_id": session, "message_id": "a-1"}
     streamed = [
         {"type": "event", "event": "delta.message_start", "seq": 1, "payload": dict(ids)},
@@ -588,9 +613,9 @@ async def test_a_correction_already_shown_is_not_applied_again_after_a_replay(
 
 
 async def test_a_correction_of_a_reply_still_being_posted_applies_after_it(
-    fake, store, port, bridge
+    fake, store, port, editing
 ):
-    sub, session = await subscribed(fake, store, bridge)
+    sub, session = await subscribed(fake, store, editing)
     port.hold_posts()
     await sub.push(reply_event(session, "a-1", "\n\n".join([A, I])))
     await port.wait_posting(1)
@@ -604,8 +629,8 @@ async def test_a_correction_of_a_reply_still_being_posted_applies_after_it(
     assert port.deletes == [second]
 
 
-async def test_a_transient_error_while_editing_is_retried(fake, store, port, bridge):
-    sub, session = await subscribed(fake, store, bridge)
+async def test_a_transient_error_while_editing_is_retried(fake, store, port, editing):
+    sub, session = await subscribed(fake, store, editing)
     await posted_reply(sub, store, port, session, "最初")
     port.script_edit(DiscordError("503", permanent=False))
 
@@ -616,9 +641,9 @@ async def test_a_transient_error_while_editing_is_retried(fake, store, port, bri
 
 
 async def test_editing_gives_up_at_the_retry_limit_and_keeps_the_old_hash(
-    fake, store, port, bridge
+    fake, store, port, editing
 ):
-    sub, session = await subscribed(fake, store, bridge)
+    sub, session = await subscribed(fake, store, editing)
     await posted_reply(sub, store, port, session, "最初")
     port.script_edit(*[DiscordError("503", permanent=False)] * FAST.post_max_attempts)
 
@@ -632,9 +657,9 @@ async def test_editing_gives_up_at_the_retry_limit_and_keeps_the_old_hash(
 
 @pytest.mark.parametrize("operation", ["edit", "delete"])
 async def test_a_permanent_error_while_editing_gives_up_at_once(
-    fake, store, port, bridge, operation
+    fake, store, port, editing, operation
 ):
-    sub, session = await subscribed(fake, store, bridge)
+    sub, session = await subscribed(fake, store, editing)
     await posted_reply(sub, store, port, session, "\n\n".join([A, I]))
     error = DiscordError("403", permanent=True)
     port.script_edit(error) if operation == "edit" else port.script_delete(error)
@@ -647,8 +672,8 @@ async def test_a_permanent_error_while_editing_gives_up_at_once(
     assert len(port.edits) == (0 if operation == "edit" else 1)
 
 
-async def test_a_correction_of_a_failed_reply_is_ignored(fake, store, port, bridge):
-    sub, session = await subscribed(fake, store, bridge)
+async def test_a_correction_of_a_failed_reply_is_ignored(fake, store, port, editing):
+    sub, session = await subscribed(fake, store, editing)
     port.script_post(DiscordError("403", permanent=True))
     await sub.push(reply_event(session, "a-1", "最初"))
     await wait_until(lambda: outbound_state(store, "a-1") == "failed")
@@ -661,9 +686,9 @@ async def test_a_correction_of_a_failed_reply_is_ignored(fake, store, port, brid
     assert [p.content for p in port.posts] == ["次の返答"]
 
 
-async def test_corrections_are_logged_without_their_text(fake, store, port, bridge, caplog):
+async def test_corrections_are_logged_without_their_text(fake, store, port, editing, caplog):
     caplog.set_level(logging.DEBUG)
-    sub, session = await subscribed(fake, store, bridge)
+    sub, session = await subscribed(fake, store, editing)
     await posted_reply(sub, store, port, session, "最初")
 
     await sub.push(reply_event(session, "a-1", "秘密の訂正"))

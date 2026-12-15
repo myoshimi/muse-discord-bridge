@@ -166,16 +166,21 @@ class Bridge:
         send_max_attempts: int = 5,
         record_events_path: Path | None = None,
         subscription_idle: timedelta | None = None,
+        edit_corrections: bool = False,
         timing: Timing | None = None,
     ) -> None:
         """``subscription_idle``: close the subscription of a thread with no post or reply
-        for this long (None: never); the next post in the thread opens it again."""
+        for this long (None: never); the next post in the thread opens it again.
+
+        ``edit_corrections``: edit the Discord messages of a reply Muse corrected later
+        (#16). Off by default until design 13 item 9 is checked on a real device."""
         self._store = store
         self._muse = muse
         self._discord = discord
         self._send_max_attempts = send_max_attempts
         self._timing = timing or Timing()
         self._idle_after = subscription_idle
+        self._edit_corrections = edit_corrections
         self._idle_watch: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
         self._inbound = _SerialQueues(self._stopping)
@@ -628,6 +633,12 @@ class Bridge:
 
     def _accept_reply(self, thread_id: int, reply: AssistantReply | AssistantCorrection) -> None:
         if isinstance(reply, AssistantCorrection):
+            if not self._edit_corrections:
+                log.debug(
+                    "not editing a corrected reply",
+                    extra={"session_id": reply.session_id, "muse_message_id": reply.message_id},
+                )
+                return
             # Behind the reply's own posting in the same worker: by then it is posted.
             self._outbound.submit(reply.session_id, partial(self._edit, thread_id, reply))
             return
