@@ -4,7 +4,8 @@ Opt-in (``BRIDGE_POST_VIA_WEBHOOK=true``). :class:`WebhookPort` is the bridge's
 :class:`~muse_discord_bridge.bridge.DiscordPort`: it posts through one webhook the bot owns
 on the forum channel. Only the methods in :data:`BOT_SAFE_METHODS` (reading, reacting,
 typing) go to the bot (``inner``); every other part of the port must be written here,
-because the bot cannot edit or delete a webhook's messages.
+because the bot cannot edit or delete a webhook's messages. Edits and deletes of replies the
+bot posted before webhooks were turned on (the webhook answers 10008) go to the bot.
 
 The bot needs **Manage Webhooks** on the forum channel to find or make the webhook.
 
@@ -186,6 +187,44 @@ class WebhookPort:
         self._failed.pop(nonce, None)
         return message_id
 
+    async def edit_message(self, thread_id: int, message_id: int, content: str) -> bool:
+        """Edit a reply through the webhook. A message the webhook did not post (a reply the
+        bot posted before webhooks were turned on) is edited through the bot, which also
+        says whether it is gone."""
+        hook = await self._webhook()
+        try:
+            await hook.edit_message(
+                message_id,
+                content=content,
+                allowed_mentions=discord.AllowedMentions.none(),
+                thread=discord.Object(id=thread_id),
+            )
+        except discord.NotFound as exc:
+            if exc.code == UNKNOWN_WEBHOOK:
+                raise self._webhook_was_deleted() from exc
+            return await self._inner.edit_message(thread_id, message_id, content)
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+        return True
+
+    async def delete_message(self, thread_id: int, message_id: int) -> None:
+        """Delete a reply through the webhook, or through the bot as in :meth:`edit_message`."""
+        hook = await self._webhook()
+        try:
+            await hook.delete_message(message_id, thread=discord.Object(id=thread_id))
+        except discord.NotFound as exc:
+            if exc.code == UNKNOWN_WEBHOOK:
+                raise self._webhook_was_deleted() from exc
+            await self._inner.delete_message(thread_id, message_id)
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+
+    def _webhook_was_deleted(self) -> DiscordError:
+        """Someone deleted the webhook: forget it, so that the retry makes a new one."""
+        self._hook = None
+        log.warning("the reply webhook was deleted; making a new one")
+        return DiscordError("the reply webhook was deleted", permanent=False)
+
     async def _send(self, hook: Any, thread_id: int, content: str, username: str) -> int:
         try:
             message = await hook.send(
@@ -196,12 +235,9 @@ class WebhookPort:
                 wait=True,
             )
         except discord.NotFound as exc:
-            if exc.code != UNKNOWN_WEBHOOK:
-                raise _discord_error(exc) from exc
-            # Someone deleted it: make a new one on the retry.
-            self._hook = None
-            log.warning("the reply webhook was deleted; making a new one")
-            raise DiscordError("the reply webhook was deleted", permanent=False) from exc
+            if exc.code == UNKNOWN_WEBHOOK:
+                raise self._webhook_was_deleted() from exc
+            raise _discord_error(exc) from exc
         except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
             raise _discord_error(exc) from exc
         return message.id

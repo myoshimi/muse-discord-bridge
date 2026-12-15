@@ -82,6 +82,10 @@ class FakeWebhook:
         self.messages: list[FakeMessage] = []
         self.errors: list[BaseException] = []
         self.lost_answers = 0  # the next posts go through, but the answer is lost
+        self.edits: list[tuple[int, str, dict[str, Any]]] = []  # (message ID, content, kwargs)
+        self.deletes: list[tuple[int, dict[str, Any]]] = []
+        self.edit_errors: list[BaseException] = []
+        self.delete_errors: list[BaseException] = []
 
     async def send(self, content: str, **kwargs: Any) -> FakeMessage:
         if self.errors:
@@ -104,6 +108,27 @@ class FakeWebhook:
             self.lost_answers -= 1
             raise TimeoutError()
         return message
+
+    def _own(self, message_id: int) -> FakeMessage:
+        """A webhook can touch only its own messages: Discord answers 10008 for others."""
+        for message in self.messages:
+            if message.id == message_id:
+                return message
+        raise http_error(discord.NotFound, 404, 10008)
+
+    async def edit_message(self, message_id: int, *, content: str, **kwargs: Any) -> FakeMessage:
+        if self.edit_errors:
+            raise self.edit_errors.pop(0)
+        message = self._own(message_id)
+        self.edits.append((message_id, content, kwargs))
+        message.content = content
+        return message
+
+    async def delete_message(self, message_id: int, **kwargs: Any) -> None:
+        if self.delete_errors:
+            raise self.delete_errors.pop(0)
+        self.messages.remove(self._own(message_id))
+        self.deletes.append((message_id, kwargs))
 
 
 class FakeForum:

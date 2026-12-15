@@ -429,6 +429,14 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
    (`BOT_SAFE_METHODS`) だけにする。Bot は Webhook の投稿を編集・削除できないので、
    `DiscordPort` に操作を足したら `WebhookPort` にも書くか、Bot に任せてよいと明示する
    (足し忘れはテストが落とす)。
+   訂正の編集と削除 (7) は Webhook から行う (`thread=` 付き、編集は `AllowedMentions.none()`)。
+   Webhook が作っていないメッセージ (Webhook を使う設定にする前に Bot が投稿した返答) には、
+   Webhook は 404 (10008) を返すので、そのときは Bot から編集・削除し直す。
+   「消された」とみなすのは Bot も見つけられなかったときだけにする
+   (Webhook の 404 だけで決めると、直していないのにハッシュが進む)。
+   Webhook が消されていたら (10015) 一時的な失敗として作り直す。
+   消された Webhook が投稿した返答は、作り直した Webhook でも Bot でも編集できず、
+   恒久的な失敗になる。
    Webhook で投稿すると、Bot が出した「入力中」(#15) は返答では消えず、10 秒ほど残ることがある
 6. サイドチャットごとに投稿は直列に行う (購読 1 本につきワーカー 1 つ)。購読の読み取りは
    投稿を待たない。3 と 4 だけを行って投稿はワーカーのキューに渡すので、Discord が遅くても
@@ -624,7 +632,7 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 設定すると、受けた生イベントをこのファイルに JSONL で追記する (13 章の調査用) |
 | `BRIDGE_POST_VIA_WEBHOOK` | | `false` | `true` なら、返答をフォーラムの Webhook から Muse の名前で投稿する (9.2 の 5)。Bot に「ウェブフックの管理」が要る |
 | `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` | 投稿も返答もこの時間ないスレッドの購読を閉じる (9.4)。小数も書ける。`0` なら閉じない |
-| `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` なら、確定後に直された返答を Discord の編集で反映する (9.2 の 7)。13 章の 9 を実機で確かめるまで既定は `false` |
+| `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` なら、確定後に直された返答を Discord の編集で反映する (9.2 の 7)。`BRIDGE_POST_VIA_WEBHOOK=true` なら Webhook から編集する (9.2 の 5)。13 章の 9 を実機で確かめるまで既定は `false` |
 
 △ の 3 つは少なくとも 1 つが要る。2 つのリストがどちらも空で、`BRIDGE_ALLOW_EVERYONE` も
 `true` でなければ、設定の誤りとして起動しない (終了コード 2)。誰でも通すことは明示したときだけ許す。

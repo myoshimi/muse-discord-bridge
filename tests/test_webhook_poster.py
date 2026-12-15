@@ -476,6 +476,115 @@ async def test_typing_and_reading_attachments_go_through_the_bot(bot, inner, clo
         port.edit_anything  # noqa: B018
 
 
+# --- editing and deleting replies (#16) --------------------------------------------------
+
+BOT_REPLY_ID = 42  # posted by the bot before replies went through the webhook
+
+
+def no_mentions(kwargs: dict[str, Any]) -> bool:
+    m = kwargs["allowed_mentions"]
+    return not (m.everyone or m.users or m.roles or m.replied_user)
+
+
+async def test_a_reply_the_webhook_posted_is_edited_through_the_webhook(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    message_id = await port.post(THREAD_ID, "古い返答", nonce="n0")
+
+    assert await port.edit_message(THREAD_ID, message_id, "直した返答") is True
+
+    [(edited_id, content, kwargs)] = forum.created[0].edits
+    assert (edited_id, content, kwargs["thread"].id) == (message_id, "直した返答", THREAD_ID)
+    assert no_mentions(kwargs)
+    assert inner.edits == []
+
+
+async def test_a_reply_the_bot_posted_is_edited_through_the_bot(bot, forum, inner, clock):
+    # Replies from before BRIDGE_POST_VIA_WEBHOOK was turned on: the webhook answers 10008.
+    inner.shown[BOT_REPLY_ID] = "古い返答"
+    port = make_port(bot, inner, Names("Mira"), clock)
+
+    assert await port.edit_message(THREAD_ID, BOT_REPLY_ID, "直した返答") is True
+
+    assert inner.edits == [(THREAD_ID, BOT_REPLY_ID, "直した返答")]
+    assert forum.created[0].edits == []
+
+
+async def test_editing_a_message_gone_from_both_is_false(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+
+    assert await port.edit_message(THREAD_ID, 43, "直した返答") is False
+
+
+@pytest.mark.parametrize("operation", ["edit", "delete"])
+async def test_a_deleted_webhook_makes_edits_and_deletes_try_again(
+    bot, forum, inner, clock, operation
+):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    message_id = await port.post(THREAD_ID, "返答", nonce="n0")
+    hook = forum.created[0]
+    errors = hook.edit_errors if operation == "edit" else hook.delete_errors
+    errors.append(http_error(discord.NotFound, 404, 10015))
+
+    with pytest.raises(DiscordError) as info:
+        if operation == "edit":
+            await port.edit_message(THREAD_ID, message_id, "直した返答")
+        else:
+            await port.delete_message(THREAD_ID, message_id)
+
+    assert info.value.permanent is False
+    forum.hooks.remove(hook)
+    await port.post(THREAD_ID, "次の返答", nonce="n1")
+    assert len(forum.created) == 2  # the cache was dropped
+    assert inner.edits == [] and inner.deletes == []  # not handed to the bot
+
+
+@pytest.mark.parametrize(
+    ("error", "permanent"),
+    [
+        (http_error(discord.Forbidden, 403, 50013), True),
+        (http_error(discord.DiscordServerError, 503), False),
+        (aiohttp.ClientConnectionError("reset"), False),
+    ],
+)
+@pytest.mark.parametrize("operation", ["edit", "delete"])
+async def test_edit_and_delete_failures_are_classified(
+    bot, forum, inner, clock, operation, error, permanent
+):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    message_id = await port.post(THREAD_ID, "返答", nonce="n0")
+    hook = forum.created[0]
+    (hook.edit_errors if operation == "edit" else hook.delete_errors).append(error)
+
+    with pytest.raises(DiscordError) as info:
+        if operation == "edit":
+            await port.edit_message(THREAD_ID, message_id, "直した返答")
+        else:
+            await port.delete_message(THREAD_ID, message_id)
+
+    assert info.value.permanent is permanent
+
+
+async def test_a_reply_the_webhook_posted_is_deleted_through_the_webhook(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    message_id = await port.post(THREAD_ID, "返答", nonce="n0")
+
+    await port.delete_message(THREAD_ID, message_id)
+
+    [(deleted_id, kwargs)] = forum.created[0].deletes
+    assert (deleted_id, kwargs["thread"].id) == (message_id, THREAD_ID)
+    assert inner.deletes == []
+
+
+async def test_a_reply_the_bot_posted_is_deleted_through_the_bot(bot, forum, inner, clock):
+    inner.shown[BOT_REPLY_ID] = "古い返答"
+    port = make_port(bot, inner, Names("Mira"), clock)
+
+    await port.delete_message(THREAD_ID, BOT_REPLY_ID)
+
+    assert inner.deletes == [BOT_REPLY_ID]
+    assert forum.created[0].deletes == []
+
+
 # --- retries after a lost answer ---------------------------------------------------------
 
 

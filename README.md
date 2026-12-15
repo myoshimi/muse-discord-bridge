@@ -141,6 +141,9 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
   - 投稿の途中で Bot を再起動したとき
   - Discord が 5xx を返し、discord.py が内部で送り直したとき (投稿が実は作られていた場合)
 - Bot が出した「入力中…」は、Webhook の返答では消えず、10 秒ほど残ることがあります
+- `BRIDGE_EDIT_CORRECTIONS=true` のときの返答の編集も Webhook から行います。Webhook を使う前に Bot が
+  投稿した返答は Bot から編集します。Webhook (`muse-bridge`) を消すと、それまでに Webhook から投稿した返答は
+  編集できなくなります
 - Webhook の投稿は Muse へ転送しません (Bot の投稿と同じく、往復を防ぐため)
 
 ## 設定
@@ -162,7 +165,7 @@ Bot を `muse` とは別のアカウントで動かすのは、Muse から Bot �
 | `LOG_LEVEL` | | `INFO` | ログの水準 (`DEBUG`・`INFO`・`WARNING`・`ERROR`・`CRITICAL`) |
 | `BRIDGE_RECORD_EVENTS_PATH` | | (無し) | 調査用。受けた生のイベントを、このファイルに JSONL で追記する |
 | `BRIDGE_POST_VIA_WEBHOOK` | | `false` | `true` にすると、返答を Webhook から Muse の名前で投稿する (「返答を Muse の名前で投稿する」) |
-| `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` にすると、Muse が転送済みの返答を後から直したときに、Discord のメッセージを編集して合わせる。実機での確認が済むまでは `false` のままにする |
+| `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` にすると、Muse が転送済みの返答を後から直したときに、Discord のメッセージを編集して合わせる。`BRIDGE_POST_VIA_WEBHOOK=true` なら Webhook から編集する (Webhook を使う前に Bot が投稿した返答は Bot から)。実機での確認が済むまでは `false` のままにする |
 | `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `168` (7 日) | 投稿も返答もこの時間ないスレッドの、Muse の購読を閉じる。次の投稿で購読し直すが、閉じている間に Muse が自分から送った返答はそれまで届かない。`0` なら閉じない |
 
 - △ の 3 つは、少なくとも 1 つを設定します。Muse はこのホストでシェルを実行できるので、
