@@ -344,3 +344,51 @@ def test_everything_sent_to_muse_is_recognised_as_a_send_of_ours(starter, title)
 def test_ordinary_text_is_not_a_send_of_ours():
     assert not is_bridge_send("こんにちは")
     assert not is_bridge_send("[Discord] とだけ打った")
+
+
+_REWRITES = {
+    "bom": lambda t: "\ufeff" + t,
+    "zero-width": lambda t: "\u200b" + t.replace("[Discord]", "[Disc\u200bord]"),
+    "markdown-escape": lambda t: t.replace("[Discord]", "\\[Discord\\]"),
+    "escaped-underscore": lambda t: t.replace("thread_id", "thread\\_id").replace(
+        "message_id", "message\\_id"
+    ),
+    "nbsp": lambda t: t.replace("] ", "]\u00a0"),
+    "full-width-space": lambda t: t.replace("] ", "]\u3000"),
+    "all-spaces": lambda t: t.replace(" ", "\u00a0"),
+    "all-at-once": lambda t: "\ufeff" + t.replace("[Discord] ", "\\[Discord\\]\u3000"),
+}
+
+
+@pytest.mark.parametrize("rewrite", _REWRITES.values(), ids=_REWRITES.keys())
+@pytest.mark.parametrize("starter", [False, True])
+def test_a_rewritten_echo_is_still_a_send_of_ours(rewrite, starter):
+    msg = dataclasses.replace(BASE, is_starter=starter, attachments=(PNG,))
+    assert is_bridge_send(rewrite(format_for_muse(msg)))
+
+
+def test_the_ids_marker_alone_identifies_a_send_wherever_it_sits_in_the_first_line():
+    assert is_bridge_send("Re: スレッド「質問」 (thread_id: 123, message_id: 456) 以下略")
+    assert is_bridge_send("\n\n> (thread_id: 123, message_id: 456)\n本文")
+
+
+def test_attachments_only_and_blank_lines_before_are_recognised():
+    msg = dataclasses.replace(BASE, content="", attachments=(PNG,))
+    assert is_bridge_send("\n\n" + format_for_muse(msg))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "Discord のスレッドを見て",
+        "[Discord] とだけ打った",
+        "\\[Discord\\] の話です",
+        "thread_id: 123 って何?",
+        "(thread_id: abc, message_id: def)",
+        "今日の天気を教えて\n(thread_id: 123, message_id: 456)",
+        "\ufeffこんにちは\u3000世界",
+    ],
+)
+def test_ordinary_human_text_is_not_a_send_of_ours(text):
+    assert not is_bridge_send(text)
