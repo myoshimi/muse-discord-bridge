@@ -51,6 +51,8 @@ class Settings:
     allowed_user_ids: frozenset[int] = frozenset()
     allowed_role_ids: frozenset[int] = frozenset()
     allow_everyone: bool = False
+    # Post replies through a forum webhook under the Muse's name (#19).
+    post_via_webhook: bool = False
     # What startup reads back from the forum (issue #13). 0 posts turns it off.
     backfill_max_messages: int = 50
     backfill_max_age_hours: float = 24.0
@@ -75,6 +77,7 @@ class Settings:
             f"allowed_user_ids={sorted(self.allowed_user_ids)}, "
             f"allowed_role_ids={sorted(self.allowed_role_ids)}, "
             f"allow_everyone={self.allow_everyone}, "
+            f"post_via_webhook={self.post_via_webhook}, "
             f"backfill_max_messages={self.backfill_max_messages}, "
             f"backfill_max_age_hours={self.backfill_max_age_hours}, "
             f"backfill_timeout_s={self.backfill_timeout_s}, "
@@ -134,6 +137,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     # Only when all three parsed (None = invalid, already reported above).
     if allow_everyone is False and allowed_user_ids == frozenset() == allowed_role_ids:
         problems.append(NO_ALLOWLIST)
+    post_via_webhook = _flag(text("BRIDGE_POST_VIA_WEBHOOK"), "BRIDGE_POST_VIA_WEBHOOK", problems)
 
     backfill_max_messages = _non_negative_int(
         text("BRIDGE_BACKFILL_MAX_MESSAGES"), "BRIDGE_BACKFILL_MAX_MESSAGES", problems, default=50
@@ -160,7 +164,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         raise ConfigError(problems)
     assert token is not None and forum_channel_id is not None
     assert allowed_user_ids is not None and allowed_role_ids is not None
-    assert allow_everyone is not None and edit_corrections is not None
+    assert allow_everyone is not None
+    assert post_via_webhook is not None and edit_corrections is not None
     assert relay_muse_user_messages is not None
     return Settings(
         discord_bot_token=token,
@@ -175,6 +180,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         allowed_user_ids=allowed_user_ids,
         allowed_role_ids=allowed_role_ids,
         allow_everyone=allow_everyone,
+        post_via_webhook=post_via_webhook,
         backfill_max_messages=backfill_max_messages,
         backfill_max_age_hours=backfill_max_age_hours,
         backfill_timeout_s=backfill_timeout_s,
