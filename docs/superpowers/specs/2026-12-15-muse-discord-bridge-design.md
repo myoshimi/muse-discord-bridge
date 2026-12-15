@@ -27,7 +27,8 @@ Discord の指定したフォーラムチャンネルに立ったスレッドと
 
 **非ゴール (MVP では扱わない。後続の Issue で扱う)**
 
-- 画像などの添付ファイルの中身の転送 (MVP では URL とメタデータだけを送る)
+- 画像などの添付ファイルの中身の転送 (MVP では URL とメタデータだけを送る。
+  画像 1 枚を `image` で送ることは、MVP の後に足した (#14、9.1))
 - メッセージの編集・削除の同期
 - Bot が止まっている間に Discord に投稿されたメッセージの取り込み
 - Muse アプリから人がサイドチャットに打ったメッセージの Discord への転送
@@ -223,6 +224,7 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
 │   │   ├── filters.py        # 転送対象かどうかの判定
 │   │   ├── access.py         # 転送してよい投稿者の許可リスト
 │   │   ├── models.py         # ForumMessage, Attachment
+│   │   ├── images.py         # Muse へ送る画像を添付から選び、読み込んで確かめる
 │   │   └── formatting.py     # Muse 向けの本文、Discord 向けの分割
 │   └── muse/
 │       ├── __init__.py
@@ -241,6 +243,8 @@ Discord に重複して流してしまう。SQLite は対応表の正本なの�
     ├── test_access.py
     ├── test_formatting.py
     ├── test_bridge.py          # 偽サーバと偽の Discord を使った結合テスト
+    ├── test_images.py
+    ├── test_bridge_images.py   # 画像を添えた送信の結合テスト
     ├── test_discord_bot.py
     └── test_app.py
 ```
@@ -335,9 +339,29 @@ Muse → Discord の本文は、Muse から読み直す手段がソケットに�
 5. スレッドごとの送信キューに積む。キューはスレッドごとに 1 つのワーカーが順に処理する
    (スレッド内の順序を保ち、スレッド間は並行)
 6. ワーカーは対応表から `session_id` を引く。対応表は作らない
-7. `sending` にしてソケットへ送る。受理の確認が返れば `sent` にし、`muse_message_id` を残す
+7. 添付に画像があれば読み込む (下記)。`sending` にしてソケットへ送る。受理の確認が返れば `sent` にし、
+   `muse_message_id` を残す
 8. そのサイドチャットの購読が無ければ、購読を始める (新しいサイドチャットは送信の後でないと購読できない)。
    `unknown` で終わったときも、サイドチャットができているかもしれないので購読を始める
+
+**画像** (#14): 添付のうち最初の JPEG / PNG / GIF / WebP で 2 MiB 以下のものを 1 枚だけ、本文と一緒に
+`image` で送る (3.2 の制約)。形式は `content_type` で決め、それが無いか `application/octet-stream` なら
+拡張子で決める。選び方と確かめ方は `discord_io/images.py` が持つ。
+
+- 読み込むのは、7 でワーカーが送る直前 (`DiscordPort.read_attachment`。discord.py の
+  `Attachment.read()` と同じく CDN から読む)。添付の URL は期限付きなので、受けたときの URL を
+  後で使わない。前回の残りは起動の処理で投稿を読み直すので (10 章)、そのときの新しい URL を使う
+- 読み込みは行を `sending` にする前に行う。停止で読み込みが打ち切られても、行は `pending` のまま
+  次の起動で送られる。送信の再試行では、読んだ画像をそのまま使い、読み直さない
+- 読み込みの失敗 (Discord のエラー、30 秒の時間切れ) と、読んだバイト列のマジックナンバーが申告の形式と
+  合わないとき、2 MiB を超えていたときは、画像を付けずに本文だけで送り、WARNING を出す。投稿は
+  失敗にしない。形式の合わない画像を送ると、サービスがメッセージごと拒否しうる (`MuseRejected`) ため、
+  送る前に確かめる。ログには URL を出さない (URL には、ファイルを読める署名が入っている)
+- 画像を付けると 1 リクエストは base64 で 2.7 MiB ほどになる (サービスの上限は 4 MiB)。クライアントの
+  書き込みの時間切れ (`write_timeout_s`、10 秒) は、同じマシンのソケットへの書き込みには十分なので、
+  設定にはしない。時間切れになっても、送られていない (`MuseNotSent`) として再試行される
+  (最後の改行だけが残ったときは `unknown`)
+- 1 枚に選ばれなかった添付も含め、すべての添付は今までどおり本文の「添付:」に並べる (9.3)
 
 ワーカーは、キューが空になったら終わり、次の投稿で作り直す。停止の後に届いた投稿は記録しない。
 discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (10 章) より前に受けた投稿は、3 と 4 で
@@ -383,6 +407,8 @@ Muse へ送る本文 (Muse が読む文脈になる):
 添付:
 - <filename> (<content_type>, <size> bytes): <url>
 ```
+
+「添付:」には、画像として送った 1 枚も含め、すべての添付を並べる。画像は本文とは別に `image` で送る (9.1)。
 
 スレッドの最初の投稿には、1 行目の後に
 「このサイドチャットは Discord のフォーラムスレッドと連携しています。あなたの返答は、そのスレッドへ投稿されます。」
@@ -499,7 +525,7 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。
 - `tests/fakes/fake_musegadget.py`: asyncio の Unix ソケットサーバで 3.2 のプロトコルを模す。
   送信への応答、購読のイベント列、エラー、途中切断を台本で指定できるようにする
 - Discord 側は、判定・変換・分割を純粋関数にしてテストする。`bridge` は `DiscordPort` という
-  小さな Protocol (`fetch_message`・`post` (nonce 付き)・`add_reaction`) 越しに Discord を使うので、偽物を
+  小さな Protocol (`fetch_message`・`post` (nonce 付き)・`add_reaction`・`read_attachment`) 越しに Discord を使うので、偽物を
   差し込める。discord.py での実装 (`discord_io/bot.py` の `DiscordClientPort`) は別にテストする
 - バックオフや停止の待ち時間は `Timing` で差し替え、テストでは数ミリ秒にする
 - `bridge` の結合テストで、ループ防止、重複排除 (同じ message_id の 2 回目、購読の再生)、
@@ -543,7 +569,7 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。
 ## 15. 後回しにするもの
 
 - Bot が止まっていた間の Discord の投稿の取り込み (起動時にスレッドの履歴を読む)
-- 画像の添付を `image` で送る
+- 画像の添付を `image` で送る → #14 で足した (9.1、9.3)
 - Muse が考えている間、Discord に「入力中」を出す (`agent.status`)
 - 確定後に本文が直されたときの、Discord のメッセージの編集
 - Muse アプリから人が打ったメッセージの Discord への転送 (確認の ID でエコーを除く)

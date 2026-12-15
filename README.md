@@ -4,6 +4,8 @@ Discord のフォーラムチャンネルのスレッドと、Meta のパーソ�
 サイドチャットを、1 スレッド対 1 サイドチャットで結び、イベント駆動で双方向に転送する常駐 Bot です。
 
 - フォーラムにスレッドが立つ・投稿が来ると、対応するサイドチャットへ送ります
+- 投稿に画像が添付されていれば、最初の 1 枚 (JPEG / PNG / GIF / WebP、2 MiB まで) を画像として
+  一緒に送ります。ほかの添付は、ファイル名・形式・大きさ・URL を本文に書いて送ります
 - サイドチャットで Muse が返答すると、元のスレッドへ投稿します
 - Muse とは、同じマシンで動く [Muse Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk)
   の `musegadget` サービスのローカルソケットでやりとりします。中継サーバは挟みません
@@ -355,6 +357,16 @@ Bot が起動してすぐ、ログに `discord refused the privileged intents` �
   つながっていない、など) か、Muse が受け付けませんでした
 - `state` が `unknown`: 送った後に確認が返らず、届いたかどうか分かりません。二重に送らないよう、
   送り直しません。Bot が送信の途中で止まった投稿も、次の起動でこうなります
+
+### 添付した画像が Muse に届かない
+
+画像として送るのは、最初の JPEG / PNG / GIF / WebP で 2 MiB 以下の 1 枚だけです。それ以外の添付は、
+本文に URL などを書いて送ります。画像を読み込めなかったときも本文だけで送るので、⚠️ は付きません。
+ログに次の WARNING が出ていれば、その投稿の `message_id` で探せます。
+
+- `could not download the image`: Discord から画像を読めませんでした。`error` に例外の種類が出ます
+- `the image is not what it says it is`: 中身が拡張子や形式の申告と違うか、2 MiB を超えていました。
+  `detected` に中身から判定した形式が出ます
 
 ### サービスが起動しない
 
