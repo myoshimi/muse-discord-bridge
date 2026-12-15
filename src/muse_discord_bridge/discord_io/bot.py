@@ -36,7 +36,8 @@ class BridgeBot(discord.Client):
     """Hands each post of the bridged forum to ``on_forum_message``.
 
     ``on_first_ready`` runs once, on the first ``on_ready`` (not on reconnects): the
-    bridge's startup work needs Discord to be ready.
+    bridge's startup work needs Discord to be ready. Changes to the forum's threads go to
+    ``on_thread_update`` (``closed``: archived or locked) and ``on_thread_delete``.
     """
 
     def __init__(
@@ -46,12 +47,16 @@ class BridgeBot(discord.Client):
         policy: AccessPolicy,
         on_forum_message: Callable[[ForumMessage], object],
         on_first_ready: Callable[[], Awaitable[None]],
+        on_thread_update: Callable[..., object],
+        on_thread_delete: Callable[[int], object],
     ) -> None:
         super().__init__(intents=_intents(), allowed_mentions=discord.AllowedMentions.none())
         self._forum_channel_id = forum_channel_id
         self._policy = policy
         self._on_forum_message = on_forum_message
         self._on_first_ready = on_first_ready
+        self._on_thread_update = on_thread_update
+        self._on_thread_delete = on_thread_delete
         self._was_ready = False
 
     async def on_ready(self) -> None:
@@ -95,6 +100,27 @@ class BridgeBot(discord.Client):
             },
         )
         self._on_forum_message(forum_message)
+
+    # The raw events come whether or not the thread is cached (an archived one often is not).
+    # The guilds intent carries them.
+
+    async def on_raw_thread_update(self, payload: discord.RawThreadUpdateEvent) -> None:
+        if payload.parent_id != self._forum_channel_id:
+            return
+        metadata = payload.data.get("thread_metadata") or {}
+        # A locked thread takes posts only from moderators, so the bridge stops with it too.
+        closed = bool(metadata.get("archived")) or bool(metadata.get("locked"))
+        log.info(
+            "forum thread updated",
+            extra={"thread_id": payload.thread_id, "closed": closed},
+        )
+        self._on_thread_update(payload.thread_id, closed=closed)
+
+    async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent) -> None:
+        if payload.parent_id != self._forum_channel_id:
+            return
+        log.info("forum thread deleted", extra={"thread_id": payload.thread_id})
+        self._on_thread_delete(payload.thread_id)
 
     async def refusal(self, message: discord.Message) -> str | None:
         """Why a message read back through the REST API is not relayed, or None.

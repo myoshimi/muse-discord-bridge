@@ -32,11 +32,18 @@ SECRET_BODY = "本文は出さない"
 class Recorder:
     def __init__(self) -> None:
         self.messages: list[ForumMessage] = []
+        self.thread_events: list[tuple[str, int, bool | None]] = []
         self.started = 0
 
     def __call__(self, msg: ForumMessage) -> bool:
         self.messages.append(msg)
         return True
+
+    def thread_update(self, thread_id: int, *, closed: bool) -> None:
+        self.thread_events.append(("update", thread_id, closed))
+
+    def thread_delete(self, thread_id: int) -> None:
+        self.thread_events.append(("delete", thread_id, None))
 
     async def start(self) -> None:
         self.started += 1
@@ -54,6 +61,8 @@ async def bot(recorder) -> Any:
         policy=AccessPolicy(user_ids=frozenset({USER_ID})),
         on_forum_message=recorder,
         on_first_ready=recorder.start,
+        on_thread_update=recorder.thread_update,
+        on_thread_delete=recorder.thread_delete,
     )
     client._connection.user = FakeMember(id=BOT_USER_ID, bot=True)
     yield client
@@ -235,6 +244,8 @@ async def test_a_post_read_again_is_allowed_by_the_authors_roles(recorder, monke
         policy=AccessPolicy(role_ids=frozenset({ROLE_ID})),
         on_forum_message=recorder,
         on_first_ready=recorder.start,
+        on_thread_update=recorder.thread_update,
+        on_thread_delete=recorder.thread_delete,
     )
     bot._connection.user = FakeMember(id=BOT_USER_ID, bot=True)
     # REST returns the author without roles; the member is looked up to see them.
@@ -294,6 +305,50 @@ async def test_add_reaction_reacts_to_the_message(bot, monkeypatch):
     await DiscordClientPort(bot).add_reaction(THREAD_ID, original.id, "⚠️")
 
     assert original.reactions == ["⚠️"]
+
+
+# --- thread lifecycle (issue #18) ---------------------------------------------------------
+
+
+def thread_payload(parent_id: int = FORUM_CHANNEL_ID, **metadata: Any) -> dict[str, Any]:
+    """A THREAD_UPDATE / THREAD_DELETE payload as the gateway sends it (fake IDs)."""
+    return {
+        "id": str(THREAD_ID),
+        "type": discord.ChannelType.public_thread.value,
+        "guild_id": str(GUILD_ID),
+        "parent_id": str(parent_id),
+        "thread_metadata": {"archived": False, "locked": False, **metadata},
+    }
+
+
+@pytest.mark.parametrize(
+    ("metadata", "closed"),
+    [
+        ({"archived": True}, True),
+        ({"locked": True}, True),  # nobody but moderators can post: treat it as archived
+        ({"archived": True, "locked": True}, True),
+        ({}, False),
+    ],
+)
+async def test_thread_updates_in_the_forum_are_handed_on(bot, recorder, metadata, closed):
+    await bot.on_raw_thread_update(discord.RawThreadUpdateEvent(thread_payload(**metadata)))
+
+    assert recorder.thread_events == [("update", THREAD_ID, closed)]
+
+
+async def test_thread_updates_elsewhere_are_ignored(bot, recorder):
+    payload = thread_payload(parent_id=FORUM_CHANNEL_ID + 1, archived=True)
+
+    await bot.on_raw_thread_update(discord.RawThreadUpdateEvent(payload))
+    await bot.on_raw_thread_delete(discord.RawThreadDeleteEvent(payload))
+
+    assert recorder.thread_events == []
+
+
+async def test_a_deleted_thread_in_the_forum_is_handed_on(bot, recorder):
+    await bot.on_raw_thread_delete(discord.RawThreadDeleteEvent(thread_payload()))
+
+    assert recorder.thread_events == [("delete", THREAD_ID, None)]
 
 
 async def test_typing_shows_typing_in_the_thread_once(bot, monkeypatch):
