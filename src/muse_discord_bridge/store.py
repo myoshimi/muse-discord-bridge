@@ -87,7 +87,18 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         )
         """,
     ),
-    # 5: posts already marked at startup because their reply may have been lost while the
+    # 5: small values the bridge keeps between runs, such as the hash of the avatar it last
+    # applied (#65). Keyed by name, so a later value needs no migration of its own.
+    (
+        """
+        CREATE TABLE bridge_state (
+            key                 TEXT    PRIMARY KEY,
+            value               TEXT    NOT NULL,
+            updated_at          TEXT    NOT NULL
+        )
+        """,
+    ),
+    # 6: posts already marked at startup because their reply may have been lost while the
     # bridge was down (#64), so that a later start does not mark them again.
     (
         """
@@ -671,6 +682,22 @@ class Store:
             ("pending",),
             assignments,
             params,
+        )
+
+    # --- bridge_state -------------------------------------------------------
+
+    def get_state(self, key: str) -> str | None:
+        """The value kept under ``key``, or None if none was set."""
+        row = self._conn.execute("SELECT value FROM bridge_state WHERE key = ?", (key,)).fetchone()
+        return None if row is None else row[0]
+
+    def set_state(self, key: str, value: str) -> None:
+        """Keep ``value`` under ``key``, replacing any earlier one."""
+        self._conn.execute(
+            "INSERT INTO bridge_state (key, value, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value, "
+            "updated_at = excluded.updated_at",
+            (key, value, self._timestamp()),
         )
 
     # --- internals ----------------------------------------------------------

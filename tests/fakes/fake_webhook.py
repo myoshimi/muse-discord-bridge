@@ -86,6 +86,9 @@ class FakeWebhook:
         self.deletes: list[tuple[int, dict[str, Any]]] = []
         self.edit_errors: list[BaseException] = []
         self.delete_errors: list[BaseException] = []
+        self.avatar: bytes | None = None
+        self.profile_edits: list[dict[str, Any]] = []  # Webhook.edit calls
+        self.profile_errors: list[BaseException] = []
 
     async def send(self, content: str, **kwargs: Any) -> FakeMessage:
         if self.errors:
@@ -108,6 +111,15 @@ class FakeWebhook:
             self.lost_answers -= 1
             raise TimeoutError()
         return message
+
+    async def edit(self, **kwargs: Any) -> FakeWebhook:
+        await asyncio.sleep(0)
+        if self.profile_errors:
+            raise self.profile_errors.pop(0)
+        self.profile_edits.append(kwargs)
+        if "avatar" in kwargs:
+            self.avatar = kwargs["avatar"]
+        return self
 
     def _own(self, message_id: int) -> FakeMessage:
         """A webhook can touch only its own messages: Discord answers 10008 for others."""
@@ -150,11 +162,14 @@ class FakeForum:
             raise self.list_errors.pop(0)
         return list(self.hooks)
 
-    async def create_webhook(self, *, name: str, reason: str | None = None) -> FakeWebhook:
+    async def create_webhook(
+        self, *, name: str, avatar: bytes | None = None, reason: str | None = None
+    ) -> FakeWebhook:
         await asyncio.sleep(0)
         if self.create_errors:
             raise self.create_errors.pop(0)
         hook = FakeWebhook(name=name, threads=self.threads)
+        hook.avatar = avatar
         self.created.append(hook)
         self.hooks.append(hook)
         return hook

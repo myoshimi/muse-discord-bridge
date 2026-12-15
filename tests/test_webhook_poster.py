@@ -29,6 +29,7 @@ from muse_discord_bridge.discord_io.webhook_poster import (
     WebhookPermissionError,
     WebhookPort,
     WebhookSetupError,
+    bot_username,
     webhook_username,
 )
 from muse_discord_bridge.logging_setup import JsonFormatter
@@ -429,6 +430,74 @@ async def test_a_slow_lookup_does_not_hold_up_the_post(bot, forum, inner, clock)
 )
 def test_webhook_username(name, username):
     assert webhook_username(name) == username
+
+
+@pytest.mark.parametrize(
+    ("name", "username"),
+    [
+        ("Mira", "Mira"),
+        ("  Mira  ", "Mira"),
+        (None, "Muse"),
+        ("x" * 40, "x" * 32),  # a bot's username is 2 to 32 characters
+        ("M", "Muse"),
+        ("M@i#r:a", "Mira"),  # characters Discord refuses in usernames are dropped
+        ("Mi```ra", "Mira"),
+        ("@#:", "Muse"),
+        ("My Discord Muse", "Muse"),  # the webhook's refusals hold too
+        ("everyone", "Muse"),
+    ],
+)
+def test_bot_username(name, username):
+    assert bot_username(name) == username
+
+
+# --- the webhook's avatar (#65) ------------------------------------------------------------
+
+AVATAR = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+
+async def test_set_avatar_finds_the_webhook_and_sets_its_avatar(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+
+    await port.set_avatar(AVATAR)
+
+    [hook] = forum.created
+    assert await port.webhook_id() == hook.id
+    [edit] = hook.profile_edits
+    assert edit["avatar"] == AVATAR
+    assert set(edit) <= {"avatar", "reason"}  # the name stays WEBHOOK_NAME
+
+
+async def test_a_webhook_made_after_use_avatar_is_made_with_it(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    port.use_avatar(AVATAR)
+
+    await port.post(THREAD_ID, "a", nonce="n0")
+
+    [hook] = forum.created
+    assert hook.avatar == AVATAR
+    assert hook.profile_edits == []
+
+
+async def test_set_avatar_on_a_deleted_webhook_forgets_it(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    first_id = await port.webhook_id()
+    forum.hooks.clear()  # someone deleted it
+    forum.created[0].profile_errors.append(http_error(discord.NotFound, 404, 10015))
+
+    with pytest.raises(DiscordError):
+        await port.set_avatar(AVATAR)
+
+    assert await port.webhook_id() != first_id  # a new webhook is made
+
+
+async def test_set_avatar_lets_other_discord_errors_through(bot, forum, inner, clock):
+    port = make_port(bot, inner, Names("Mira"), clock)
+    await port.webhook_id()
+    forum.created[0].profile_errors.append(http_error(discord.HTTPException, 429))
+
+    with pytest.raises(discord.HTTPException):
+        await port.set_avatar(AVATAR)
 
 
 # --- the rest of the port ----------------------------------------------------------------

@@ -11,6 +11,7 @@ IDs here are small, obviously fake numbers. Never put real Discord IDs in tests.
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -185,3 +186,25 @@ class FakeMessage:
             raise discord.NotFound(
                 SimpleNamespace(status=404, reason="Not Found"), "Unknown Message"
             )
+
+
+class FakeClientUser:
+    """Stands in for discord.ClientUser: records ``edit`` calls, can fail or hang."""
+
+    def __init__(self, *, id: int = BOT_USER_ID, name: str = "bridge-bot") -> None:
+        self.id = id
+        self.name = name
+        self.edits: list[dict[str, Any]] = []
+        self.errors: list[BaseException] = []
+        self.hang = False
+
+    async def edit(self, **kwargs: Any) -> FakeClientUser:
+        await asyncio.sleep(0)
+        if self.hang:
+            await asyncio.Event().wait()
+        if self.errors:
+            raise self.errors.pop(0)
+        self.edits.append(kwargs)
+        if "username" in kwargs:
+            self.name = kwargs["username"]
+        return self

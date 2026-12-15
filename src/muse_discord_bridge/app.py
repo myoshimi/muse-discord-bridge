@@ -22,6 +22,7 @@ from muse_discord_bridge.config import Settings
 from muse_discord_bridge.discord_io.access import AccessPolicy
 from muse_discord_bridge.discord_io.backfill import Backfill, ThreadStateSync
 from muse_discord_bridge.discord_io.bot import BridgeBot, DiscordClientPort
+from muse_discord_bridge.discord_io.profile import ProfileSync
 from muse_discord_bridge.discord_io.webhook_poster import WebhookPort, WebhookSetupError
 from muse_discord_bridge.muse.client import MuseClient
 from muse_discord_bridge.store import Store, StoreError
@@ -55,10 +56,15 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
     stop = asyncio.Event()
     startup_failed = False
     bad_settings = False
+    profile_task: asyncio.Task[None] | None = None
 
     async def on_first_ready() -> None:
-        nonlocal startup_failed, bad_settings
+        nonlocal startup_failed, bad_settings, profile_task
         assert bridge is not None
+        if profile.enabled:
+            # In the background: Discord may hold a profile change back for a long time
+            # (rate limits), and the read back and the bridge must not wait for it (#65).
+            profile_task = asyncio.create_task(profile.run())
         try:
             if webhook_port is not None:
                 await webhook_port.prepare()
@@ -146,6 +152,15 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         stopping=stop,
     )
 
+    profile = ProfileSync(
+        bot,
+        state=store,
+        avatar_source=settings.bot_avatar,
+        name_from_muse=settings.bot_name_from_muse,
+        muse_name=muse.muse_name,
+        webhook=webhook_port,
+    )
+
     signals = (signal.SIGTERM, signal.SIGINT)
     for signum in signals:
         loop.add_signal_handler(signum, stop.set)
@@ -166,6 +181,9 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         for signum in signals:
             loop.remove_signal_handler(signum)
         stop_task.cancel()
+        if profile_task is not None:
+            profile_task.cancel()
+            await asyncio.gather(profile_task, return_exceptions=True)
         # Sends and posts in flight still need Discord; close it after the bridge.
         await bridge.stop()
         await bot.close()

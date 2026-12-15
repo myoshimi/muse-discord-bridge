@@ -47,6 +47,10 @@ log = logging.getLogger(__name__)
 WEBHOOK_NAME = "muse-bridge"
 FALLBACK_NAME = "Muse"
 MAX_USERNAME = 80
+# A bot's own username: 2 to 32 characters, without these (Discord's username rules).
+MIN_BOT_USERNAME = 2
+MAX_BOT_USERNAME = 32
+_REFUSED_BOT_PARTS = ("```", "@", "#", ":")
 UNKNOWN_WEBHOOK = 10015  # Discord's JSON error code
 _REFUSED_PARTS = ("discord", "clyde")
 _REFUSED_NAMES = frozenset({"everyone", "here"})
@@ -109,6 +113,20 @@ def webhook_username(name: str | None) -> str:
     return name
 
 
+def bot_username(name: str | None) -> str:
+    """The bot's username for the Muse's name (``BRIDGE_BOT_NAME_FROM_MUSE``, #65).
+
+    The webhook's rules (:func:`webhook_username`) and a user's: the characters Discord
+    refuses in usernames are dropped, and the rest cut to 32 characters. A name that leaves
+    fewer than 2 is "Muse", as one the webhook refuses is.
+    """
+    name = name or ""
+    for part in _REFUSED_BOT_PARTS:
+        name = name.replace(part, "")
+    name = webhook_username(name.strip()[:MAX_BOT_USERNAME])
+    return name if len(name) >= MIN_BOT_USERNAME else FALLBACK_NAME
+
+
 class WebhookPort:
     """A :class:`~muse_discord_bridge.bridge.DiscordPort` that posts through a webhook.
 
@@ -145,6 +163,7 @@ class WebhookPort:
         # nonce -> when its first post began, for posts that ended in an error
         self._failed: dict[str, datetime] = {}
         self._recent_ids: collections.deque[int] = collections.deque(maxlen=RECENT_IDS)
+        self._avatar: bytes | None = None  # for a webhook made from now on (#65)
 
     async def prepare(self) -> None:
         """Find or make the webhook and ask for the Muse's name, before the first reply.
@@ -160,6 +179,32 @@ class WebhookPort:
                 "could not set up the reply webhook yet; the first reply tries again",
                 extra={"error": str(hook)},
             )
+
+    # --- the webhook's avatar (#65) ----------------------------------------------------
+    # The avatar is set on the webhook itself, once per image, rather than sent with every
+    # post as ``avatar_url``: an image in a local file has no URL to send.
+
+    def use_avatar(self, data: bytes) -> None:
+        """Make any webhook made from now on (a deleted one remade) with this avatar."""
+        self._avatar = data
+
+    async def webhook_id(self) -> int:
+        """The webhook's ID, finding or making it. Raises :class:`DiscordError`."""
+        return (await self._webhook()).id
+
+    async def set_avatar(self, data: bytes) -> None:
+        """Set the webhook's avatar. Discord's errors (``discord.HTTPException``, including a
+        rate limit) go to the caller, except a deleted webhook: a :class:`DiscordError`, and
+        the next call makes a new one."""
+        hook = await self._webhook()
+        try:
+            await hook.edit(avatar=data, reason="muse-discord-bridge: BRIDGE_BOT_AVATAR")
+        except discord.NotFound as exc:
+            if exc.code == UNKNOWN_WEBHOOK:
+                raise self._webhook_was_deleted() from exc
+            raise
+
+    # --- DiscordPort ----------------------------------------------------------------------
 
     async def fetch_message(self, thread_id: int, message_id: int) -> ForumMessage | Refused | None:
         return await self._inner.fetch_message(thread_id, message_id)
@@ -344,7 +389,9 @@ class WebhookPort:
                 if _is_ours(hook, bot_id):
                     return hook
             hook = await forum.create_webhook(
-                name=WEBHOOK_NAME, reason="muse-discord-bridge posts the Muse's replies"
+                name=WEBHOOK_NAME,
+                avatar=self._avatar,
+                reason="muse-discord-bridge posts the Muse's replies",
             )
         except discord.Forbidden as exc:
             log.error(

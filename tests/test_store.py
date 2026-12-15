@@ -66,7 +66,7 @@ def raw(db_path) -> Iterator[sqlite3.Connection]:
 def test_new_database_is_at_current_schema_version(store, db_path):
     store.close()
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
 
 
 def test_new_database_uses_wal(store, db_path):
@@ -219,7 +219,7 @@ def test_a_version_2_database_gets_the_indexes_keeping_its_rows(db_path, clock):
     with Store(db_path, now=clock) as s:
         assert s.has_sent_inbound(1)
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
     assert any(name == "inbound_messages_thread_updated" for _, name, _ in _schema(db_path))
 
 
@@ -840,7 +840,7 @@ def test_a_version_3_database_gets_the_unread_table_keeping_its_rows(db_path, cl
         assert s.backfill_cursors(timedelta(hours=1)) == {1: 9}
         s.record_backfill_unread({1: 5})
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
 
 
 def test_a_version_3_database_has_the_same_schema_as_a_new_one(tmp_path, clock):
@@ -1003,24 +1003,38 @@ def test_a_send_still_in_flight_blocks_however_old(store, clock):
     assert store.has_unidentified_send(store.get_thread(100).session_id) is True
 
 
-# --- replies that may have been lost while the bridge was down (#64) -----------------------
+# --- bridge_state ------------------------------------------------------------
 
 
-def test_a_version_4_database_gets_the_warning_table_keeping_its_rows(db_path, clock):
+def test_a_state_value_is_none_until_set_and_then_replaced(store):
+    assert store.get_state("bot_avatar") is None
+    store.set_state("bot_avatar", "900:aaaa")
+    store.set_state("bot_avatar", "900:bbbb")
+    store.set_state("webhook_avatar", "7000:aaaa")
+    assert store.get_state("bot_avatar") == "900:bbbb"
+    assert store.get_state("webhook_avatar") == "7000:aaaa"
+
+
+def test_a_state_value_outlives_the_process(db_path, clock):
+    with Store(db_path, now=clock) as s:
+        s.set_state("bot_avatar", "900:aaaa")
+    with Store(db_path, now=clock) as s:
+        assert s.get_state("bot_avatar") == "900:aaaa"
+
+
+def test_a_version_4_database_gets_the_state_table_keeping_its_rows(db_path, clock):
     with raw(db_path) as conn:
         for version in range(4):
             for statement in _MIGRATIONS[version]:
                 conn.execute(statement)
         conn.execute("PRAGMA user_version = 4")
-        conn.execute("INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x')")
-        conn.execute(
-            "INSERT INTO inbound_messages VALUES (9, 1, 'sent', 1, 'm', NULL, ?, ?)",
-            (Store._format(clock()), Store._format(clock())),
-        )
+        conn.execute("INSERT INTO backfill_unread VALUES (1, 5, 'x')")
     with Store(db_path, now=clock) as s:
-        assert [r.message_id for r in s.claim_missing_replies(within=timedelta(hours=1))] == [9]
+        s.set_state("bot_avatar", "900:aaaa")
+        assert s.get_state("bot_avatar") == "900:aaaa"
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+        assert conn.execute("SELECT * FROM backfill_unread").fetchall() == [(1, 5, "x")]
 
 
 def test_a_version_4_database_has_the_same_schema_as_a_new_one(tmp_path, clock):
@@ -1032,6 +1046,39 @@ def test_a_version_4_database_has_the_same_schema_as_a_new_one(tmp_path, clock):
             for statement in _MIGRATIONS[version]:
                 conn.execute(statement)
         conn.execute("PRAGMA user_version = 4")
+    Store(old, now=clock).close()
+    assert _schema(old) == _schema(fresh)
+
+
+# --- replies that may have been lost while the bridge was down (#64) -----------------------
+
+
+def test_a_version_5_database_gets_the_warning_table_keeping_its_rows(db_path, clock):
+    with raw(db_path) as conn:
+        for version in range(5):
+            for statement in _MIGRATIONS[version]:
+                conn.execute(statement)
+        conn.execute("PRAGMA user_version = 5")
+        conn.execute("INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x')")
+        conn.execute(
+            "INSERT INTO inbound_messages VALUES (9, 1, 'sent', 1, 'm', NULL, ?, ?)",
+            (Store._format(clock()), Store._format(clock())),
+        )
+    with Store(db_path, now=clock) as s:
+        assert [r.message_id for r in s.claim_missing_replies(within=timedelta(hours=1))] == [9]
+    with raw(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+
+
+def test_a_version_5_database_has_the_same_schema_as_a_new_one(tmp_path, clock):
+    fresh = tmp_path / "fresh.db"
+    Store(fresh, now=clock).close()
+    old = tmp_path / "old.db"
+    with raw(old) as conn:
+        for version in range(5):
+            for statement in _MIGRATIONS[version]:
+                conn.execute(statement)
+        conn.execute("PRAGMA user_version = 5")
     Store(old, now=clock).close()
     assert _schema(old) == _schema(fresh)
 
