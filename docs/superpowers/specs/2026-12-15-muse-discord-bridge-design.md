@@ -639,4 +639,3 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
 - 確定後に本文が直されたときの、Discord のメッセージの編集
 - Muse アプリから人が打ったメッセージの Discord への転送 (確認の ID でエコーを除く)
 - Webhook を使い、Muse の名前 (`muse_name`) で投稿する
-- Docker での常駐
