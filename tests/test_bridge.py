@@ -925,3 +925,151 @@ async def test_a_side_chat_that_opened_once_is_never_given_up(fake, store, port,
     await sub.wait_closed()
 
     await fake.wait_subscribed(session)
+
+
+# --- thread lifecycle (issue #18) ---------------------------------------------------------
+
+
+async def test_an_archived_thread_stops_its_subscription(fake, store, port, bridge):
+    sub, session = await subscribed(fake, store, bridge)
+
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+
+    assert store.get_thread(THREAD_ID).status == "archived"
+    await sub.wait_closed()
+    await asyncio.sleep(0.02)
+    assert subscribe_count(fake, session) == 1  # not opened again
+
+
+async def test_replies_taken_before_the_archive_are_still_posted(fake, store, port, bridge):
+    sub, session = await subscribed(fake, store, bridge)
+    port.hold_posts()
+    await sub.push(reply_event(session, "a-1", "一つ目"))
+    await sub.push(reply_event(session, "a-2", "二つ目"))
+    await wait_until(lambda: store.get_outbound("a-2") is not None)
+
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    await sub.wait_closed()
+    port.release_posts()
+
+    posts = await port.wait_posts(2)
+    assert [p.content for p in posts] == ["一つ目", "二つ目"]
+    await wait_until(lambda: outbound_state(store, "a-2") == "posted")
+
+
+async def test_an_unarchived_thread_is_subscribed_again(fake, store, port, bridge):
+    sub, session = await subscribed(fake, store, bridge)
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    await sub.wait_closed()
+
+    bridge.handle_thread_update(THREAD_ID, closed=False)
+
+    assert store.get_thread(THREAD_ID).status == "active"
+    sub = await fake.wait_subscribed(session)
+    await sub.push(reply_event(session, "a-1", "戻った後の返答"))
+    assert [p.content for p in await port.wait_posts(1)] == ["戻った後の返答"]
+
+
+async def test_archiving_and_unarchiving_at_once_leaves_one_live_subscription(
+    fake, store, port, bridge
+):
+    sub, session = await subscribed(fake, store, bridge)
+
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    bridge.handle_thread_update(THREAD_ID, closed=False)  # before the first one closed
+
+    await sub.wait_closed()
+    sub = await fake.wait_subscribed(session)
+    await asyncio.sleep(0.02)
+    assert len(fake.subscriptions(session)) == 1
+
+
+async def test_unarchiving_a_thread_the_muse_never_got_does_not_subscribe(
+    fake, store, port, bridge
+):
+    seed_thread(store)
+    store.set_thread_status(THREAD_ID, "archived")
+
+    bridge.handle_thread_update(THREAD_ID, closed=False)
+
+    assert store.get_thread(THREAD_ID).status == "active"
+    await asyncio.sleep(0.02)
+    assert subscribe_count(fake) == 0
+
+
+async def test_updates_of_threads_never_bridged_are_ignored(fake, store, port, bridge):
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    bridge.handle_thread_update(THREAD_ID, closed=False)
+    bridge.handle_thread_delete(THREAD_ID)
+
+    assert store.get_thread(THREAD_ID) is None
+
+
+async def test_a_post_in_an_archived_thread_subscribes_again(fake, store, port, bridge):
+    # Discord unarchives a thread when someone posts in it.
+    sub, session = await subscribed(fake, store, bridge)
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+    await sub.wait_closed()
+
+    bridge.handle_message(forum_message(content="また来ました"))
+
+    sub = await fake.wait_subscribed(session)
+    await sub.push(reply_event(session, "a-1", "おかえりなさい"))
+    assert [p.content for p in await port.wait_posts(1)] == ["おかえりなさい"]
+
+
+async def test_a_send_that_finishes_after_the_archive_does_not_subscribe(fake, store, port, bridge):
+    fake.script_send(Reply(ack("m-1").body, delay=0.05))
+    msg = forum_message()
+    bridge.handle_message(msg)
+    await fake.wait_sent(1)
+
+    bridge.handle_thread_update(THREAD_ID, closed=True)
+
+    await wait_until(lambda: store.get_inbound(msg.message_id).state == "sent")
+    await asyncio.sleep(0.02)
+    assert subscribe_count(fake) == 0
+
+
+async def test_an_unarchive_before_startup_waits_for_it(fake, store, port):
+    # Subscribing before startup would take replies startup is about to post again.
+    session = seed_thread(store)
+    store.accept_inbound(5991, THREAD_ID)
+    store.mark_inbound_sending(5991)
+    store.mark_inbound_sent(5991, "m")
+    store.set_thread_status(THREAD_ID, "archived")
+    fake.known_sessions.add(session)
+    bridge = make_bridge(fake, store, port)
+
+    bridge.handle_thread_update(THREAD_ID, closed=False)
+    await asyncio.sleep(0.02)
+    assert subscribe_count(fake) == 0
+    await bridge.start()
+    try:
+        await fake.wait_subscribed(session)
+        await asyncio.sleep(0.02)
+        assert subscribe_count(fake) == 1
+    finally:
+        await bridge.stop()
+
+
+async def test_a_deleted_thread_stops_and_fails_its_replies_without_posting(
+    fake, store, port, bridge
+):
+    sub, session = await subscribed(fake, store, bridge)
+    port.hold_posts()
+    await sub.push(reply_event(session, "a-1", "一つ目"))
+    await port.wait_posting(1)
+    await sub.push(reply_event(session, "a-2", "二つ目"))
+    await wait_until(lambda: store.get_outbound("a-2") is not None)
+
+    bridge.handle_thread_delete(THREAD_ID)
+    # The post in flight fails in a way that would be retried; the thread is gone, so not.
+    port.script_post(DiscordError("503", permanent=False))
+    port.release_posts()
+
+    await wait_until(lambda: outbound_state(store, "a-2") == "failed")
+    assert outbound_state(store, "a-1") == "failed"
+    assert len(port.nonces) == 1  # a-1 once; a-2 never
+    assert store.get_thread(THREAD_ID).status == "archived"
+    await sub.wait_closed()

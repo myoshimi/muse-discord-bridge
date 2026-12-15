@@ -29,7 +29,7 @@ from muse_discord_bridge.muse.client import (
     MuseSendUnknown,
 )
 from muse_discord_bridge.muse.events import AssistantReply, ReplyAssembler
-from muse_discord_bridge.store import OutboundRecord, Store, ThreadMapping
+from muse_discord_bridge.store import OutboundRecord, Store
 
 log = logging.getLogger(__name__)
 
@@ -162,6 +162,8 @@ class Bridge:
         self._outbound = _SerialQueues(self._stopping)
         self._subscriptions: dict[str, asyncio.Task[None]] = {}
         self._ever_subscribed: set[str] = set()  # sessions whose subscription opened once
+        self._closing: set[asyncio.Task[None]] = set()  # cancelled, not finished yet
+        self._deleted: set[int] = set()  # threads deleted on Discord while running
         self._record_events_path = record_events_path
         self._record_file: TextIO | None = None
         self._started = False
@@ -203,7 +205,7 @@ class Bridge:
         self._held.clear()
         subscribable = self._store.subscribable_threads()
         for mapping in subscribable:
-            self._ensure_subscription(mapping)
+            self._ensure_subscription(mapping.thread_id)
         outbound = self._store.pending_outbound()
         for record in outbound:
             mapping = self._store.get_thread_by_session(record.session_id)
@@ -227,7 +229,7 @@ class Bridge:
         cancelled mid-flight stays ``sending``; the next start turns it into ``unknown``.
         """
         self._stopping.set()
-        subscriptions = list(self._subscriptions.values())
+        subscriptions = [*self._subscriptions.values(), *self._closing]
         for task in subscriptions:
             task.cancel()
         await asyncio.gather(*subscriptions, return_exceptions=True)
@@ -369,7 +371,7 @@ class Bridge:
                     extra={**fields, "attempt": attempt, "state": "unknown"},
                 )
                 # The side chat may exist now, so follow it like a sent one.
-                self._ensure_subscription(mapping)
+                self._ensure_subscription(msg.thread_id)
                 await self._warn(msg.thread_id, msg.message_id)
                 return
             self._store.mark_inbound_sent(msg.message_id, ack.message_id)
@@ -382,7 +384,7 @@ class Bridge:
                     "muse_message_id": ack.message_id,
                 },
             )
-            self._ensure_subscription(mapping)
+            self._ensure_subscription(msg.thread_id)
             return
 
     async def _warn(self, thread_id: int, message_id: int) -> None:
@@ -406,16 +408,76 @@ class Bridge:
             return True
         return False
 
+    # --- thread lifecycle -----------------------------------------------------------------
+
+    def handle_thread_update(self, thread_id: int, *, closed: bool) -> None:
+        """A thread of the bridged forum changed; ``closed``: it is archived or locked.
+
+        A closed thread's mapping becomes ``archived`` and its subscription is closed (replies
+        already taken are still posted). One opened again becomes ``active`` and is followed
+        again if its side chat may exist. Threads never bridged are ignored.
+        """
+        mapping = self._store.get_thread(thread_id)
+        if mapping is None:
+            return
+        fields = {"thread_id": thread_id, "session_id": mapping.session_id}
+        if closed:
+            if mapping.status != "archived":
+                self._store.set_thread_status(thread_id, "archived")
+                log.info("thread archived", extra={**fields, "state": "archived"})
+            self._close_subscription(mapping.session_id, "archived")
+            return
+        if mapping.status == "active":
+            return  # renamed, or another change that does not concern the bridge
+        self._store.set_thread_status(thread_id, "active")
+        log.info("thread unarchived", extra={**fields, "state": "active"})
+        # Before start() nothing is followed yet: start() subscribes every subscribable thread,
+        # and a subscription opened earlier would take replies start() posts again.
+        if self._started and self._store.is_subscribable(thread_id):
+            self._ensure_subscription(thread_id)
+
+    def handle_thread_delete(self, thread_id: int) -> None:
+        """A thread of the bridged forum was deleted: archive its mapping, close its
+        subscription, and fail its replies still to be posted instead of trying them."""
+        mapping = self._store.get_thread(thread_id)
+        if mapping is None:
+            return
+        self._deleted.add(thread_id)
+        if mapping.status != "archived":
+            self._store.set_thread_status(thread_id, "archived")
+        log.info(
+            "thread deleted",
+            extra={"thread_id": thread_id, "session_id": mapping.session_id, "state": "archived"},
+        )
+        self._close_subscription(mapping.session_id, "deleted")
+
     # --- Muse -> Discord ------------------------------------------------------------------
 
-    def _ensure_subscription(self, mapping: ThreadMapping) -> None:
+    def _ensure_subscription(self, thread_id: int) -> None:
+        """Follow the thread's side chat unless it is followed already or not ``active``."""
         if self._stopping.is_set():
+            return
+        mapping = self._store.get_thread(thread_id)
+        if mapping is None or mapping.status != "active":
             return
         task = self._subscriptions.get(mapping.session_id)
         if task is not None and not task.done():
             return
         self._subscriptions[mapping.session_id] = asyncio.create_task(
             self._follow(mapping.thread_id, mapping.session_id)
+        )
+
+    def _close_subscription(self, session_id: str, reason: str) -> None:
+        """Cancel the side chat's subscription. Replies it took are posted all the same."""
+        task = self._subscriptions.pop(session_id, None)
+        if task is None or task.done():
+            return
+        task.cancel()
+        # stop() waits for it too.
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+        log.info(
+            "closing the muse subscription", extra={"session_id": session_id, "reason": reason}
         )
 
     async def _follow(self, thread_id: int, session_id: str) -> None:
@@ -525,6 +587,13 @@ class Bridge:
         posted = len(record.discord_message_ids)
         fields = {"thread_id": thread_id, "session_id": record.session_id, "muse_message_id": key}
         while posted < len(chunks):
+            if thread_id in self._deleted:
+                self._store.mark_outbound_failed(key, "the thread was deleted")
+                log.warning(
+                    "not posting the reply: its thread was deleted",
+                    extra={**fields, "state": "failed"},
+                )
+                return
             try:
                 message_id = await self._discord.post(
                     thread_id, chunks[posted], nonce=chunk_nonce(key, posted)
