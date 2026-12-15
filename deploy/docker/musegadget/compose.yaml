@@ -1,0 +1,129 @@
+# Docker Compose example: musegadget and the bot, both in containers.
+#
+# EXAMPLE, NOT TESTED AGAINST A REAL MUSE. README.md in this directory has the
+# steps (SDK token, pairing, start) and what has and hasn't been checked;
+# docs/research/2026-12-16-musegadget-in-docker.md has the reasons.
+#
+# Muse runs its commands (system.run, file.read, file.write) as the `muse`
+# account inside the musegadget container, so they see that container's files,
+# not the host's. They still share its network: see "守れないもの" in the
+# research note.
+#
+# Use this file instead of ../compose.yaml, not together with it: the bridge
+# here has the same container name, so Docker refuses to create it while that
+# one exists (run `docker compose down` in .. first). Stop musegadget on the
+# host too (README.md): only one process may use a pairing at a time, and a
+# host gadget left running keeps Muse's shell on the host.
+
+name: muse-discord-bridge-contained
+
+services:
+  musegadget:
+    build: .
+    image: musegadget:local
+    environment:
+      # The account Muse's commands run as; the image makes it, without sudo.
+      MUSEGADGET_RUN_AS: muse
+    volumes:
+      # identity.json, pairing.json, sdk_token: the device's credentials.
+      # Root-only inside the container; on the host, anyone who can use Docker
+      # can read them. Back it up as a secret, or not at all.
+      - musegadget-state:/var/lib/musegadget
+      # The socket. musegadget makes a new one each time it starts; the bot
+      # sees it because both mount the same volume, not a copy of the inode.
+      - musegadget-socket:/run/musegadget
+      # Muse's working directory (the account's home), kept across restarts.
+      - muse-home:/home/muse
+
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777,nosuid,nodev
+    # Root in the container needs only these: CHOWN to give the socket to the
+    # muse group, SETUID/SETGID to drop to muse for each command, KILL to stop
+    # a command that ran out of time. No DAC_OVERRIDE: root can't read muse's
+    # files, and muse can't read root's.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - KILL
+    security_opt:
+      - no-new-privileges:true
+    # Muse can start any process as muse; keep a runaway command from taking
+    # the host down with it. The limits cover musegadget and every command it
+    # runs together (one cgroup). Adjust to what you let Muse do.
+    pids_limit: 512
+    mem_limit: 1g
+    cpus: 2
+
+    # Like the SDK's systemd unit (Restart=always). Exit 78 means the trust
+    # store needs fixing (rebuild the image); restarting doesn't help, but
+    # compose can't make an exception for one status.
+    restart: unless-stopped
+    # On SIGTERM musegadget closes the session; running commands are killed.
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+  bridge:
+    build:
+      context: ../../..
+      dockerfile: deploy/docker/Dockerfile
+    # The same tag as ../compose.yaml: building here rebuilds that image too.
+    image: muse-discord-bridge:local
+    # The same name as ../compose.yaml's bridge, on purpose: two bridges with
+    # one token and one database would forward every post twice, and Docker
+    # won't create a second container with this name.
+    container_name: muse-discord-bridge
+    depends_on:
+      - musegadget
+    # The settings and the bot token, as in ../compose.yaml (README.md "設定").
+    env_file:
+      - /etc/muse-discord-bridge/env
+    environment:
+      BRIDGE_DB_PATH: /data/bridge.sqlite3
+      MUSEGADGET_SOCKET: /run/musegadget/musegadget.sock
+    # The socket is root:muse, mode 0660; muse is GID 10002 in the musegadget
+    # image. Both containers use the same user namespace, so this is right
+    # with rootless Docker too (unlike the host socket's GID in ../compose.yaml).
+    group_add:
+      - "10002"
+    volumes:
+      # Read-only still lets the bot connect to the socket.
+      - type: volume
+        source: musegadget-socket
+        target: /run/musegadget
+        read_only: true
+      - bridge-data:/data
+
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: on-failure
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+volumes:
+  musegadget-state:
+  musegadget-socket:
+  muse-home:
+  # The database volume ../compose.yaml made (its default project name), so
+  # the bot keeps its thread <-> side chat mapping. Whether the side chats
+  # still answer depends on the gadget: README.md, "3. ペアリングする". New
+  # setup: create it first with `docker volume create muse-discord-bridge_bridge-data`.
+  bridge-data:
+    external: true
+    name: muse-discord-bridge_bridge-data
