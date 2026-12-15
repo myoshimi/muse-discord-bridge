@@ -14,6 +14,7 @@ import pytest
 from muse_discord_bridge.muse.events import (
     MAX_REPLY_CHARS,
     MAX_TEXT_BYTES,
+    AssistantCorrection,
     AssistantReply,
     ReplyAssembler,
     event_message_id,
@@ -142,8 +143,9 @@ def test_assistant_row_alone_is_emitted():
 
 
 def test_row_after_done_for_the_same_message_is_not_emitted_again():
+    """A row with other text is a correction (see below), never a second reply."""
     assembler = ReplyAssembler(SESSION)
-    replies = feed_all(
+    items = feed_all(
         assembler,
         [
             ev("delta.message_start", 1, session_id=SESSION, message_id="m1"),
@@ -152,6 +154,7 @@ def test_row_after_done_for_the_same_message_is_not_emitted_again():
             ev("message.assistant", 7, session_id=SESSION, message_id="m1", display_text="row"),
         ],
     )
+    replies = [i for i in items if isinstance(i, AssistantReply)]
     assert [r.text for r in replies] == ["streamed"]
 
 
@@ -670,15 +673,79 @@ def test_max_tracked_must_be_positive(max_tracked):
         ReplyAssembler(SESSION, max_tracked=max_tracked)
 
 
-def test_a_correction_after_emitting_is_logged_not_emitted(caplog):
+def test_a_changed_row_after_emitting_is_a_correction():
+    assembler = ReplyAssembler(SESSION)
+    assert assembler.feed(final_row(display_text="first"))
+    assert assembler.feed(final_row(display_text="corrected")) == [
+        AssistantCorrection(session_id=SESSION, message_id="m1", text="corrected")
+    ]
+
+
+def test_a_row_after_done_with_other_text_is_a_correction():
+    assembler = ReplyAssembler(SESSION)
+    items = feed_all(
+        assembler,
+        [
+            ev("delta.message_start", 1, session_id=SESSION, message_id="m1"),
+            ev("delta.text_append", 2, session_id=SESSION, message_id="m1", text="draft"),
+            ev("delta.message_done", 3, session_id=SESSION, message_id="m1"),
+            ev("message.assistant", 7, session_id=SESSION, message_id="m1", display_text="fixed"),
+        ],
+    )
+    assert [type(i).__name__ for i in items] == ["AssistantReply", "AssistantCorrection"]
+    assert items[1].text == "fixed"
+
+
+@pytest.mark.parametrize("text", ["first", "  first\n", "first\x07"])
+def test_a_row_with_the_same_cleaned_text_is_not_a_correction(text):
+    assembler = ReplyAssembler(SESSION)
+    assert assembler.feed(final_row(display_text="first"))
+    assert assembler.feed(final_row(display_text=text)) == []
+
+
+def test_a_correction_back_to_an_earlier_text_is_a_correction_again():
+    assembler = ReplyAssembler(SESSION)
+    texts = ["a", "b", "b", "a"]
+    items = feed_all(assembler, [final_row(display_text=t) for t in texts])
+    assert [i.text for i in items] == ["a", "b", "a"]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        final_row(display_text=""),
+        final_row(display_text="draft", display_text_ready=False),
+        final_row(display_text="user", role="user"),
+    ],
+)
+def test_empty_not_ready_or_user_rows_are_not_corrections(row):
+    assembler = ReplyAssembler(SESSION)
+    assert assembler.feed(final_row(display_text="first"))
+    assert assembler.feed(row) == []
+
+
+def test_a_done_event_after_emitting_is_not_a_correction():
+    assembler = ReplyAssembler(SESSION)
+    assert assembler.feed(final_row(display_text="first"))
+    done = ev("delta.message_done", session_id=SESSION, message_id="m1", display_text="other")
+    assert assembler.feed(done) == []
+
+
+def test_a_long_correction_is_cut_with_a_note():
+    assembler = ReplyAssembler(SESSION)
+    assert assembler.feed(final_row(display_text="first"))
+    [correction] = assembler.feed(final_row(display_text="字" * (MAX_REPLY_CHARS + 1)))
+    assert correction.text == "字" * MAX_REPLY_CHARS + "\n…(長すぎるため省略)"
+
+
+def test_a_correction_is_logged_without_its_text(caplog):
     assembler = ReplyAssembler(SESSION)
     assert assembler.feed(final_row(display_text="first"))
     with caplog.at_level(logging.DEBUG, logger="muse_discord_bridge.muse.events"):
-        assert assembler.feed(final_row(display_text="corrected")) == []
+        assert assembler.feed(final_row(display_text="直した本文"))
     [record] = caplog.records
-    assert record.levelno == logging.DEBUG
     assert record.muse_message_id == "m1"
-    assert "corrected" not in record.getMessage()
+    assert "直した本文" not in record.getMessage()
 
 
 # --- review of #23: no truncated or lost replies ---------------------------------
