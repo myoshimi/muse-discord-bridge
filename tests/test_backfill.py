@@ -17,7 +17,7 @@ import pytest
 
 from muse_discord_bridge.bridge import Backoff, Bridge, Timing
 from muse_discord_bridge.discord_io.access import AccessPolicy
-from muse_discord_bridge.discord_io.backfill import Backfill
+from muse_discord_bridge.discord_io.backfill import Backfill, ThreadStateSync
 from muse_discord_bridge.discord_io.bot import BridgeBot
 from muse_discord_bridge.discord_io.models import ForumMessage, to_forum_message
 from muse_discord_bridge.muse.client import MuseClient
@@ -695,4 +695,261 @@ async def test_a_post_read_back_from_an_archived_thread_is_sent_but_not_followed
             await asyncio.sleep(0.002)
     await asyncio.sleep(0.02)
     assert store.get_thread(thread.id).status == "archived"
+    assert [r for r in fake.requests if r.get("op") == "subscribe_chat"] == []
+
+
+# --- a thread reopened by a live post (#48) ---------------------------------------------------
+
+
+async def test_a_thread_a_live_post_reopened_meanwhile_is_not_reported_closed(
+    bot, forum, received, monkeypatch
+):
+    # The archived listing is stale once a live post unarchived the thread (the cache has it
+    # open): reporting it closed would put the mapping back to archived.
+    thread = forum.add_thread(created=at(10), archived_at=at(1))
+    thread.starter()
+    reopened = HistoryThread(created=at(10), guild=thread.guild)
+    reopened.id = thread.id  # the cache's copy of the same thread, now open
+    monkeypatch.setattr(
+        bot,
+        "get_channel",
+        lambda channel_id: {forum.id: forum, thread.id: reopened}.get(channel_id),
+    )
+    events: list[int] = []
+
+    await make_backfill(
+        bot,
+        received,
+        on_thread_update=lambda thread_id, *, closed: events.append(thread_id),
+    ).run()
+
+    assert len(received.messages) == 1
+    assert events == []
+
+
+# --- threads closed or deleted while the bot was down (#38) -----------------------------------
+
+GONE_ID = 9_000_000_000_000_001
+
+
+def make_sync(bot: BridgeBot, thread_ids: list[int], **kwargs: Any) -> ThreadStateSync:
+    kwargs.setdefault("on_thread_update", lambda thread_id, *, closed: None)
+    kwargs.setdefault("on_thread_delete", lambda thread_id: None)
+    kwargs.setdefault("retry", Backoff(0.001, 0.002))
+    kwargs.setdefault("max_attempts", 3)
+    kwargs.setdefault("timeout_s", 60.0)
+    return ThreadStateSync(
+        bot, forum_channel_id=FORUM_CHANNEL_ID, thread_ids=lambda: thread_ids, **kwargs
+    )
+
+
+def not_found() -> discord.NotFound:
+    return http_error(discord.NotFound, 404)  # type: ignore[return-value]
+
+
+@pytest.fixture
+def channels(bot, forum, monkeypatch) -> dict[int, Any]:
+    """The client's cache (``get_channel``) and what REST ``fetch_channel`` answers: an
+    exception to raise, or a channel."""
+    cache: dict[int, Any] = {}
+    rest: dict[int, Any] = {}
+    fetched: list[int] = []
+
+    async def fetch_channel(channel_id: int) -> Any:
+        fetched.append(channel_id)
+        answer = rest.get(channel_id, not_found())
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: cache.get(channel_id))
+    monkeypatch.setattr(bot, "fetch_channel", fetch_channel)
+    return SimpleNamespace(cache=cache, rest=rest, fetched=fetched)  # type: ignore[return-value]
+
+
+def a_thread(forum: FakeForum, *, archived: bool = False, locked: bool = False) -> HistoryThread:
+    thread = HistoryThread(created=at(10), guild=forum.guild)
+    thread.archived = archived
+    thread.locked = locked
+    return thread
+
+
+async def test_an_open_cached_thread_needs_no_request_and_no_event(bot, forum, channels):
+    thread = a_thread(forum)
+    channels.cache[thread.id] = thread
+    events: list[Any] = []
+
+    await make_sync(
+        bot,
+        [thread.id],
+        on_thread_update=lambda thread_id, *, closed: events.append((thread_id, closed)),
+        on_thread_delete=lambda thread_id: events.append(thread_id),
+    ).run()
+
+    assert events == []
+    assert channels.fetched == []
+
+
+@pytest.mark.parametrize("how", ["archived", "locked"])
+async def test_a_thread_closed_while_down_is_reported_closed(bot, forum, channels, how):
+    thread = a_thread(forum, archived=how == "archived", locked=how == "locked")
+    channels.cache[thread.id] = thread  # discord.py can still cache a locked thread
+    events: list[tuple[int, bool]] = []
+
+    await make_sync(
+        bot,
+        [thread.id],
+        on_thread_update=lambda thread_id, *, closed: events.append((thread_id, closed)),
+    ).run()
+
+    assert events == [(thread.id, True)]
+
+
+async def test_a_mapped_thread_missing_from_the_cache_is_fetched(bot, forum, channels):
+    archived = a_thread(forum, archived=True)
+    channels.rest[archived.id] = archived
+    open_thread = a_thread(forum)
+    channels.rest[open_thread.id] = open_thread
+    events: list[tuple[int, bool]] = []
+
+    await make_sync(
+        bot,
+        [archived.id, open_thread.id],
+        on_thread_update=lambda thread_id, *, closed: events.append((thread_id, closed)),
+    ).run()
+
+    assert channels.fetched == [archived.id, open_thread.id]
+    assert events == [(archived.id, True)]
+
+
+async def test_a_thread_discord_does_not_know_is_reported_deleted(bot, channels):
+    deleted: list[int] = []
+
+    await make_sync(bot, [GONE_ID], on_thread_delete=deleted.append).run()
+
+    assert deleted == [GONE_ID]
+
+
+async def test_a_thread_the_bot_may_not_see_is_not_taken_for_deleted(bot, channels, caplog):
+    channels.rest[GONE_ID] = http_error(discord.Forbidden, 403)
+    deleted: list[int] = []
+
+    await make_sync(bot, [GONE_ID], on_thread_delete=deleted.append).run()
+
+    assert deleted == []
+    assert warnings_of(caplog, "could not check a thread's state")
+
+
+async def test_a_transient_error_is_retried_then_the_thread_is_deleted(bot, channels):
+    channels.rest[GONE_ID] = http_error(discord.DiscordServerError, 503)
+    deleted: list[int] = []
+    sync = make_sync(bot, [GONE_ID], on_thread_delete=deleted.append)
+    original = bot.fetch_channel
+    calls = 0
+
+    async def flaky(channel_id: int) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise http_error(discord.DiscordServerError, 503)
+        return await original(channel_id)
+
+    bot.fetch_channel = flaky  # type: ignore[method-assign]
+    channels.rest.clear()  # now a 404
+    await sync.run()
+
+    assert calls == 2
+    assert deleted == [GONE_ID]
+
+
+async def test_when_discord_stays_unreachable_the_check_gives_up_with_a_warning(
+    bot, forum, channels, caplog
+):
+    first, second = a_thread(forum), a_thread(forum)
+    channels.rest[first.id] = http_error(discord.DiscordServerError, 503)
+    channels.rest[second.id] = http_error(discord.DiscordServerError, 503)
+    deleted: list[int] = []
+
+    await make_sync(
+        bot, [first.id, second.id], on_thread_delete=deleted.append, max_attempts=2
+    ).run()
+
+    assert deleted == []
+    assert len(channels.fetched) == 2  # the second thread was not tried
+    assert warnings_of(caplog, "giving up the thread state check")
+
+
+async def test_threads_of_other_forums_and_non_threads_are_left_alone(bot, forum, channels):
+    elsewhere = a_thread(forum)
+    elsewhere.parent_id = FORUM_CHANNEL_ID + 1
+    elsewhere.archived = True
+    channels.cache[elsewhere.id] = elsewhere
+    channels.rest[GONE_ID] = SimpleNamespace(id=GONE_ID)  # a text channel, not a thread
+    events: list[Any] = []
+
+    await make_sync(
+        bot,
+        [elsewhere.id, GONE_ID],
+        on_thread_update=lambda thread_id, *, closed: events.append(thread_id),
+        on_thread_delete=lambda thread_id: events.append(thread_id),
+    ).run()
+
+    assert events == []
+
+
+async def test_a_thread_state_check_that_takes_too_long_is_cut_short(bot, forum, channels, caplog):
+    thread = a_thread(forum)
+    hang = asyncio.Event()
+
+    async def slow(channel_id: int) -> Any:
+        await hang.wait()
+
+    bot.fetch_channel = slow  # type: ignore[method-assign]
+
+    await asyncio.wait_for(make_sync(bot, [thread.id], timeout_s=0.05).run(), 2)
+
+    assert warnings_of(caplog, "the thread state check took too long; the rest is left as it was")
+
+
+async def test_nothing_is_checked_once_stopping(bot, forum, channels):
+    stopping = asyncio.Event()
+    stopping.set()
+
+    await make_sync(bot, [GONE_ID], stopping=stopping).run()
+
+    assert channels.fetched == []
+
+
+async def test_closed_and_deleted_threads_are_not_subscribed_and_failed_at_start(
+    bot, forum, channels, store, real_bridge
+):
+    # End to end: the mapping turns archived before start(), so nothing subscribes to it, and
+    # a reply waiting for a deleted thread fails without a post.
+    bridge, fake, port = real_bridge
+    closed = a_thread(forum, archived=True)
+    channels.cache[closed.id] = closed
+    for thread_id in (closed.id, GONE_ID):
+        store.ensure_thread(
+            thread_id=thread_id, forum_channel_id=FORUM_CHANNEL_ID, guild_id=1, title="t"
+        )
+        message = snowflake(at(5))
+        store.accept_inbound(message, thread_id)
+        store.mark_inbound_sending(message)
+        store.mark_inbound_sent(message, "m")
+    sync = ThreadStateSync(
+        bot,
+        forum_channel_id=FORUM_CHANNEL_ID,
+        thread_ids=lambda: [m.thread_id for m in store.active_threads()],
+        on_thread_update=bridge.handle_thread_update,
+        on_thread_delete=bridge.handle_thread_delete,
+        retry=Backoff(0.001, 0.002),
+        max_attempts=3,
+        timeout_s=5.0,
+    )
+
+    await sync.run()
+    await bridge.start()
+
+    assert store.get_thread(closed.id).status == "archived"
+    assert store.get_thread(GONE_ID).status == "archived"
     assert [r for r in fake.requests if r.get("op") == "subscribe_chat"] == []

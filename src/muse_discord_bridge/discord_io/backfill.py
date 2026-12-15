@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -189,7 +189,7 @@ class Backfill:
             # No await from here to the next thread: a time-out never splits a thread's posts.
             self._threads_left -= 1
             handed = sum(1 for post in found.posts if self._on_forum_message(post))
-            if handed and (thread.archived or thread.locked):
+            if handed and self._still_closed(thread):
                 # Taking a post makes the mapping active again (a live post unarchives its
                 # thread); this one is still closed, so its side chat is not followed (#18).
                 self._on_thread_update(thread.id, closed=True)
@@ -208,6 +208,14 @@ class Backfill:
             "backfill finished",
             extra={"threads": read, "old_threads": old_threads, "relayed": relayed},
         )
+
+    def _still_closed(self, thread: discord.Thread) -> bool:
+        """Whether the thread is archived or locked now. ``thread`` may be a stale listing
+        (#48): a live post can have reopened it since, and the cache then holds it open."""
+        if not (thread.archived or thread.locked):
+            return False
+        live = self._client.get_channel(thread.id)
+        return not (isinstance(live, discord.Thread) and not (live.archived or live.locked))
 
     async def _archived(self, forum: Any, cutoff: datetime) -> list[discord.Thread]:
         """The forum's threads archived since ``cutoff`` (Discord lists the newest first)."""
@@ -259,23 +267,138 @@ class Backfill:
     ) -> T:
         """``call()``, again after transient Discord errors; :class:`_GaveUp` when it fails
         for good or the attempts run out."""
-        attempt = 0
-        while True:
-            attempt += 1
-            try:
-                return await call()
-            except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
-                error = _discord_error(exc)
-            if error.permanent or attempt >= self._max_attempts:
-                raise _GaveUp(error, attempt)
-            delay = self._retry.delay(attempt)
-            log.info(
-                "will read back again",
-                extra={**fields, "attempt": attempt, "delay_s": round(delay, 3)},
+        return await _retry_discord(
+            call,
+            fields,
+            retry=self._retry,
+            max_attempts=self._max_attempts,
+            stopping=self._stopping,
+            what="read back",
+        )
+
+
+async def _retry_discord[T](
+    call: Callable[[], Awaitable[T]],
+    fields: Mapping[str, object],
+    *,
+    retry: Backoff,
+    max_attempts: int,
+    stopping: asyncio.Event,
+    what: str,
+) -> T:
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return await call()
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            cause = exc
+            error = _discord_error(exc)
+        if error.permanent or attempt >= max_attempts:
+            raise _GaveUp(error, attempt) from cause
+        delay = retry.delay(attempt)
+        log.info(
+            f"will {what} again",
+            extra={**fields, "attempt": attempt, "delay_s": round(delay, 3)},
+        )
+        try:
+            async with asyncio.timeout(delay):
+                await stopping.wait()
+        except TimeoutError:
+            continue
+        raise _Stopping
+
+
+class ThreadStateSync:
+    """Applies what happened to mapped threads while the bot was down (issue #38).
+
+    ``thread_ids()`` lists the threads the bridge still treats as active. After ``on_ready``
+    the forum's active threads are in discord.py's cache, so a listed thread that is not
+    there is archived, locked or deleted: fetch it once. An archived or locked thread goes to
+    ``on_thread_update(closed=True)``; Discord's 404 means deleted, to ``on_thread_delete``.
+    Any other refusal (403, say) proves nothing, so that thread is left as it is. Like the
+    backfill it never raises, is cut short after ``timeout_s`` and retries transient errors.
+    """
+
+    def __init__(
+        self,
+        client: BridgeBot,
+        *,
+        forum_channel_id: int,
+        thread_ids: Callable[[], Iterable[int]],
+        on_thread_update: Callable[..., object],
+        on_thread_delete: Callable[[int], object],
+        retry: Backoff,
+        max_attempts: int,
+        timeout_s: float,
+        stopping: asyncio.Event | None = None,
+    ) -> None:
+        self._client = client
+        self._forum_channel_id = forum_channel_id
+        self._thread_ids = thread_ids
+        self._on_thread_update = on_thread_update
+        self._on_thread_delete = on_thread_delete
+        self._retry = retry
+        self._max_attempts = max_attempts
+        self._timeout_s = timeout_s
+        self._stopping = stopping or asyncio.Event()
+
+    async def run(self) -> None:
+        if self._stopping.is_set():
+            return
+        try:
+            async with asyncio.timeout(self._timeout_s):
+                try:
+                    await self._run()
+                except _Stopping:
+                    log.info("thread state check stopped")
+                except Exception:
+                    log.exception("thread state check broke")
+        except TimeoutError:
+            log.warning(
+                "the thread state check took too long; the rest is left as it was",
+                extra={"timeout_s": self._timeout_s},
             )
-            try:
-                async with asyncio.timeout(delay):
-                    await self._stopping.wait()
-            except TimeoutError:
+
+    async def _run(self) -> None:
+        closed = deleted = unknown = 0
+        for thread_id in list(self._thread_ids()):
+            if self._stopping.is_set():
+                raise _Stopping
+            channel = self._client.get_channel(thread_id)
+            fields = {"thread_id": thread_id}
+            if channel is None:
+                try:
+                    channel = await _retry_discord(
+                        lambda i=thread_id: self._client.fetch_channel(i),
+                        fields,
+                        retry=self._retry,
+                        max_attempts=self._max_attempts,
+                        stopping=self._stopping,
+                        what="check the thread",
+                    )
+                except _GaveUp as exc:
+                    if isinstance(exc.__cause__, discord.NotFound):
+                        deleted += 1
+                        self._on_thread_delete(thread_id)
+                        continue
+                    log.warning(
+                        "could not check a thread's state",
+                        extra={**fields, "attempt": exc.attempt, "error": str(exc)},
+                    )
+                    unknown += 1
+                    if exc.error.permanent:
+                        continue
+                    log.warning("giving up the thread state check")
+                    break
+            if not isinstance(channel, discord.Thread):
                 continue
-            raise _Stopping
+            if channel.parent_id != self._forum_channel_id:
+                continue
+            if channel.archived or channel.locked:
+                closed += 1
+                self._on_thread_update(thread_id, closed=True)
+        log.info(
+            "thread state checked",
+            extra={"closed": closed, "deleted": deleted, "unknown": unknown},
+        )

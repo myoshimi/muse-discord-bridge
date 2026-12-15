@@ -284,3 +284,42 @@ async def test_the_edit_corrections_setting_reaches_the_bridge(settings, monkeyp
     await app.run(replace(settings, edit_corrections=enabled), bot_factory=FakeBot)
 
     assert seen["edit_corrections"] is enabled
+
+
+async def test_threads_closed_or_deleted_while_down_are_applied_before_the_read_back(
+    settings, monkeypatch
+):
+    # Issue #38: first the thread states, then the backfill, then start (which subscribes).
+    with Store(settings.db_path) as store:
+        store.ensure_thread(thread_id=1000, forum_channel_id=100, guild_id=10, title="質問")
+        store.ensure_thread(thread_id=1001, forum_channel_id=100, guild_id=10, title="別")
+        store.set_thread_status(1001, "archived")
+    order: list[str] = []
+    seen: dict[str, Any] = {}
+
+    async def sync_run(self) -> None:
+        order.append("sync")
+        seen["ids"] = list(self._thread_ids())
+        seen["timeout_s"] = self._timeout_s
+
+    async def backfill_run(self) -> None:
+        order.append("backfill")
+
+    real_start = app.Bridge.start
+
+    async def start(self) -> None:
+        order.append("start")
+        await real_start(self)
+
+    monkeypatch.setattr(app.ThreadStateSync, "run", sync_run)
+    monkeypatch.setattr(app.Backfill, "run", backfill_run)
+    monkeypatch.setattr(app.Bridge, "start", start)
+    running = asyncio.create_task(app.run(settings, bot_factory=FakeBot))
+    await asyncio.wait_for(_until(lambda: bool(FakeBot.instances)), 2)
+    await asyncio.wait_for(FakeBot.instances[0].ready.wait(), 2)
+
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert await asyncio.wait_for(running, 5) == 0
+    assert order == ["sync", "backfill", "start"]
+    assert seen == {"ids": [1000], "timeout_s": 90.0}

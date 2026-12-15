@@ -19,7 +19,7 @@ import discord
 from muse_discord_bridge.bridge import Bridge, Timing
 from muse_discord_bridge.config import Settings
 from muse_discord_bridge.discord_io.access import AccessPolicy
-from muse_discord_bridge.discord_io.backfill import Backfill
+from muse_discord_bridge.discord_io.backfill import Backfill, ThreadStateSync
 from muse_discord_bridge.discord_io.bot import BridgeBot, DiscordClientPort
 from muse_discord_bridge.muse.client import MuseClient
 from muse_discord_bridge.store import Store, StoreError
@@ -57,6 +57,9 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         assert bridge is not None
         try:
             # Before start: the posts read back are held, and start queues them in turn.
+            # Threads closed or deleted while down first (#38): the read back then does not
+            # reopen them, and start() does not subscribe to them.
+            await thread_state.run()
             await backfill.run()
             await bridge.start()
         except Exception:
@@ -99,6 +102,20 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         ),
         max_messages=settings.backfill_max_messages,
         max_age=timedelta(hours=settings.backfill_max_age_hours),
+        retry=Timing().send_retry,
+        max_attempts=settings.send_max_attempts,
+        timeout_s=settings.backfill_timeout_s,
+        stopping=stop,
+    )
+
+    thread_state = ThreadStateSync(
+        bot,
+        forum_channel_id=settings.discord_forum_channel_id,
+        thread_ids=lambda: [m.thread_id for m in store.active_threads()],
+        on_thread_update=lambda thread_id, *, closed: bridge.handle_thread_update(
+            thread_id, closed=closed
+        ),
+        on_thread_delete=lambda thread_id: bridge.handle_thread_delete(thread_id),
         retry=Timing().send_retry,
         max_attempts=settings.send_max_attempts,
         timeout_s=settings.backfill_timeout_s,
