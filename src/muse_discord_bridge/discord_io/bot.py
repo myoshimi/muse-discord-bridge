@@ -1,0 +1,179 @@
+"""The discord.py client: hands forum posts to the bridge, and the bridge's DiscordPort.
+
+Everything that touches discord.py objects lives here and in ``filters`` / ``models``;
+the bridge core sees only :class:`ForumMessage` and :class:`DiscordClientPort`.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Awaitable, Callable
+
+import aiohttp
+import discord
+
+from muse_discord_bridge.bridge import DiscordError
+from muse_discord_bridge.discord_io.access import AccessPolicy
+from muse_discord_bridge.discord_io.filters import skip_reason
+from muse_discord_bridge.discord_io.models import ForumMessage, to_forum_message
+
+log = logging.getLogger(__name__)
+
+_NETWORK_ERRORS = (aiohttp.ClientError, OSError)  # OSError includes TimeoutError
+
+
+def _intents() -> discord.Intents:
+    intents = discord.Intents.none()
+    intents.guilds = True
+    intents.guild_messages = True
+    intents.message_content = True  # privileged: enable it in the Developer Portal
+    return intents
+
+
+class BridgeBot(discord.Client):
+    """Hands each post of the bridged forum to ``on_forum_message``.
+
+    ``on_first_ready`` runs once, on the first ``on_ready`` (not on reconnects): the
+    bridge's startup work needs Discord to be ready.
+    """
+
+    def __init__(
+        self,
+        *,
+        forum_channel_id: int,
+        policy: AccessPolicy,
+        on_forum_message: Callable[[ForumMessage], object],
+        on_first_ready: Callable[[], Awaitable[None]],
+    ) -> None:
+        super().__init__(intents=_intents(), allowed_mentions=discord.AllowedMentions.none())
+        self._forum_channel_id = forum_channel_id
+        self._policy = policy
+        self._on_forum_message = on_forum_message
+        self._on_first_ready = on_first_ready
+        self._was_ready = False
+
+    async def on_ready(self) -> None:
+        if self._was_ready:
+            log.info("discord ready again")
+            return
+        self._was_ready = True
+        log.info(
+            "discord ready",
+            extra={"user_id": self.user.id if self.user else None, "guilds": len(self.guilds)},
+        )
+        await self._on_first_ready()
+
+    async def on_message(self, message: discord.Message) -> None:
+        reason = self._skip_reason(message)
+        if reason == "not_a_thread" and await self._resolve_thread(message):
+            reason = self._skip_reason(message)
+        if reason is None:
+            reason = self._policy.denial_reason(message.author)
+            if reason is not None:
+                log.info(
+                    "not relaying a post",
+                    extra={
+                        "message_id": message.id,
+                        "author_id": message.author.id,
+                        "reason": reason,
+                    },
+                )
+                return
+        if reason is not None:
+            log.debug("not relaying a message", extra={"message_id": message.id, "reason": reason})
+            return
+        forum_message = to_forum_message(message)
+        log.info(
+            "forum post received",
+            extra={
+                "thread_id": forum_message.thread_id,
+                "message_id": forum_message.message_id,
+                "length": len(forum_message.content),
+                "attachments": len(forum_message.attachments),
+            },
+        )
+        self._on_forum_message(forum_message)
+
+    def _skip_reason(self, message: discord.Message) -> str | None:
+        return skip_reason(
+            message,
+            forum_channel_id=self._forum_channel_id,
+            bot_user_id=self.user.id if self.user else None,
+        )
+
+    async def _resolve_thread(self, message: discord.Message) -> bool:
+        """Put the real thread on a message whose thread is not cached yet.
+
+        A forum post's first message can arrive before the thread itself, and discord.py
+        then gives it a ``PartialMessageable``. True if the channel turned out to be a thread.
+        """
+        channel = message.channel
+        if not isinstance(channel, discord.PartialMessageable) or channel.guild_id is None:
+            return False
+        thread = self.get_channel(channel.id)
+        if thread is None:
+            try:
+                thread = await self.fetch_channel(channel.id)
+            except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+                log.warning(
+                    "could not look up the channel of a message",
+                    extra={"message_id": message.id, "channel_id": channel.id, "error": repr(exc)},
+                )
+                return False
+        if not isinstance(thread, discord.Thread):
+            return False
+        message.channel = thread
+        return True
+
+
+class DiscordClientPort:
+    """The bridge's :class:`~muse_discord_bridge.bridge.DiscordPort` over a discord.Client."""
+
+    def __init__(self, client: discord.Client) -> None:
+        self._client = client
+
+    async def fetch_message(self, thread_id: int, message_id: int) -> ForumMessage | None:
+        try:
+            thread = await self._thread(thread_id)
+            message = await thread.fetch_message(message_id)
+        except discord.NotFound:
+            return None
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+        return to_forum_message(message)
+
+    async def post(self, thread_id: int, content: str) -> int:
+        try:
+            thread = await self._thread(thread_id)
+            message = await thread.send(content, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+        return message.id
+
+    async def add_reaction(self, thread_id: int, message_id: int, emoji: str) -> None:
+        try:
+            thread = await self._thread(thread_id)
+            await thread.get_partial_message(message_id).add_reaction(emoji)
+        except (discord.HTTPException, *_NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+
+    async def _thread(self, thread_id: int) -> discord.Thread:
+        channel = self._client.get_channel(thread_id)
+        if channel is None:
+            channel = await self._client.fetch_channel(thread_id)
+        if not isinstance(channel, discord.Thread):
+            raise DiscordError(f"channel {thread_id} is not a thread", permanent=True)
+        return channel
+
+
+def _discord_error(exc: BaseException) -> DiscordError:
+    """5xx and network errors may pass; any other HTTP error (403, 404, …) will not.
+
+    discord.py already waits out rate limits (429) itself.
+    """
+    if isinstance(exc, discord.HTTPException):
+        return DiscordError(
+            f"discord answered HTTP {exc.status} ({type(exc).__name__})",
+            permanent=not 500 <= exc.status <= 599,
+        )
+    return DiscordError(f"discord could not be reached: {exc!r}", permanent=False)

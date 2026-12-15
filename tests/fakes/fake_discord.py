@@ -14,6 +14,7 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import discord
@@ -89,9 +90,20 @@ class FakeThread(discord.Thread):
         self.parent_id = parent_id
         self.guild = guild if guild is not None else FakeGuild()  # type: ignore[assignment]
         self.sent: list[tuple[str | None, dict[str, Any]]] = []
+        self.messages: dict[int, FakeMessage] = {}  # what fetch_message finds
 
     def __repr__(self) -> str:
         return f"<FakeThread id={self.id} name={self.name!r} parent_id={self.parent_id}>"
+
+    async def fetch_message(self, id: int, /) -> FakeMessage:  # type: ignore[override]
+        if id not in self.messages:
+            raise discord.NotFound(
+                SimpleNamespace(status=404, reason="Not Found"), "Unknown Message"
+            )
+        return self.messages[id]
+
+    def get_partial_message(self, message_id: int, /) -> FakeMessage:  # type: ignore[override]
+        return self.messages[message_id]
 
     async def send(self, content: str | None = None, **kwargs: Any) -> FakeMessage:  # type: ignore[override]
         self.sent.append((content, kwargs))
