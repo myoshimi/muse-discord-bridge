@@ -430,3 +430,13 @@ def test_repr_keeps_the_avatar_urls_query_and_credentials_out():
     assert "bot_avatar='https://images.example.com/bot.png'" in text
     assert "secret" not in text
     assert "bot_name_from_muse=True" in text
+
+
+def test_the_rebind_forum_flag_is_off_by_default_and_read():
+    assert load_settings(REQUIRED).rebind_forum is False
+    settings = load_settings({**REQUIRED, "BRIDGE_REBIND_FORUM": "true"})
+    assert settings.rebind_forum is True
+    assert "rebind_forum=True" in repr(settings)
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_REBIND_FORUM": "maybe"})
+    assert caught.value.problems == ["BRIDGE_REBIND_FORUM must be true or false"]

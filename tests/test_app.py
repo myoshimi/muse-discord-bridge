@@ -20,7 +20,7 @@ from muse_discord_bridge import app
 from muse_discord_bridge.config import Settings
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.logging_setup import JsonFormatter
-from muse_discord_bridge.store import Store
+from muse_discord_bridge.store import Binding, Store
 from tests.fakes.fake_discord import BOT_USER_ID, FakeClientUser, FakeMember
 from tests.fakes.fake_musegadget import FakeMusegadget
 from tests.fakes.fake_webhook import WEBHOOK_TOKEN, FakeForum, http_error
@@ -606,3 +606,84 @@ async def test_with_webhooks_on_the_webhook_gets_the_avatar(avatar_settings, fak
     os.kill(os.getpid(), signal.SIGTERM)
 
     assert await asyncio.wait_for(running, 5) == 0
+
+
+# --- the database belongs to one forum and instance name (#68) ---------------
+
+
+def _bound_to(settings: Settings, binding: Binding) -> None:
+    with Store(settings.db_path) as store:
+        store.bind(binding)
+
+
+@pytest.mark.parametrize(
+    "recorded",
+    [
+        Binding(forum_channel_id=200, instance_name=None),
+        Binding(forum_channel_id=100, instance_name="muse-b"),
+    ],
+)
+async def test_a_database_of_another_bridge_exits_2_before_discord(settings, json_logs, recorded):
+    _bound_to(settings, recorded)
+
+    code = await app.run(settings, bot_factory=FakeBot)
+
+    assert code == 2
+    assert FakeBot.instances == []  # Discord was never reached
+    [record] = [r for r in json_logs.records if r.levelno == logging.ERROR]
+    assert record.getMessage() == "the database belongs to another forum or instance"
+    assert record.recorded_forum_channel_id == recorded.forum_channel_id
+    assert record.recorded_instance_name == recorded.instance_name
+    assert "BRIDGE_DB_PATH" in record.hint and "BRIDGE_REBIND_FORUM" in record.hint
+    assert TOKEN not in json_logs.text
+    with Store(settings.db_path) as store:
+        assert store.binding() == recorded
+
+
+async def test_a_database_without_a_record_takes_the_settings_and_starts(settings, json_logs):
+    with Store(settings.db_path) as store:  # as left by an earlier version: no record
+        store.ensure_thread(thread_id=1000, forum_channel_id=100, guild_id=10, title="t")
+    FakeBot.start_error = RuntimeError("stop here")
+
+    assert await app.run(settings, bot_factory=FakeBot) == 1  # got as far as Discord
+
+    assert len(FakeBot.instances) == 1
+    with Store(settings.db_path) as store:
+        assert store.binding() == Binding(forum_channel_id=100, instance_name=None)
+    assert any(
+        r.getMessage() == "the database is now bound to this forum" for r in json_logs.records
+    )
+
+
+async def test_the_rebind_flag_takes_the_database_over_with_a_warning(settings, json_logs):
+    _bound_to(settings, Binding(forum_channel_id=200, instance_name=None))
+    rebind = replace(settings, instance_name="muse-a", rebind_forum=True)
+    FakeBot.start_error = RuntimeError("stop here")
+
+    assert await app.run(rebind, bot_factory=FakeBot) == 1
+
+    assert len(FakeBot.instances) == 1
+    with Store(settings.db_path) as store:
+        assert store.binding() == Binding(forum_channel_id=100, instance_name="muse-a")
+    [warning] = [r for r in json_logs.records if r.levelno == logging.WARNING]
+    assert warning.getMessage() == "the database was bound to this forum again"
+    assert warning.recorded_forum_channel_id == 200
+    assert "BRIDGE_REBIND_FORUM" in warning.hint
+
+
+async def test_a_rebind_flag_left_set_warns_even_with_nothing_to_change(settings, json_logs):
+    _bound_to(settings, Binding(forum_channel_id=100, instance_name=None))
+    FakeBot.start_error = RuntimeError("stop here")
+
+    assert await app.run(replace(settings, rebind_forum=True), bot_factory=FakeBot) == 1
+
+    [warning] = [r for r in json_logs.records if r.levelno == logging.WARNING]
+    assert warning.getMessage() == "BRIDGE_REBIND_FORUM is set; remove it"
+
+
+async def test_a_binding_record_that_cannot_be_read_exits_1_before_discord(settings):
+    with Store(settings.db_path) as store:
+        store.set_state("binding", "not json")
+
+    assert await app.run(settings, bot_factory=FakeBot) == 1
+    assert FakeBot.instances == []
