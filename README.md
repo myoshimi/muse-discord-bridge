@@ -479,8 +479,13 @@ Bot は同じ投稿を自動では送り直さないので、必要なら投稿�
 ## Docker で動かす
 
 systemd のユニットの代わりに、コンテナで動かすこともできます。ファイルは `deploy/docker/` にあります
-(`Dockerfile` と `compose.yaml`)。musegadget は Bluetooth LE を使うので、どちらの場合もホストで動かし、
-Bot はホストのソケットにつなぎます。
+(`Dockerfile` と `compose.yaml`)。この構成では musegadget をホストで動かし、Bot はホストのソケットに
+つなぎます。
+
+musegadget もコンテナに入れ、Muse がコマンドを実行できる範囲をそのコンテナに閉じ込める例が
+`deploy/docker/musegadget/` にあります。Bluetooth LE はペアリングのときしか使わないので、ペアリングだけを
+別のマシンで行えます。実機の Muse では試していません。手順はそこの `README.md`、調べたことは
+`docs/research/2026-12-16-musegadget-in-docker.md` にあります。
 
 ### どちらを選ぶか
 
