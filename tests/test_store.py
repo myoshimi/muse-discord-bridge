@@ -68,7 +68,7 @@ def raw(db_path) -> Iterator[sqlite3.Connection]:
 def test_new_database_is_at_current_schema_version(store, db_path):
     store.close()
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
 
 
 def test_new_database_uses_wal(store, db_path):
@@ -93,6 +93,8 @@ def test_schema_has_the_tables_and_columns_of_the_design(store, db_path):
             "status",
             "created_at",
             "updated_at",
+            "origin",
+            "deleted_at",
         ]
         assert columns("inbound_messages") == [
             "discord_message_id",
@@ -126,8 +128,17 @@ def test_schema_checks_reject_unknown_states(store, db_path):
     store.close()
     with raw(db_path) as conn:
         with pytest.raises(sqlite3.IntegrityError):
-            conn.execute("INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'closed', 'x', 'x')")
-        conn.execute("INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x')")
+            conn.execute(
+                "INSERT INTO thread_map "
+                "VALUES (1, 2, 3, 't', 's', 'closed', 'x', 'x', 'discord', NULL)"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x', 'app', NULL)"
+            )
+        conn.execute(
+            "INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x', 'discord', NULL)"
+        )
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 "INSERT INTO inbound_messages VALUES (10, 1, 'done', 0, NULL, NULL, 'x', 'x')"
@@ -221,7 +232,7 @@ def test_a_version_2_database_gets_the_indexes_keeping_its_rows(db_path, clock):
     with Store(db_path, now=clock) as s:
         assert s.has_sent_inbound(1)
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
     assert any(name == "inbound_messages_thread_updated" for _, name, _ in _schema(db_path))
 
 
@@ -842,7 +853,7 @@ def test_a_version_3_database_gets_the_unread_table_keeping_its_rows(db_path, cl
         assert s.backfill_cursors(timedelta(hours=1)) == {1: 9}
         s.record_backfill_unread({1: 5})
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
 
 
 def test_a_version_3_database_has_the_same_schema_as_a_new_one(tmp_path, clock):
@@ -1052,7 +1063,7 @@ def test_a_version_4_database_gets_the_state_table_keeping_its_rows(db_path, clo
         s.set_state("bot_avatar", "900:aaaa")
         assert s.get_state("bot_avatar") == "900:aaaa"
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
         assert conn.execute("SELECT * FROM backfill_unread").fetchall() == [(1, 5, "x")]
 
 
@@ -1086,7 +1097,7 @@ def test_a_version_5_database_gets_the_warning_table_keeping_its_rows(db_path, c
     with Store(db_path, now=clock) as s:
         assert [r.message_id for r in s.claim_missing_replies(within=timedelta(hours=1))] == [9]
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
 
 
 def test_a_version_5_database_has_the_same_schema_as_a_new_one(tmp_path, clock):
@@ -1264,7 +1275,7 @@ def test_an_existing_database_without_a_record_takes_the_current_settings(db_pat
         assert s.get_thread(1) is not None
         assert s.get_state("bot_avatar") == "900:aaaa"
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
 
 
 def test_a_record_that_cannot_be_read_is_a_store_error(store):
@@ -1272,3 +1283,104 @@ def test_a_record_that_cannot_be_read_is_a_store_error(store):
     with pytest.raises(StoreError) as caught:
         store.bind(HERE)
     assert not isinstance(caught.value, BindingMismatchError)
+
+
+# --- side chats made in the Muse app (#78) -------------------------------------------------
+
+
+def adopt(store, thread_id=100, session_id="app-session-1", title="旅行の計画"):
+    return store.adopt_session(
+        thread_id=thread_id,
+        forum_channel_id=200,
+        guild_id=300,
+        title=title,
+        session_id=session_id,
+    )
+
+
+def test_a_version_6_database_gets_the_origin_keeping_its_rows(db_path, clock):
+    with raw(db_path) as conn:
+        for version in range(6):
+            for statement in _MIGRATIONS[version]:
+                conn.execute(statement)
+        conn.execute("PRAGMA user_version = 6")
+        conn.execute("INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x')")
+    with Store(db_path, now=clock) as s:
+        mapping = s.get_thread(1)
+        assert mapping is not None
+        assert (mapping.session_id, mapping.origin, mapping.deleted_at) == ("s", "discord", None)
+    with raw(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
+
+
+def test_a_version_6_database_has_the_same_schema_as_a_new_one(tmp_path, clock):
+    fresh = tmp_path / "fresh.db"
+    Store(fresh, now=clock).close()
+    old = tmp_path / "old.db"
+    with raw(old) as conn:
+        for version in range(6):
+            for statement in _MIGRATIONS[version]:
+                conn.execute(statement)
+        conn.execute("PRAGMA user_version = 6")
+    Store(old, now=clock).close()
+    assert _schema(old) == _schema(fresh)
+
+
+def test_a_thread_started_in_discord_has_the_discord_origin(store):
+    assert add_thread(store).origin == "discord"
+
+
+def test_adopt_session_maps_a_thread_to_an_existing_side_chat(store):
+    mapping = adopt(store)
+
+    assert mapping == store.get_thread(100) == store.get_thread_by_session("app-session-1")
+    assert (mapping.forum_channel_id, mapping.guild_id) == (200, 300)
+    assert (mapping.title, mapping.status, mapping.origin) == ("旅行の計画", "active", "muse")
+    assert mapping.deleted_at is None
+
+
+def test_a_side_chat_is_adopted_only_once(store):
+    adopt(store)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        adopt(store, thread_id=101)  # the same side chat again
+    with pytest.raises(sqlite3.IntegrityError):
+        adopt(store, session_id="app-session-2")  # the same thread again
+    assert store.get_thread(101) is None
+
+
+def test_an_adopted_side_chat_is_subscribable_without_any_post(store):
+    # The side chat exists already: the Muse app made it.
+    adopt(store, 1)
+    add_thread(store, 2)  # nothing sent yet: not subscribable
+
+    assert [m.thread_id for m in store.subscribable_threads()] == [1]
+    assert store.is_subscribable(1) is True
+    store.set_thread_status(1, "archived")
+    assert store.subscribable_threads() == []
+
+
+def test_an_adopted_side_chat_counts_as_active_from_its_last_change(store, clock):
+    # With idle subscriptions closed, a side chat just adopted must not look idle at once.
+    adopt(store, 1)
+    idle = timedelta(hours=1)
+    assert store.is_subscribable(1, idle_after=idle) is True
+
+    clock.advance(2 * 3600)
+    assert store.is_subscribable(1, idle_after=idle) is False
+    store.set_thread_status(1, "archived")
+    store.set_thread_status(1, "active")  # synced again
+    assert store.is_subscribable(1, idle_after=idle) is True
+
+
+def test_mark_thread_deleted_archives_the_mapping_and_records_when(store, clock):
+    adopt(store, 1)
+
+    store.mark_thread_deleted(1)
+
+    mapping = store.get_thread(1)
+    assert mapping is not None
+    assert mapping.status == "archived"
+    assert mapping.deleted_at == "2026-12-15T01:02:03.000+00:00"
+    with pytest.raises(InvalidTransitionError):
+        store.mark_thread_deleted(999)

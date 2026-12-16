@@ -109,11 +109,23 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         )
         """,
     ),
+    # 7: where a mapping came from (#78): 'discord' for a thread started in the forum, 'muse'
+    # for a side chat made in the Muse app that the bridge made a thread for; and when the
+    # thread was deleted on Discord, so that such a mapping is never taken up again.
+    (
+        "ALTER TABLE thread_map ADD COLUMN origin TEXT NOT NULL DEFAULT 'discord' "
+        "CHECK (origin IN ('discord', 'muse'))",
+        "ALTER TABLE thread_map ADD COLUMN deleted_at TEXT",
+    ),
 )
 
 SCHEMA_VERSION = len(_MIGRATIONS)
 
 THREAD_STATUSES = ("active", "archived")
+ORIGIN_DISCORD = "discord"
+ORIGIN_MUSE = "muse"
+"""A mapping's ``origin``: a thread started in the forum, or a side chat made in the Muse app
+for which the bridge made the thread (#78)."""
 
 USER_MESSAGE_KEY_PREFIX = "user:"
 """Prefix of the ``outbound_messages`` key of a message typed in the Muse app (#17): such a
@@ -129,7 +141,7 @@ MAX_ERROR_LENGTH = 500
 
 _THREAD_COLUMNS = (
     "discord_thread_id, forum_channel_id, guild_id, thread_title, muse_session_id, status, "
-    "created_at, updated_at"
+    "created_at, updated_at, origin, deleted_at"
 )
 _INBOUND_COLUMNS = (
     "discord_message_id, discord_thread_id, state, attempts, muse_message_id, last_error"
@@ -181,6 +193,15 @@ class ThreadMapping:
     status: str
     created_at: str
     updated_at: str
+    origin: str = ORIGIN_DISCORD
+    """:data:`ORIGIN_DISCORD` or :data:`ORIGIN_MUSE` (#78)."""
+    deleted_at: str | None = None
+    """When the thread was deleted on Discord, if it was."""
+
+    @property
+    def synced(self) -> bool:
+        """Whether this is a side chat made in the Muse app, synced to a thread (#78)."""
+        return self.origin == ORIGIN_MUSE
 
 
 @dataclass(frozen=True)
@@ -278,7 +299,7 @@ class Store:
             if existing is None:
                 self._conn.execute(
                     f"INSERT INTO thread_map ({_THREAD_COLUMNS}) "
-                    "VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
+                    f"VALUES (?, ?, ?, ?, ?, 'active', ?, ?, '{ORIGIN_DISCORD}', NULL)",
                     (thread_id, forum_channel_id, guild_id, title, str(uuid.uuid4()), now, now),
                 )
             elif existing.title != title:
@@ -292,6 +313,37 @@ class Store:
             mapping = self.get_thread(thread_id)
         assert mapping is not None
         return mapping
+
+    def adopt_session(
+        self, *, thread_id: int, forum_channel_id: int, guild_id: int, title: str, session_id: str
+    ) -> ThreadMapping:
+        """Map a thread the bridge made to the existing side chat ``session_id`` (#78).
+
+        The mapping is ``active`` with the origin :data:`ORIGIN_MUSE`. A thread or side chat
+        already mapped raises :class:`sqlite3.IntegrityError` and changes nothing.
+        """
+        now = self._timestamp()
+        self._conn.execute(
+            f"INSERT INTO thread_map ({_THREAD_COLUMNS}) "
+            "VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, NULL)",
+            (thread_id, forum_channel_id, guild_id, title, session_id, now, now, ORIGIN_MUSE),
+        )
+        mapping = self.get_thread(thread_id)
+        assert mapping is not None
+        return mapping
+
+    def mark_thread_deleted(self, thread_id: int) -> None:
+        """The thread was deleted on Discord: archive its mapping and record when.
+
+        Raises :class:`InvalidTransitionError` if the thread is not mapped."""
+        now = self._timestamp()
+        cursor = self._conn.execute(
+            "UPDATE thread_map SET status = 'archived', deleted_at = COALESCE(deleted_at, ?), "
+            "updated_at = ? WHERE discord_thread_id = ?",
+            (now, now, thread_id),
+        )
+        if cursor.rowcount == 0:
+            raise InvalidTransitionError(f"thread {thread_id} is not mapped")
 
     def get_thread(self, thread_id: int) -> ThreadMapping | None:
         return self._one_thread("discord_thread_id = ?", thread_id)
@@ -376,19 +428,24 @@ class Store:
     def _subscribable_condition(
         self, idle_after: timedelta | None
     ) -> tuple[str, tuple[object, ...]]:
+        # A side chat made in the Muse app exists whatever was sent to it (#78).
         condition = (
-            "t.status = 'active' AND EXISTS (SELECT 1 FROM inbound_messages AS i "
-            "WHERE i.discord_thread_id = t.discord_thread_id AND i.state IN ('sent', 'unknown'))"
+            f"t.status = 'active' AND (t.origin = '{ORIGIN_MUSE}' OR EXISTS (SELECT 1 "
+            "FROM inbound_messages AS i WHERE i.discord_thread_id = t.discord_thread_id "
+            "AND i.state IN ('sent', 'unknown')))"
         )
         if idle_after is None:
             return condition, ()
         # Timestamps share one format (UTC, milliseconds), so they compare as strings.
         # The two-argument MAX is NULL if either side is, hence the COALESCE.
+        # A synced side chat's mapping counts too: it changes when the side chat is taken up
+        # (again), before anything was posted (#78).
         last_activity = (
             "MAX(COALESCE((SELECT MAX(i.updated_at) FROM inbound_messages AS i "
             "WHERE i.discord_thread_id = t.discord_thread_id), ''), "
             "COALESCE((SELECT MAX(o.updated_at) FROM outbound_messages AS o "
-            "WHERE o.muse_session_id = t.muse_session_id), ''))"
+            "WHERE o.muse_session_id = t.muse_session_id), ''), "
+            f"CASE WHEN t.origin = '{ORIGIN_MUSE}' THEN t.updated_at ELSE '' END)"
         )
         cutoff = self._format(self._now() - idle_after)
         return f"{condition} AND {last_activity} >= ?", (cutoff,)
