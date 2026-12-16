@@ -472,7 +472,8 @@ class ReplyAssembler:
     * Control characters other than tab and newline, and lone surrogates, are
       removed, and the text is trimmed. Text over :data:`MAX_REPLY_CHARS` is cut
       and ends with a note saying so.
-    * Each message id is returned at most once as an :class:`AssistantReply`. A later
+    * Each message id is tracked separately for the user and the assistant (#87).
+      It is returned at most once as an :class:`AssistantReply`. A later
       ``message.assistant`` row for it that is ready and whose final text (cleaned
       and cut the same way) is non-empty and differs from the text last returned,
       other than in whitespace (:func:`comparable_text`), gives an
@@ -499,8 +500,8 @@ class ReplyAssembler:
         self._session_id = session_id
         self._relay_user_messages = relay_user_messages
         self._max_tracked = max_tracked
-        # Message id -> its unfinished state, or what was last returned once it is final.
-        self._tracked: OrderedDict[str, _InProgress | _Final] = OrderedDict()
+        # (role, message id) -> unfinished or final. Both roles share the same memory bound.
+        self._tracked: OrderedDict[tuple[str, str], _InProgress | _Final] = OrderedDict()
         # Message rows carry the chat's own numbering; live delta and status events
         # carry another. Each is checked only against its own series.
         self._last_seq: dict[str, int] = {}
@@ -522,7 +523,8 @@ class ReplyAssembler:
         message_id = event_message_id(event)
         if message_id is None:
             return []
-        progress = self._progress(message_id)
+        key = ("assistant", message_id)
+        progress = self._progress(key)
         if isinstance(progress, _Final):
             return self._correction(name, payload, message_id, progress)
         progress.parent_message_id = _parent_id(payload) or progress.parent_message_id
@@ -554,7 +556,7 @@ class ReplyAssembler:
         done_source = None
         if name == "delta.message_done":
             done_source = "done" if own_text else "draft" if progress.row_text else "stream"
-        self._tracked[message_id] = _Final(text, done_source=done_source)
+        self._tracked[key] = _Final(text, done_source=done_source)
         return [
             AssistantReply(
                 session_id=self._session_id,
@@ -571,7 +573,7 @@ class ReplyAssembler:
         if not self._relay_user_messages or payload.get("role") not in (None, "user"):
             return []
         message_id = event_message_id(event)
-        if message_id is None or message_id in self._tracked:
+        if message_id is None or ("user", message_id) in self._tracked:
             return []  # a row that comes again as it changes is not a new message
         text = ""
         for candidate in (payload.get("display_text"), payload.get("content"), payload.get("text")):
@@ -579,7 +581,7 @@ class ReplyAssembler:
                 break
         if not text:
             return []
-        self._track(message_id, _Final(text))
+        self._track(("user", message_id), _Final(text))
         return [
             UserMessage(
                 session_id=self._session_id,
@@ -648,21 +650,21 @@ class ReplyAssembler:
         self._last_seq[series] = seq
         return False
 
-    def _progress(self, message_id: str) -> _InProgress | _Final:
+    def _progress(self, key: tuple[str, str]) -> _InProgress | _Final:
         """The message's unfinished state (new if unseen), or its :class:`_Final` record."""
-        if message_id in self._tracked:
-            self._tracked.move_to_end(message_id)
-            return self._tracked[message_id]
+        if key in self._tracked:
+            self._tracked.move_to_end(key)
+            return self._tracked[key]
         progress = _InProgress()
-        self._track(message_id, progress)
+        self._track(key, progress)
         return progress
 
-    def _track(self, message_id: str, entry: _InProgress | _Final) -> None:
+    def _track(self, key: tuple[str, str], entry: _InProgress | _Final) -> None:
         """Remember ``entry``, forgetting the least recently seen ids beyond ``max_tracked``."""
-        self._tracked[message_id] = entry
-        self._tracked.move_to_end(message_id)
+        self._tracked[key] = entry
+        self._tracked.move_to_end(key)
         while len(self._tracked) > self._max_tracked:
-            dropped_id, dropped = self._tracked.popitem(last=False)
+            (_, dropped_id), dropped = self._tracked.popitem(last=False)
             if isinstance(dropped, _InProgress):
                 log.warning(
                     "forgot an unfinished reply to stay within max_tracked",

@@ -119,6 +119,13 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "ALTER TABLE thread_map ADD COLUMN deleted_at TEXT",
         "ALTER TABLE thread_map ADD COLUMN unsynced_at TEXT",
     ),
+    # 8: only a message that needs an alternative storage key has an event_key (#87).
+    # No rewriting the ledger, including pending rows with their original Discord nonces.
+    (
+        "ALTER TABLE outbound_messages ADD COLUMN event_key TEXT",
+        "CREATE UNIQUE INDEX outbound_messages_event ON outbound_messages "
+        "(muse_session_id, event_key) WHERE event_key IS NOT NULL",
+    ),
 )
 
 SCHEMA_VERSION = len(_MIGRATIONS)
@@ -222,6 +229,7 @@ class InboundRecord:
 @dataclass(frozen=True)
 class OutboundRecord:
     muse_message_id: str
+    """Persistent ledger key for all updates and retries. May differ from the wire ID (#87)."""
     session_id: str
     state: str
     attempts: int
@@ -241,6 +249,19 @@ def text_sha256(text: str) -> str:
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _outbound_keys(message_id: str, user: bool) -> tuple[str | None, str]:
+    """Possible legacy storage key and role-qualified event key for a wire ID (#87).
+
+    A user: storage key has always been treated as a user post. An assistant with
+    that prefix cannot claim one, even in the same session.
+    """
+    if user:
+        key = USER_MESSAGE_KEY_PREFIX + message_id
+        return key, key
+    legacy = None if message_id.startswith(USER_MESSAGE_KEY_PREFIX) else message_id
+    return legacy, "assistant:" + message_id
 
 
 def _outbound_record(row: tuple) -> OutboundRecord:
@@ -700,32 +721,58 @@ class Store:
     # --- outbound_messages --------------------------------------------------
     # State changes start only from 'pending'; otherwise InvalidTransitionError is raised.
 
-    def accept_outbound(
-        self, muse_message_id: str, session_id: str, body: str
+    def find_outbound(
+        self, message_id: str, session_id: str, *, user: bool = False
     ) -> OutboundRecord | None:
-        """Record a new Muse reply as ``pending`` with its body and return it to be posted.
+        """Look up a wire ID in its chat and role. A generated key is never a wire ID (#87)."""
+        key, event_key = _outbound_keys(message_id, user)
+        if key is not None:
+            row = self._conn.execute(
+                f"SELECT {_OUTBOUND_COLUMNS} FROM outbound_messages "
+                "WHERE muse_message_id = ? AND muse_session_id = ? AND event_key IS NULL",
+                (key, session_id),
+            ).fetchone()
+            if row is not None:
+                return _outbound_record(row)
+        row = self._conn.execute(
+            f"SELECT {_OUTBOUND_COLUMNS} FROM outbound_messages "
+            "WHERE muse_session_id = ? AND event_key = ?",
+            (session_id, event_key),
+        ).fetchone()
+        return None if row is None else _outbound_record(row)
 
-        A reply already recorded, in any state, gives ``None``: that is how a replayed
-        subscription is de-duplicated, and a ``pending`` one may be in a worker's hands right
-        now. Pending replies are taken up again only through :meth:`pending_outbound` (at
-        startup) or by the worker's own retries. The session must be mapped; otherwise the
-        foreign key raises :class:`sqlite3.IntegrityError`.
+    def accept_outbound(
+        self, muse_message_id: str, session_id: str, body: str, *, user: bool = False
+    ) -> OutboundRecord | None:
+        """Record the message as pending. Return None if its chat and role already have
+        this wire ID in any state.
+
+        Only startup and the posting worker may retry a pending record. Reserve its
+        storage key in the same write transaction as the lookup, including on replay.
         """
         with self._transaction():
-            now = self._timestamp()
-            cursor = self._conn.execute(
-                "INSERT OR IGNORE INTO outbound_messages "
-                "(muse_message_id, muse_session_id, state, body, created_at, updated_at) "
-                "VALUES (?, ?, 'pending', ?, ?, ?)",
-                (muse_message_id, session_id, body, now, now),
-            )
-            if cursor.rowcount == 0:
+            if self.find_outbound(muse_message_id, session_id, user=user) is not None:
                 return None
-            record = self.get_outbound(muse_message_id)
-        assert record is not None
-        return record
+            key, qualified = _outbound_keys(muse_message_id, user)
+            event_key = None
+            while key is None or self.get_outbound(key) is not None:
+                # Retain the prefix convention for webhook attribution, missing-reply
+                # checks and recovery. The unique event index resolves future replays.
+                event_key = qualified
+                prefix = USER_MESSAGE_KEY_PREFIX if user else ""
+                key = prefix + str(uuid.uuid4())
+            now = self._timestamp()
+            row = self._conn.execute(
+                "INSERT INTO outbound_messages "
+                "(muse_message_id, muse_session_id, state, body, created_at, updated_at, "
+                "event_key) VALUES (?, ?, 'pending', ?, ?, ?, ?) "
+                f"RETURNING {_OUTBOUND_COLUMNS}",
+                (key, session_id, body, now, now, event_key),
+            ).fetchone()
+        return _outbound_record(row)
 
     def get_outbound(self, muse_message_id: str) -> OutboundRecord | None:
+        """Get a ledger row by its storage key. For Muse events use :meth:`find_outbound`."""
         row = self._conn.execute(
             f"SELECT {_OUTBOUND_COLUMNS} FROM outbound_messages WHERE muse_message_id = ?",
             (muse_message_id,),

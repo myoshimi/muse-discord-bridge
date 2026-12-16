@@ -220,9 +220,11 @@ class StorePort(Protocol):
     def claim_missing_replies(self, *, within: timedelta) -> list[InboundRecord]: ...
     def pending_inbound(self) -> list[InboundRecord]: ...
     def accept_outbound(
-        self, muse_message_id: str, session_id: str, body: str
+        self, muse_message_id: str, session_id: str, body: str, *, user: bool = False
     ) -> OutboundRecord | None: ...
-    def get_outbound(self, muse_message_id: str) -> OutboundRecord | None: ...
+    def find_outbound(
+        self, message_id: str, session_id: str, *, user: bool = False
+    ) -> OutboundRecord | None: ...
     def record_outbound_chunk(self, muse_message_id: str, discord_message_id: int) -> None: ...
     def mark_outbound_posted(
         self, muse_message_id: str, discord_message_ids: list[int] | None = None
@@ -1372,7 +1374,7 @@ class Bridge:
         not posting (logged at DEBUG): the row's id is one a send was acknowledged with, or
         its text is one sent lately, or some send to the chat has no known id (see
         :meth:`StorePort.has_unidentified_send`). A person's message is then queued like a
-        reply, under the key ``user:<message id>`` of ``outbound_messages``, so the same
+        reply, under a ``user:`` key of ``outbound_messages``, so the same
         worker keeps the order and a row that comes again is dropped by the store.
         """
         fields = {"session_id": message.session_id, "muse_message_id": message.message_id}
@@ -1397,9 +1399,10 @@ class Bridge:
             )
             return
         record = self._store.accept_outbound(
-            USER_MESSAGE_KEY_PREFIX + message.message_id,
+            message.message_id,
             message.session_id,
             format_muse_user_message(message.text),
+            user=True,
         )
         if record is None:
             return
@@ -1487,18 +1490,22 @@ class Bridge:
         correction cut short is applied again if it comes back. Only a ``posted`` reply is
         edited, and only when its hash differs from the new text's.
         """
-        key = correction.message_id
         fields = {
             "thread_id": thread_id,
             "session_id": correction.session_id,
-            "muse_message_id": key,
+            "muse_message_id": correction.message_id,
         }
-        record = self._store.get_outbound(key)
+        record = self._store.find_outbound(correction.message_id, correction.session_id)
         if record is None or record.state != "posted":
             log.info(
                 "not applying a correction to a reply that is not posted",
                 extra={**fields, "state": None if record is None else record.state},
             )
+            return
+        # From here on, update by the persisted key, which may differ from the wire ID.
+        key = record.muse_message_id
+        if record.session_id != correction.session_id or key.startswith(USER_MESSAGE_KEY_PREFIX):
+            log.warning("not applying a correction to another chat or a user message", extra=fields)
             return
         digest = text_sha256(correction.text)
         if record.text_sha256 == digest:
@@ -1554,7 +1561,13 @@ class Bridge:
                         extra={**fields, "message_id": ids[index]},
                     )
                 continue
-            nonce = chunk_nonce(f"{key}:{old}>{digest}", index)
+            # A wire ID can itself look like "key:old>digest". Separate edit nonces
+            # from initial posts without changing how a pending post is retried.
+            nonce = hashlib.blake2b(
+                json.dumps([record.session_id, key, old, digest, index]).encode(),
+                digest_size=12,
+                person=b"reply-edit",
+            ).hexdigest()
             ok, message_id = await attempt(
                 partial(self._discord.post, thread_id, chunk, nonce=nonce)
             )

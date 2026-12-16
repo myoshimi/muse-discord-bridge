@@ -22,6 +22,7 @@ _OUTCOMES = {
     "discord refused editing the reply": "failed",
     "giving up editing the reply": "failed",
     "not applying a correction to a reply that is not posted": "ignored",
+    "not applying a correction to another chat or a user message": "ignored",
     "not editing a corrected reply": "ignored",
     "the reply already shows the corrected text": "ignored",
 }
