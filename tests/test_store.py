@@ -68,7 +68,7 @@ def raw(db_path) -> Iterator[sqlite3.Connection]:
 def test_new_database_is_at_current_schema_version(store, db_path):
     store.close()
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 8
 
 
 def test_new_database_uses_wal(store, db_path):
@@ -118,11 +118,16 @@ def test_schema_has_the_tables_and_columns_of_the_design(store, db_path):
             "created_at",
             "updated_at",
             "text_sha256",
+            "event_key",
         ]
         indexes = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
         }
-        assert {"inbound_messages_state", "outbound_messages_state"} <= indexes
+        assert {
+            "inbound_messages_state",
+            "outbound_messages_state",
+            "outbound_messages_event",
+        } <= indexes
 
 
 def test_schema_checks_reject_unknown_states(store, db_path):
@@ -149,7 +154,7 @@ def test_schema_checks_reject_unknown_states(store, db_path):
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 "INSERT INTO outbound_messages "
-                "VALUES ('m', 's', 'sent', 0, NULL, NULL, NULL, 'x', 'x', NULL)"
+                "VALUES ('m', 's', 'sent', 0, NULL, NULL, NULL, 'x', 'x', NULL, NULL)"
             )
 
 
@@ -235,7 +240,7 @@ def test_a_version_2_database_gets_the_indexes_keeping_its_rows(db_path, clock):
     with Store(db_path, now=clock) as s:
         assert s.has_sent_inbound(1)
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 8
     assert any(name == "inbound_messages_thread_updated" for _, name, _ in _schema(db_path))
 
 
@@ -543,6 +548,56 @@ def test_pending_inbound_is_ordered_by_message_id(store):
 
 
 # --- outbound_messages -------------------------------------------------------
+
+
+def test_version_7_outbound_keys_are_preserved_and_do_not_own_other_sessions(db_path):
+    with raw(db_path) as conn:
+        for migration in _MIGRATIONS[:7]:
+            for statement in migration:
+                conn.execute(statement)
+        conn.execute("PRAGMA user_version = 7")
+        conn.execute(
+            "INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x', "
+            "'discord', NULL, NULL)"
+        )
+        conn.execute(
+            "INSERT INTO outbound_messages VALUES "
+            "('a', 's', 'pending', 1, 'old', '[7]', '503', 'x', 'x', NULL), "
+            "('user:a', 's', 'posted', 0, NULL, '[8]', NULL, 'x', 'x', 'old-hash')"
+        )
+        old = conn.execute("SELECT * FROM outbound_messages ORDER BY rowid").fetchall()
+    with Store(db_path) as store:
+        assert store.accept_outbound("a", "s", "replay") is None
+        assert store.accept_outbound("a", "s", "replay", user=True) is None
+        [pending] = store.pending_outbound()
+        assert (pending.muse_message_id, pending.discord_message_ids) == ("a", [7])
+        assert store.find_outbound("a", "s", user=True).text_sha256 == "old-hash"
+        assert store.find_outbound("user:a", "s") is None
+        prefixed = store.accept_outbound("user:a", "s", "actually an assistant")
+        assert not prefixed.muse_message_id.startswith("user:")
+        other = add_thread(store, 2).session_id
+        duplicate = store.accept_outbound("a", other, "another chat")
+        assert duplicate.muse_message_id != "a"
+        # A genuine wire ID may even equal an alternative storage key, in its own chat.
+        lookalike = store.accept_outbound(duplicate.muse_message_id, other, "different message")
+        assert lookalike.muse_message_id != duplicate.muse_message_id
+    with raw(db_path) as conn:
+        rows = conn.execute("SELECT * FROM outbound_messages ORDER BY rowid LIMIT 2").fetchall()
+        assert rows == [(*row, None) for row in old]
+    with Store(db_path) as store:
+        assert store.find_outbound("a", other) == duplicate
+        assert store.find_outbound(duplicate.muse_message_id, other) == lookalike
+        assert store.find_outbound("user:a", "s") == prefixed
+        assert store.accept_outbound("user:a", "s", "replay") is None
+
+
+def test_an_assistant_id_with_the_reserved_prefix_does_not_take_a_users_key(store, thread):
+    session = thread.session_id
+    reply = store.accept_outbound("user:id", session, "assistant")
+    user = store.accept_outbound("id", session, "user", user=True)
+    assert user.muse_message_id == "user:id"
+    assert store.find_outbound("user:id", session) == reply
+    assert store.find_outbound("id", session, user=True) == user
 
 
 def test_accept_outbound_records_a_pending_reply(store, thread):
@@ -857,7 +912,7 @@ def test_a_version_3_database_gets_the_unread_table_keeping_its_rows(db_path, cl
         assert s.backfill_cursors(timedelta(hours=1)) == {1: 9}
         s.record_backfill_unread({1: 5})
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 8
 
 
 def test_a_version_3_database_has_the_same_schema_as_a_new_one(tmp_path, clock):
@@ -1067,7 +1122,7 @@ def test_a_version_4_database_gets_the_state_table_keeping_its_rows(db_path, clo
         s.set_state("bot_avatar", "900:aaaa")
         assert s.get_state("bot_avatar") == "900:aaaa"
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 8
         assert conn.execute("SELECT * FROM backfill_unread").fetchall() == [(1, 5, "x")]
 
 
@@ -1101,7 +1156,7 @@ def test_a_version_5_database_gets_the_warning_table_keeping_its_rows(db_path, c
     with Store(db_path, now=clock) as s:
         assert [r.message_id for r in s.claim_missing_replies(within=timedelta(hours=1))] == [9]
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 8
 
 
 def test_a_version_5_database_has_the_same_schema_as_a_new_one(tmp_path, clock):
@@ -1154,7 +1209,7 @@ def test_a_message_typed_in_the_muse_app_is_not_a_reply(store, clock):
     _inbound(store, 1, "sent", "muse-1")
     session = store.get_thread(100).session_id
     clock.advance()
-    store.accept_outbound("user:muse-9", session, "> アプリから")
+    store.accept_outbound("muse-9", session, "> アプリから", user=True)
 
     assert claimed(store) == [1]
 
@@ -1279,7 +1334,7 @@ def test_an_existing_database_without_a_record_takes_the_current_settings(db_pat
         assert s.get_thread(1) is not None
         assert s.get_state("bot_avatar") == "900:aaaa"
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 8
 
 
 def test_a_record_that_cannot_be_read_is_a_store_error(store):
@@ -1314,7 +1369,7 @@ def test_a_version_6_database_gets_the_origin_keeping_its_rows(db_path, clock):
         assert mapping is not None
         assert (mapping.session_id, mapping.origin, mapping.deleted_at) == ("s", "discord", None)
     with raw(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 8
 
 
 def test_a_version_6_database_has_the_same_schema_as_a_new_one(tmp_path, clock):

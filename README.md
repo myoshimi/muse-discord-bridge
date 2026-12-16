@@ -410,6 +410,33 @@ sudo journalctl -u muse-discord-bridge -o cat --since today \
 - jq 1.6 は、19 桁ある Discord の ID の下の桁を丸めて表示します。ID を突き合わせるときは
   jq 1.7 以降を使うか、`-o cat` の生の行を見ます
 
+### 返答の訂正を集計する (#79)
+
+通常の JSON ログを時刻順で渡すと、本文・ID・インスタンス名を出さずに件数だけを表示します。
+`LOG_LEVEL=INFO` または `DEBUG` で使います。生のイベントの保存は不要です。
+
+```sh
+# systemd で動かしている場合 (リポジトリのルートで実行)
+sudo journalctl -u muse-discord-bridge -o cat --since today \
+    | uv run python -m muse_discord_bridge.correction_report
+# Docker で動かしている場合
+sudo docker logs --since 24h muse-discord-bridge \
+    | sudo docker exec -i muse-discord-bridge python -m muse_discord_bridge.correction_report
+```
+
+- `done_pairs` は、`delta.message_done` に本文があり、同じ購読で、その後に本文のある確定済み
+  `message.assistant` 行が届いた件数です。各返答で最初の 1 行だけを比べ、空白などを整えても異なる
+  件数を `done_differences` に数えます。`message_done` に本文がなく、未確定の行や途中の断片から
+  本文を組み立てた場合は `fallback_pairs` と `fallback_differences` に分けます。
+  比較件数が 0 なら一致の有無は分かりません。違いがあっても Muse が意図的に直したかは分かりません。
+- `replies_posted` は Discord に投稿した返答数、`detected` は後続の行も含む訂正の検出回数です。
+  1 件の返答に複数の訂正が届くことがあります。検出と結果をインスタンス、会話、返答ごとに照合し、
+  完了を `completed`、失敗を `failed`、対象外を `ignored` に数えます。完了時の分割数は `chunks`、
+  編集・欠落・追加・削除の各合計は `edited`・`skipped`・`posted`・`deleted` です。
+- `unmatched_detections` と `unmatched_outcomes` は、片方だけが記録された件数です。集計期間の境目や
+  編集無効時 (`BRIDGE_EDIT_CORRECTIONS=false` のスキップは DEBUG) にも生じます。読めなかった行は
+  `unreadable` に数えます。Docker ではコンテナを作り直すと以前のログは含まれません。
+
 ## バックアップ
 
 スレッドとサイドチャットの対応は、データベース (`/var/lib/muse-discord-bridge/bridge.sqlite3`) にしか

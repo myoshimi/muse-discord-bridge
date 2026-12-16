@@ -2183,7 +2183,7 @@ async def test_an_unposted_user_message_is_posted_after_a_restart(fake, store, p
     )
     session = session_of(store)
     body = format_muse_user_message("途中")
-    assert store.accept_outbound("user:app-9", session, body) is not None
+    assert store.accept_outbound("app-9", session, body, user=True) is not None
     b = make_bridge(fake, store, port, relay_muse_user_messages=True)
     await b.start()
     try:

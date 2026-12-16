@@ -314,9 +314,9 @@ CREATE TABLE inbound_messages (
 );
 CREATE INDEX inbound_messages_state ON inbound_messages(state);
 
--- Muse → Discord。Muse のメッセージ ID で冪等にする
+-- Muse → Discord。サイドチャット・話者・Muse のメッセージ ID の組で冪等にする
 CREATE TABLE outbound_messages (
-    muse_message_id     TEXT    PRIMARY KEY,
+    muse_message_id     TEXT    PRIMARY KEY,  -- 保存用の鍵。衝突時には受信した ID と異なる
     muse_session_id     TEXT    NOT NULL REFERENCES thread_map(muse_session_id),
     state               TEXT    NOT NULL
                         CHECK (state IN ('pending', 'posted', 'failed')),
@@ -326,9 +326,12 @@ CREATE TABLE outbound_messages (
     last_error          TEXT,
     created_at          TEXT    NOT NULL,
     updated_at          TEXT    NOT NULL,
-    text_sha256         TEXT           -- 版 2 で追加。いま Discord に出ている本文の SHA-256
+    text_sha256         TEXT,          -- 版 2 で追加。いま Discord に出ている本文の SHA-256
+    event_key           TEXT           -- 版 8 で追加。別の鍵を割り当てたときだけ話者と受信 ID を残す
 );
 CREATE INDEX outbound_messages_state ON outbound_messages(state);
+CREATE UNIQUE INDEX outbound_messages_event ON outbound_messages(muse_session_id, event_key)
+    WHERE event_key IS NOT NULL;
 
 -- 版 3 で追加。使われない購読の見回り (9.4) と has_sent_inbound が、スレッドごとに引く列
 CREATE INDEX inbound_messages_thread_updated ON inbound_messages(discord_thread_id, updated_at);
@@ -401,6 +404,13 @@ heartbeat を遅らせる。3 つとも、それぞれの問い合わせを索�
 時刻)。起動時の読み直し (10 章) は、何も記録していない同期のスレッドを、最初の投稿 (Bot のもの、ID は
 スレッドと同じ) の後から読む。`deleted_at` は `mark_thread_deleted` が、`unsynced_at` は `unsync_thread` /
 `resync_thread` が書く。別の表にせず列にしたのは、対応 1 つに 1 つずつの値で、対応を読むたびに要るから。
+
+版 8 は `outbound_messages` に NULL 可の `event_key` と、NULL でない行だけを対象にした一意索引を
+足す (#87)。以前の行は書き換えず、投稿途中の分割 ID や再試行の nonce も維持する。旧版で
+`user:` で始まる鍵の本来の話者は復元できないため、従来どおり利用者の投稿として扱い、訂正しない。
+**版 7 までの Bot は版 8 の DB を開けない**。旧版に戻す可能性がある場合は、更新前に Bot を停止して
+DB をバックアップする。切り戻し時は旧版と一緒にそのバックアップを復元する。更新後の投稿履歴は
+バックアップに含まれず、再度届いた投稿は重複するおそれがある。
 
 Discord → Muse の本文はデータベースに保存しない。再送が要るときは Discord から読み直せる。
 Muse → Discord の本文は、Muse から読み直す手段がソケットに無いので、投稿し終えるまでだけ `body` に持つ。
@@ -512,11 +522,20 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
    Muse には届いていることがあり、不調を数えてあきらめると、その返答を取りこぼすため。
    Muse が受理を確認した (`sent` の) 送信があるサイドチャットと、一度開けた購読はあきらめない
 3. 受けたイベントを `muse/events.py` に通し、**確定した返答** (`role` が無いか `assistant` で、
-   `delta.message_done` か `message.assistant` を受けたもの) を取り出す。`message.user` は転送しない
-4. `outbound_messages` に `pending` で本文と一緒に `INSERT OR IGNORE`。既にある行なら、状態によらず捨てる
-   (同じ返答が 2 度届いたときの重複はここで止まる)。`pending` の行はワーカーが投稿している最中かもしれず、
-   やり直すと二重に投稿する。`pending` の行をやり直すのは、起動時 (`Store.pending_outbound`) と
-   ワーカー自身の再試行だけにする
+   `delta.message_done` か `message.assistant` を受けたもの) を取り出す。`message.user` は 9 の条件で扱う。
+   `ReplyAssembler` は話者とメッセージ ID の組で進捗を管理する。利用者の投稿と返答が同じ ID でも、
+   初回の返答を訂正とみなしたり、入力中の返答を利用者の投稿で消したりしない (#87)
+4. `Store.accept_outbound` が、同じサイドチャット・話者・受信 ID の行を探し、無ければ本文と
+   一緒に `pending` で保存する。照会から記録までを 1 回の書き込みトランザクションで行う (#87)。
+   - 通常の保存鍵は返答なら受信 ID、利用者の投稿なら `user:<受信 ID>`。その鍵が既に別の投稿に
+     使われているとき、または返答 ID 自体が `user:` で始まるときは、別の鍵 (UUID、利用者なら
+     `user:<UUID>`) を割り当て、`event_key` に `assistant:<受信 ID>` または `user:<受信 ID>` を記録する。
+     実機での ID の重複は未確認。合成イベントで検証した
+   - 再配信と訂正は `Store.find_outbound` が同じセッションに限って照会する。通常の鍵で探すのは
+     `event_key` が NULL の行だけ。別の鍵を割り当てた行は `event_key` で探すため、その UUID と
+     同じ文字列の ID が届いても混同しない。記録の更新は保存鍵を使う
+   - 既にある行は状態によらず捨てる。`pending` の行はワーカーが投稿中かもしれないため、再開は
+     起動時 (`Store.pending_outbound`) とワーカー自身の再試行に限る
 5. 本文を 2000 字以内に分割してスレッドへ投稿し、`posted` にする。分割した 1 通を投稿するたびに
    その ID を記録する (`Store.record_outbound_chunk`)。途中で止まったら、記録した数の次の 1 通から再開する
    (分割は同じ本文から同じ結果になる)。
@@ -559,10 +578,13 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
      Muse が自発的に返答を訂正した例は未確認。疑似訂正で Webhook の編集を確認した (13 章の 9、#79)
    - 編集はその返答と同じワーカーのキューに積む。投稿の途中 (分割の一部だけ出ている場合も含む)
      なら、投稿を終えてから編集する。`posted` でない返答と、`text_sha256` が新しい本文と同じ返答は触らない。
-     同じ訂正が 2 度届いても、ハッシュが同じなので二度は当てない
+     同じ訂正が 2 度届いても、ハッシュが同じなので二度は当てない。
+     保存行のセッションが訂正のものと異なる場合や、利用者投稿用の `user:` で始まる鍵の場合は
+     WARNING を記録し、Discord の投稿にも DB の記録にも触れない (#87)
    - 新しい本文を分割し直し、i 番目は既存のメッセージを編集する。増えた分は投稿し、余った分は
      後ろから削除する (空にして残すと、スレッドに中身の無いメッセージが残るため)。増えた分の
-     nonce は返答 ID・古いハッシュ・新しいハッシュ・番号から作り、前の投稿の nonce と重ならないようにする
+     nonce はセッション・保存鍵・古いハッシュ・新しいハッシュ・番号の JSON 配列から作る。
+     BLAKE2b の `person` に `reply-edit` を指定し、初回の投稿と区別する
    - 編集でも `AllowedMentions.none()` を使う。404 (モデレーターが消した) のメッセージは飛ばし、
      投稿し直さない。一時的な失敗は投稿と同じ回数までやり直し、恒久的な失敗ではあきらめる
    - ID は進むたびに `discord_message_ids` に記録し、ハッシュは最後にだけ更新する。ただし
@@ -623,8 +645,8 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
      Muse の名前ではなくこの名前で投稿する (Bot 自身のポートは無視する)
    - 投稿は、Muse の返答と同じスレッドごとのワーカーに積む (届いた順)。引用と見出し
      (`format_muse_user_message`) で出どころを示し、メンションは付けない
-   - 重複排除と再起動後の再投稿は、`outbound_messages` を `user:<message_id>` の鍵で使う。
-     スキーマを変えずに済み、`pending` の拾い直しや分割投稿の再開もそのまま効く。
+   - 重複排除と再起動後の再投稿には `user:` で始まる保存鍵を使う (9.2 の 4)。
+     `pending` の拾い直しや分割投稿の再開も返答と同じ仕組みを使う。
      返答の訂正 (9.2 の 7) は `user:` の行を対象にしない
 
 10. `BRIDGE_SYNC_THREAD_TITLE=true` のときだけ、スレッドの名前を、Muse が付けたサイドチャットの名前に
@@ -818,8 +840,8 @@ Discord へは Muse の返答本文をそのまま投稿する。2000 字を超�
 
 ## 10. 非機能要件
 
-**冪等性**: Discord 側は `inbound_messages` の主キー (message_id)、Muse 側は `outbound_messages` の主キー
-(Muse の message_id) で二重処理を防ぐ。どちらも「先に行を作ってから処理する」。
+**冪等性**: Discord 側は `inbound_messages` の主キー (message_id)、Muse 側はサイドチャット・話者・
+受信 ID の組 (9.2 の 4) で二重処理を防ぐ。どちらも「先に行を作ってから処理する」。
 
 **無限ループ防止**: 二重にかける。
 
@@ -978,7 +1000,7 @@ Discord への投稿は discord.py がレート制限 (429) を扱う。5xx と�
 1 秒から 30 秒の指数バックオフで 5 回まで再試行し、超えたら `failed`。403 / 404 などの 4xx はすぐ `failed`。
 分類できない例外も一時的な失敗として同じように扱う。
 時間切れなどで失敗した投稿が実は届いていることがあるので、分割ごとに決まった `nonce`
-(返答の ID と分割の番号の BLAKE2b、24 字) を付けて送る。discord.py は nonce を付けると
+(返答の保存鍵と分割の番号の BLAKE2b、24 字) を付けて送る。discord.py は nonce を付けると
 `enforce_nonce` も付け、Discord は少し前に同じ nonce で作ったメッセージを作り直さずに返す。
 Discord が nonce を覚えているのは数分なので、再起動をまたいだ再開では二重になりうる。
 Webhook での投稿 (`BRIDGE_POST_VIA_WEBHOOK=true`) は nonce を受け付けないので、この守りが無い。
