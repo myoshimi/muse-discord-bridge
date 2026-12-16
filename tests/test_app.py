@@ -22,7 +22,7 @@ from muse_discord_bridge.config import Settings
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.logging_setup import JsonFormatter
 from muse_discord_bridge.store import Binding, Store
-from tests.fakes.fake_discord import BOT_USER_ID, FakeClientUser, FakeMember
+from tests.fakes.fake_discord import BOT_USER_ID, FakeClientUser, FakeForumChannel, FakeMember
 from tests.fakes.fake_musegadget import FakeMusegadget
 from tests.fakes.fake_webhook import WEBHOOK_TOKEN, FakeForum, http_error
 
@@ -815,3 +815,81 @@ async def test_a_failed_read_of_the_cursors_exits_1_with_a_json_line(
     [record] = _database_errors(json_logs.records)
     assert record.getMessage() == "could not read the database"
     assert record.error_type == "OperationalError"
+
+
+# --- side chats made in the Muse app (#78) -------------------------------------------------
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_the_side_chat_sync_settings_reach_the_bridge(settings, monkeypatch, enabled):
+    seen: dict[str, Any] = {}
+    real_bridge = app.Bridge
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs)
+        return real_bridge(*args, **kwargs)
+
+    monkeypatch.setattr(app, "Bridge", spy)
+    FakeBot.start_error = RuntimeError("stop right after the wiring")
+
+    changed = replace(settings, sync_muse_side_chats=enabled, side_chat_marker="#sync")
+    await app.run(changed, bot_factory=FakeBot)
+
+    assert seen["sync_muse_side_chats"] is enabled
+    assert seen["side_chat_marker"] == "#sync"
+
+
+class ForumBot(FakeBot):
+    """A FakeBot whose forum channel (100) makes threads; get_channel finds them too."""
+
+    forum = FakeForumChannel()
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.user = FakeMember(id=BOT_USER_ID, bot=True)
+
+    def get_channel(self, channel_id: int) -> Any:
+        if channel_id == 100:
+            return ForumBot.forum
+        return next((t for t in ForumBot.forum.threads if t.id == channel_id), None)
+
+
+async def test_a_marked_side_chat_made_in_the_app_gets_a_thread_and_its_replies(settings, fake):
+    ForumBot.forum = FakeForumChannel()
+    fake.known_sessions.add("app-chat-1")
+    running = asyncio.create_task(
+        app.run(replace(settings, sync_muse_side_chats=True), bot_factory=ForumBot)
+    )
+    main = await fake.wait_subscribed(None, within_s=5)
+
+    await main.push(
+        {
+            "type": "event",
+            "event": "sessions.updated",
+            "payload": {
+                "session_id": "app-chat-1",
+                "session": {
+                    "session_id": "app-chat-1",
+                    "title": "\N{SLEEPING SYMBOL} 旅行 [discord]",
+                    "snippet": "最新",
+                    "is_thread": True,
+                    "is_primary": False,
+                    "archived": False,
+                },
+            },
+        }
+    )
+    await fake.wait_subscribed("app-chat-1")
+    await fake.push_event("app-chat-1", reply_event("app-chat-1"))
+    await asyncio.wait_for(_until(lambda: bool(ForumBot.forum.threads)), 2)
+    [thread] = ForumBot.forum.threads
+    await asyncio.wait_for(_until(lambda: bool(thread.sent)), 2)
+
+    assert ForumBot.forum.created[0]["name"] == "旅行"
+    assert [content for content, _ in thread.sent] == ["返答"]
+    os.kill(os.getpid(), signal.SIGTERM)
+    assert await asyncio.wait_for(running, 5) == 0
+    with Store(settings.db_path) as store:
+        mapping = store.get_thread_by_session("app-chat-1")
+        assert mapping is not None
+        assert (mapping.thread_id, mapping.origin) == (thread.id, "muse")
