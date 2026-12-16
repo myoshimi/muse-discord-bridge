@@ -145,6 +145,8 @@ rootless の Docker では、BlueZ がコンテナの root を root と認めな
 
 ホストのサービスは「4. 起動する」の前に止めます。コンテナが `registered with the Muse` になったら、
 ホストのペアリングを消し、Muse のアプリからホストの機器を消します。
+先にホストで `sudo musegadget info` を実行し、ホストの BLE 名を控えてください。
+`--purge` の後は名前を確認できません。
 
 ```sh
 sudo systemctl disable --now musegadget      # 4 の前に
@@ -175,16 +177,24 @@ bash install.sh --uninstall --purge    # SDK のインストーラ
 ```
 
 `--purge` で、ホストに残った識別子と SDK トークンも消えます (コンテナのボリュームに写してあるので
-困りません)。**Muse のアプリで機器を消してはいけません。** コンテナはホストと同じ機器として
+困りません)。インストーラの最後に「Remove the device in the Muse app as well.」と表示されますが、
+**方法 C では Muse のアプリで機器を消してはいけません。** コンテナはホストと同じ機器として
 つながっているので、消すとコンテナのペアリングも外れます。
 
 ## 4. 起動する
 
-ホストの musegadget を使う版のボットを止め (`-v` は付けません)、ホストの musegadget が止まっていることを
-確かめてから起動します。
+ホストのボットを止めます。systemd で動かしている場合は、コンテナ名では二重起動を防げないため、
+自動起動も無効にします。
 
 ```sh
-(cd .. && sudo docker compose down)
+sudo systemctl disable --now muse-discord-bridge
+```
+
+Docker で動かしている場合は次の 1 行目で止めます (`-v` は付けません)。どちらの場合も、
+ホストの musegadget が止まっていることを確かめてから起動します。
+
+```sh
+(cd .. && sudo docker compose down)                  # 旧ボットが Docker のときだけ
 systemctl is-active musegadget                        # inactive か、unit が無いこと
 sudo docker volume create muse-discord-bridge_bridge-data   # あちらを使ったことが無いときだけ
 sudo docker compose up -d

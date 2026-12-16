@@ -62,3 +62,8 @@ def test_the_starter_cuts_a_long_snippet_and_leaves_out_an_empty_one():
     assert "あ" * 301 not in long
     assert len(long) < 2000
     assert ">" not in starter_message("", MARKER)
+
+
+def test_emoji_count_as_one_code_point_after_removing_the_marker():
+    name = "題" + "🧪" * 99
+    assert thread_name(MARKER + name + "余", MARKER) == name

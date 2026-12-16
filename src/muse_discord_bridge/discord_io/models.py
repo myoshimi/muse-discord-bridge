@@ -31,6 +31,7 @@ class ForumMessage:
     attachments: tuple[Attachment, ...]
     is_starter: bool
     created_at: datetime
+    thread_locked: bool = False
 
 
 def to_forum_message(message: discord.Message) -> ForumMessage:
@@ -48,6 +49,7 @@ def to_forum_message(message: discord.Message) -> ForumMessage:
         forum_channel_id=thread.parent_id,
         thread_id=thread.id,
         thread_title=thread.name,
+        thread_locked=thread.locked,
         message_id=message.id,
         author_id=message.author.id,
         author_name=message.author.display_name,

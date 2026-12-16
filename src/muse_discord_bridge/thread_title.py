@@ -14,8 +14,8 @@ the side chat on every message. So, per thread:
   waits, the ones it replaced are never applied;
 - each rename gets ``timeout_s`` (discord.py waits out a 429 itself, for minutes on a
   rename). A failure or a rename held back too long gives one WARNING and is tried again
-  after the interval, up to ``max_attempts`` times; one Discord refuses (403, 404, …) is not
-  tried again until a later event offers the name again.
+  after the interval (at most ``max_attempts`` attempts in total per pending name);
+  a refusal (403, 404, …) waits for a later event to offer the name again.
 
 A person who renames the thread by hand keeps that name until Muse's name changes. Only
 IDs are logged, never a name: names are what people and Muse wrote.
@@ -89,7 +89,7 @@ class ThreadTitleSync:
         self._pending: dict[int, _Pending] = {}  # thread -> the newest name not applied yet
         self._workers: dict[int, asyncio.Task[None]] = {}  # while a thread has a name pending
         self._not_before: dict[int, float] = {}  # thread -> when its next rename may start
-        self._applied: dict[int, str | None] = {}  # thread -> hash of its name, from the store
+        self._in_flight: set[int] = set()
         self._closed = False
 
     def offer(self, thread_id: int, title: str) -> None:
@@ -103,7 +103,7 @@ class ThreadTitleSync:
                 if pending.title != title:
                     self._pending[thread_id] = _Pending(title)
                 return  # its worker applies it in turn
-            if text_sha256(title) == self._applied_sha256(thread_id):
+            if text_sha256(title) == self._store.applied_thread_title_sha256(thread_id):
                 return
             self._pending[thread_id] = _Pending(title)
             if thread_id not in self._workers:
@@ -111,19 +111,26 @@ class ThreadTitleSync:
         except Exception:
             log.exception("could not take the side chat's name", extra={"thread_id": thread_id})
 
-    async def close(self) -> None:
-        """Drop the names not applied yet, cancel renames in flight, ignore later offers."""
+    def begin_close(self) -> list[asyncio.Task[None]]:
+        """Stop taking names and drop those waiting. Give in-flight edits the same grace
+        period as posts: Discord may already have applied the change, so keep its hash."""
         self._closed = True
         self._pending.clear()
-        workers = list(self._workers.values())
-        for task in workers:
-            task.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
+        for thread_id, task in self._workers.items():
+            if thread_id not in self._in_flight:
+                task.cancel()
+        return list(self._workers.values())
 
-    def _applied_sha256(self, thread_id: int) -> str | None:
-        if thread_id not in self._applied:
-            self._applied[thread_id] = self._store.applied_thread_title_sha256(thread_id)
-        return self._applied[thread_id]
+    async def close(self) -> None:
+        """Wait for the last edits (each has its own timeout)."""
+        await asyncio.gather(*self.begin_close(), return_exceptions=True)
+
+    def prune(self) -> None:
+        """Forget expired rename intervals even if the thread never gets another update."""
+        now = self._clock()
+        for thread_id, deadline in list(self._not_before.items()):
+            if deadline <= now:
+                del self._not_before[thread_id]
 
     async def _run(self, thread_id: int) -> None:
         """Apply the thread's pending name whenever its next rename is due, until none is left."""
@@ -135,17 +142,20 @@ class ThreadTitleSync:
                     await self._sleep(wait)
                     continue
                 pending = self._pending.pop(thread_id)
+                self._in_flight.add(thread_id)
                 try:
                     await self._apply(thread_id, pending)
                 except Exception:
                     log.exception("renaming the thread broke", extra={"thread_id": thread_id})
+                finally:
+                    self._in_flight.discard(thread_id)
         finally:
             if self._workers.get(thread_id) is asyncio.current_task():
                 del self._workers[thread_id]
 
     async def _apply(self, thread_id: int, pending: _Pending) -> None:
         title = pending.title
-        applied = self._applied_sha256(thread_id)
+        applied = self._store.applied_thread_title_sha256(thread_id)
         if text_sha256(title) == applied:
             return  # changed back before its turn came
         current = self._thread_title(thread_id)
@@ -153,14 +163,22 @@ class ThreadTitleSync:
             log.info("not renaming a closed thread", extra={"thread_id": thread_id})
             return
         if applied is None and current == title:
-            self._record(thread_id, title)
+            self._store.record_applied_thread_title(thread_id, title)
             log.info("the thread already has the side chat's name", extra={"thread_id": thread_id})
             return
         self._not_before[thread_id] = self._clock() + self._interval_s
         pending.attempts += 1
         fields: dict[str, Any] = {"thread_id": thread_id, "attempt": pending.attempts}
         again = pending.attempts < self._max_attempts
-        retry_note = "tried again later" if again else "given up until the name comes again"
+
+        def retry_note() -> str:
+            # Shutdown or a newer title may have arrived while Discord was answering.
+            if self._closed:
+                return "not retried during shutdown"
+            if thread_id in self._pending:
+                return "a newer update is waiting"
+            return "tried again later" if again else "given up until the name comes again"
+
         limit = asyncio.timeout(self._timeout_s)
         try:
             async with limit:
@@ -168,12 +186,12 @@ class ThreadTitleSync:
         except TimeoutError:
             if limit.expired():
                 log.warning(
-                    f"discord held the thread rename back too long (a rate limit?); {retry_note}",
+                    f"discord held the thread rename back too long (a rate limit?); {retry_note()}",
                     extra={**fields, "timeout_s": self._timeout_s},
                 )
             else:  # a time limit of discord.py or aiohttp, inside ours
                 log.warning(
-                    f"could not rename the thread; {retry_note}",
+                    f"could not rename the thread; {retry_note()}",
                     extra={**fields, "error": "TimeoutError"},
                 )
         except Exception as exc:
@@ -186,15 +204,11 @@ class ThreadTitleSync:
                 )
                 return
             log.warning(
-                f"could not rename the thread; {retry_note}", extra={**fields, "error": str(exc)}
+                f"could not rename the thread; {retry_note()}", extra={**fields, "error": str(exc)}
             )
         else:
-            self._record(thread_id, title)
+            self._store.record_applied_thread_title(thread_id, title)
             log.info("renamed the thread to the side chat's name", extra=fields)
             return
-        if again and thread_id not in self._pending:
+        if again and not self._closed and thread_id not in self._pending:
             self._pending[thread_id] = pending
-
-    def _record(self, thread_id: int, title: str) -> None:
-        self._store.record_applied_thread_title(thread_id, title)
-        self._applied[thread_id] = text_sha256(title)

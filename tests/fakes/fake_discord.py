@@ -103,6 +103,8 @@ class FakeThread(discord.Thread):
         # set the slots the bridge reads directly instead.
         self.id = id
         self.name = name
+        self.locked = False
+        self.archived = False
         self.parent_id = parent_id
         self.guild = guild if guild is not None else FakeGuild()  # type: ignore[assignment]
         self.sent: list[tuple[str | None, dict[str, Any]]] = []

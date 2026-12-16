@@ -63,6 +63,7 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
     # an earlier run left unread keeps its old cursor (#48).
     backfill_max_age = timedelta(hours=settings.backfill_max_age_hours)
     try:
+        store.prune_thread_titles()
         cursors = store.backfill_cursors(backfill_max_age)
     except _DATABASE_ERRORS as exc:
         _log_database_error("could not read the database", exc)
@@ -111,9 +112,7 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         policy=AccessPolicy.from_settings(settings),
         on_forum_message=lambda msg: bridge.handle_message(msg),
         on_first_ready=on_first_ready,
-        on_thread_update=lambda thread_id, *, closed: bridge.handle_thread_update(
-            thread_id, closed=closed
-        ),
+        on_thread_update=lambda thread_id, **state: bridge.handle_thread_update(thread_id, **state),
         on_thread_delete=lambda thread_id: bridge.handle_thread_delete(thread_id),
     )
     discord_port: DiscordClientPort | WebhookPort = DiscordClientPort(
@@ -151,9 +150,7 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         on_unread=store.record_backfill_unread,
         on_read=store.clear_backfill_unread,
         on_forum_message=lambda msg: bridge.handle_message(msg),
-        on_thread_update=lambda thread_id, *, closed: bridge.handle_thread_update(
-            thread_id, closed=closed
-        ),
+        on_thread_update=lambda thread_id, **state: bridge.handle_thread_update(thread_id, **state),
         max_messages=settings.backfill_max_messages,
         max_age=backfill_max_age,
         retry=Timing().send_retry,
@@ -165,10 +162,8 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
     thread_state = ThreadStateSync(
         bot,
         forum_channel_id=settings.discord_forum_channel_id,
-        thread_ids=lambda: [m.thread_id for m in store.active_threads()],
-        on_thread_update=lambda thread_id, *, closed: bridge.handle_thread_update(
-            thread_id, closed=closed
-        ),
+        thread_ids=lambda: store.thread_ids_to_check(with_synced=settings.sync_muse_side_chats),
+        on_thread_update=lambda thread_id, **state: bridge.handle_thread_update(thread_id, **state),
         on_thread_delete=lambda thread_id: bridge.handle_thread_delete(thread_id),
         retry=Timing().send_retry,
         max_attempts=settings.send_max_attempts,

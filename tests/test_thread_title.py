@@ -270,3 +270,58 @@ async def test_close_cancels_waiting_renames_and_ignores_later_offers(sync, port
     await clock.advance(INTERVAL_S)
 
     assert port.renames == [(THREAD_ID, "一つ目")]
+
+
+async def test_expired_intervals_are_forgotten_without_losing_the_last_title(sync, clock, port):
+    sync.offer(THREAD_ID, TITLE)
+    await port.wait_renames(1)
+    await clock.advance(INTERVAL_S - 1)
+    sync.prune()
+    assert THREAD_ID in sync._not_before
+    await clock.advance(1)
+    sync.prune()
+    assert not sync._not_before
+    sync.offer(THREAD_ID, TITLE)
+    await settle()
+    assert port.rename_attempts == 1
+
+
+async def test_close_waits_for_a_rename_already_sent_and_discards_the_next_one(sync, port, store):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def editing(thread_id, name):
+        started.set()
+        await release.wait()
+        port.renames.append((thread_id, name))
+
+    port.rename_thread = editing
+    sync.offer(THREAD_ID, TITLE)
+    await asyncio.wait_for(started.wait(), 1)
+    sync.offer(THREAD_ID, "次の名前")
+    closing = asyncio.create_task(sync.close())
+    await settle()
+    assert not closing.done()
+    release.set()
+    await asyncio.wait_for(closing, 1)
+    assert port.renames == [(THREAD_ID, TITLE)]
+    assert store.applied_thread_title_sha256(THREAD_ID) == text_sha256(TITLE)
+
+
+async def test_a_timeout_during_shutdown_does_not_promise_a_retry(sync, port, caplog):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def timeout(thread_id, name):
+        started.set()
+        await release.wait()
+        raise TimeoutError
+
+    port.rename_thread = timeout
+    sync.offer(THREAD_ID, TITLE)
+    await asyncio.wait_for(started.wait(), 1)
+    workers = sync.begin_close()
+    release.set()
+    await asyncio.gather(*workers)
+    assert "not retried during shutdown" in caplog.text
+    assert not sync._pending
