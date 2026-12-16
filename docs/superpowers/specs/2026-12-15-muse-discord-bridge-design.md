@@ -3,7 +3,7 @@
 - 日付: 2026-12-15
 - 対象 Issue: #3 (Step 1)
 - 状態: MVP を実装した (#10)。実装で決めたことは各章に書き足した。実機で確かめる項目は
-  「13. 実機でしか確かめられないこと」にまとめた
+  「13. 実機でしか確かめられないこと」にまとめた。2026-12-16 の実機の確認結果 (#12) を反映した (#77)
 
 ## 1. 目的
 
@@ -134,10 +134,16 @@ SDK の Linux Device SDK (`linux/`) は、Linux マシンを「Muse gadget」(Mu
 - `session_id` は `payload.session_id` か `event.session_id`、メッセージ ID は
   `payload.message_id`、`event.message_id`、`payload.id` の順に探す
 - イベント名 (`event`)
-  - `message.user`: ユーザーのメッセージ (Bot が送ったものも、Muse アプリで打ったものも)
+  - `message.user`: ユーザーのメッセージ (Bot が送ったものも、Muse アプリで打ったものも。
+    どちらもサイドチャットの購読に届くことを実機で確かめた。13 章の 11)。
+    画像を付けた送信では、`metadata.attachments` に画像の情報 (`mime_type`・`bytes_len`・`width`・`height`) が、
+    `metadata.parts` に本文と画像の部品 (`text` と `file_ref`) が入る (実機。13 章の 13)
   - `delta.message_start` / `delta.text_append` (`payload.text` が差分) / `delta.message_done`: 返答のストリーミング
   - `message.assistant`: 確定した返答の行
   - `agent.status` / `task.status`: 進捗。`task.status` の `completed` / `failed` などが終わりの印
+  - `sessions.updated`: サイドチャットの情報の更新。`session.session_id`・`session.title` (Muse が付けた名前)・
+    `session.snippet`・`session.archived`・`session.updated_at`・`is_thread` などを持つ。購読している
+    サイドチャットに届く (実機。13 章の 16)。Bot は今は使わない (#76、#78)
 - 本文は `display_text` → `transcript` (文字列か構造化データ) → `content` の順に取る
 - `seq` は 2 系列ある。`message.user` / `message.assistant` の「行」はチャット自身の通し番号、
   ライブの差分・状態イベントは別の番号
@@ -386,7 +392,9 @@ Muse → Discord の本文は、Muse から読み直す手段がソケットに�
 ### 9.1 Discord → Muse
 
 1. `on_message` を受ける。次のどれかに当たれば無視する
-   - 作者が Bot (`message.author.bot`)、自分自身、または Webhook
+   - 作者が Bot (`message.author.bot`)、自分自身、または Webhook。判定は自分自身 (`own_message`)、
+     Bot (`bot_author`)、Webhook (`webhook_id`) の順に行う。Webhook の投稿も `author.bot` が真なので、
+     実機では `webhook_id` の判定より先に `bot_author` で捨てられた (13 章の 15)
    - チャンネルが `discord.Thread` でない、または `thread.parent_id` が設定のフォーラムチャンネルでない
    - システムメッセージ (`message.type` が `default` / `reply` 以外)
    - 本文も添付も空
@@ -441,6 +449,8 @@ Muse → Discord の本文は、Muse から読み直す手段がソケットに�
   設定にはしない。時間切れになっても、送られていない (`MuseNotSent`) として再試行される
   (最後の改行だけが残ったときは `unknown`)
 - 1 枚に選ばれなかった添付も含め、すべての添付は今までどおり本文の「添付:」に並べる (9.3)
+- 実機 (2026-12-16) では、JPEG 1 枚を付けた投稿が画像付きで送られ、Muse 側の `message.user` 行に
+  送ったバイト数と同じ `bytes_len` の画像として入った。Muse の返答は画像の中身に触れていた (13 章の 13)
 
 ワーカーは、キューが空になったら終わり、次の投稿で作り直す。停止の後に届いた投稿は記録しない。
 discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (10 章) より前に受けた投稿は、3 と 4 で
@@ -507,7 +517,9 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
    Webhook が消されていたら (10015) 一時的な失敗として作り直す。
    消された Webhook が投稿した返答は、作り直した Webhook でも Bot でも編集できず、
    恒久的な失敗になる。
-   Webhook で投稿すると、Bot が出した「入力中」(#15) は返答では消えず、10 秒ほど残ることがある
+   Webhook で投稿すると、Bot が出した「入力中」(#15) は返答では消えず、10 秒ほど残ることがある。
+   実機 (2026-12-16) では、起動時に Webhook を作り、返答は Muse の名前で、人の入力 (9) は
+   「Muse アプリ」の名前で、どれも二重にならずに 1 回ずつ投稿された (13 章の 15)
 6. サイドチャットごとに投稿は直列に行う (購読 1 本につきワーカー 1 つ)。購読の読み取りは
    投稿を待たない。3 と 4 だけを行って投稿はワーカーのキューに渡すので、Discord が遅くても
    読み取りは止まらない (サービスは、10 秒読まない購読者を切る)
@@ -518,7 +530,8 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
    空白だけの違いで毎回編集が走らないようにするため。`delta.message_done` など行以外は訂正にしない
    - 編集は `BRIDGE_EDIT_CORRECTIONS=true` のときだけ行う (既定は `false`)。13 章の 9 を実機で
      確かめるまでは、訂正を見つけたことを INFO で記録する (ID だけで本文は出さない) だけにして、
-     どれくらい起きるかを数える。編集を当てたときも INFO で記録する
+     どれくらい起きるかを数える。編集を当てたときも INFO で記録する。2026-12-16 の時点で、
+     実機ではまだ訂正を見ていない (#79)
    - 編集はその返答と同じワーカーのキューに積む。投稿の途中 (分割の一部だけ出ている場合も含む)
      なら、投稿を終えてから編集する。`posted` でない返答と、`text_sha256` が新しい本文と同じ返答は触らない。
      同じ訂正が 2 度届いても、ハッシュが同じなので二度は当てない
@@ -563,8 +576,11 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
    - 送信や返答から 5 分以内に購読が張り直され、古い作業中の状態がスナップショットで届くと (13 章の 3)、
      最長 120 秒、余計に入力中が出る
 9. `BRIDGE_RELAY_MUSE_USER_MESSAGES=true` のときだけ、Muse アプリで人が打った `message.user` 行を
-   スレッドへ投稿する (#17。既定は `false`。13 章の 11 を実機で確かめるまで)。ループと二重投稿を
-   防ぐため、次のどれかに当たる行は自分の送信のエコーとみなして投稿しない (DEBUG で記録する)
+   スレッドへ投稿する (#17。既定は `false`。2026-12-16 に実機で確かめた。13 章の 11)。ループと二重投稿を
+   防ぐため、次のどれかに当たる行は自分の送信のエコーとみなして投稿しない (DEBUG で記録する)。
+   実機では、自分の送信の `message.user` 行は送信の確認の約 50 ms 後に届き、エコーとして捨てられた。
+   人の入力を投稿したメッセージも、Discord 側で Bot 自身の投稿 (`own_message`) として捨てられ、
+   Muse へ送り返されなかった
    - `message_id` が、受理の確認で得た `inbound_messages.muse_message_id` と同じ
    - 整えた本文 (`comparable_text`) が、そのサイドチャットへ最近送った本文 (メモリ上に 64 件) と同じ。
      確認の ID と行の ID が食い違う場合の保険
@@ -612,7 +628,8 @@ Discord へは Muse の返答本文をそのまま投稿する。2000 字を超�
 
 スレッドの更新と削除は `on_raw_thread_update` と `on_raw_thread_delete` で受ける。raw の方を使うのは、
 アーカイブされたスレッドはキャッシュに無いことが多く、`on_thread_update` が来ないため。どちらも
-`guilds` の intent で届く。設定のフォーラムのスレッド (`parent_id`) だけを扱い、対応表に無い
+`guilds` の intent で届く (更新は 2026-12-16 に実機で確かめた。削除はまだ見ていない。13 章の 14)。
+設定のフォーラムのスレッド (`parent_id`) だけを扱い、対応表に無い
 スレッドは無視する (対応表は 9.1 の 3 でだけ作る)。
 
 | 起きたこと | 対応表 | 購読 | 投稿待ちの返答 |
@@ -622,6 +639,10 @@ Discord へは Muse の返答本文をそのまま投稿する。2000 字を超�
 | 削除 | `archived` にする | 閉じる | 投稿を試さずに `failed`。まだ送っていない投稿も、Muse へ送らずに `failed` (⚠️ は付けない) |
 | アーカイブ中のスレッドに投稿があった (Discord がアーカイブを解く) | `active` に戻す (9.1 の 3) | 送信の後に張り直す (9.1 の 8) | — |
 
+- 実機では、閉じたスレッドへの投稿で、アーカイブの解除 (THREAD_UPDATE) が投稿 (MESSAGE_CREATE) より
+  先に届いた。そのため表の 2 行目で購読を張り直し、その後に投稿を送った (購読し直しが送信より前に済む)。
+  4 行目は、投稿が先に届いたときの備えになる。張り直した後の返答は、同じサイドチャットの文脈を保っていた
+  (13 章の 14)
 - ロックしたスレッドにはモデレーターしか書けないので、アーカイブと同じに扱う
 - 購読を閉じても、既に受け取った返答の投稿は続ける。Discord はアーカイブされたスレッドに
   投稿があるとアーカイブを解くので、その投稿で購読が戻ることがある
@@ -655,10 +676,12 @@ Discord へは Muse の返答本文をそのまま投稿する。2000 字を超�
 
 **無限ループ防止**: 二重にかける。
 
-- Discord 側: Bot・自分自身・Webhook の投稿は転送しない。Webhook で返答を投稿するとき (9.2 の 5) も、
-  その投稿は `webhook_id` を持つので、ここで捨てる
+- Discord 側: Bot・自分自身・Webhook の投稿は転送しない。Bot が自分で投稿した返答は `own_message` で捨てる。
+  Webhook で返答を投稿するとき (9.2 の 5) は、Webhook の投稿も `author.bot` が真なので、`webhook_id` の
+  判定より先に `bot_author` で捨てる (実機で確かめた。13 章の 15)。`webhook_id` の判定は、その保険として残す
 - Muse 側: 転送するのは `role = assistant` の返答だけ。Bot が送ったメッセージは `message.user` として
-  戻ってくるが、転送しない
+  戻ってくる (実機では送信の確認の約 50 ms 後。13 章の 11) が、転送しない。人の入力を転送する設定
+  (9.2 の 9) でも、エコーとして捨てる
 
 **リトライ**
 
@@ -840,6 +863,8 @@ bind mount し、グループは数値の GID を `group_add` で渡す。Compos
 あれば、購読を開いたまま、返答が届くまで `BRIDGE_STOP_REPLY_WAIT_S` (既定 60 秒、`0` で待たない、
 上限 300 秒。`Timing.reply_wait_on_stop_s`) まで待つ (#64)。購読が閉じた後に書かれた返答は、
 次の起動で購読し直しても再生されず失われるため。
+実機 (2026-12-16、Docker で `docker restart`) では、返答を書いている最中に止めると、約 6 秒後に返答が
+届いた時点で待ちが終わって投稿され、起動し直した後に ⚠️ は付かなかった (13 章の 12)。
 
 - 「返答を待っている」は、このプロセスで送信が `sent` か `unknown` になり (購読があるときだけ)、
   その確認から 10 分以内 (`Timing.reply_wait_window_s`。停止を始めた時点で数える) のもの。
@@ -897,7 +922,7 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 | `BRIDGE_SUBSCRIPTION_IDLE_HOURS` | | `0` | 投稿も返答もこの時間ないスレッドの購読を閉じる (9.4)。小数も書ける。`0` なら閉じない。上限は `8760` (365 日)。閉じている間の返答は失われる (#64) ので、既定は閉じない |
 | `BRIDGE_STOP_REPLY_WAIT_S` | | `60` | 止めるとき、返答を待っているサイドチャットの返答を待つ上限 (秒、10 章の「停止」)。`0` なら待たない。上限は `300` |
 | `BRIDGE_EDIT_CORRECTIONS` | | `false` | `true` なら、確定後に直された返答を Discord の編集で反映する (9.2 の 7)。`BRIDGE_POST_VIA_WEBHOOK=true` なら Webhook から編集する (9.2 の 5)。13 章の 9 を実機で確かめるまで既定は `false` |
-| `BRIDGE_RELAY_MUSE_USER_MESSAGES` | | `false` | `true` なら、Muse アプリで人が打ったメッセージを引用の形でスレッドへ投稿する (9.2 の 9)。エコーと区別できないときは投稿しない。13 章の 11 を実機で確かめるまで既定は `false` |
+| `BRIDGE_RELAY_MUSE_USER_MESSAGES` | | `false` | `true` なら、Muse アプリで人が打ったメッセージを引用の形でスレッドへ投稿する (9.2 の 9)。エコーと区別できないときは投稿しない。既定は `false` (13 章の 11 で実機で確かめた。既定を変えるかは別に決める) |
 | `BRIDGE_INSTANCE_NAME` | | (無し) | 複数のブリッジを並べるときの名前 (#54)。すべてのログの行に `instance` として付く。小文字・数字・`-`・`_` の 1〜32 文字。パスは変えない |
 | `BRIDGE_BOT_AVATAR` | | (無し) | Bot のアイコンにする画像。ファイルのパスか `https://` の URL (PNG・JPEG・GIF・WebP、10 MiB まで)。前回反映した画像と違うときだけ反映する (10 章、#65)。Webhook モードでは Webhook のアイコンにもする。無ければアイコンに触れない |
 | `BRIDGE_BOT_NAME_FROM_MUSE` | | `false` | `true` なら、Bot のユーザー名を Muse の名前に合わせる (違うときだけ。10 章、#65) |
@@ -914,9 +939,10 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 
 Discord 側の準備: Developer Portal で Bot を作り、**Message Content Intent** を有効にする。
 Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレッドの更新と削除 (9.4) は
-`guilds` で届く。
+`guilds` で届く (更新は実機で確かめた。13 章の 14)。
 フォーラムでの権限は「チャンネルを見る」「スレッドでメッセージを送信」「メッセージ履歴を読む」「リアクションの追加」。
-`BRIDGE_POST_VIA_WEBHOOK=true` のときは「ウェブフックの管理」(Manage Webhooks) も要る。
+`BRIDGE_POST_VIA_WEBHOOK=true` のときは「ウェブフックの管理」(Manage Webhooks) も要る
+(Bot のロールに付けて起動できることを実機で確かめた。13 章の 15)。
 無ければ、最初の `on_ready` で Webhook を探せず、ヒントをログに出して終了コード 2 で止まる。
 フォーラムが見えない・無い (`fetch_channel` の 403・404) ときも、`DISCORD_FORUM_CHANNEL_ID` を
 確かめるよう促す別のヒントを出して、終了コード 2 で止まる。
@@ -944,7 +970,9 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
 
 ペアリング済みの `musegadget` サービスと Discord Bot がそろってから確かめる。
 結果に応じて `muse/events.py` と `bridge.py` を直す。確かめた結果は各項目の「→」に書く
-(#12 と #64。musegadget 0.1.0)。
+(#12 と #64。musegadget 0.1.0)。2026-12-16 の確認 (#12 のコメント) で 11 の残りと 12〜16 を確かめた (#77)。
+「→」が無い項目と、「まだ」と書いた部分は、まだ確かめていない。
+訂正の編集 (9) の確認は #79 に分けた。
 
 1. 返答の確定は `delta.message_done` と `message.assistant` のどちらで (あるいは両方で) 届くか。実イベントの形
    → 差分だけで届いた。`delta.message_start` → `delta.text_append` (差分はフィールド `text`) →
@@ -976,6 +1004,9 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
    本文と後の `message.assistant` 行の本文が、直していないのに食い違うことはあるか
    (あると、返答のたびに編集が 1 回走る。9.2 の 7)。確かめるまで `BRIDGE_EDIT_CORRECTIONS` は
    既定で `false` にし、訂正を見つけた INFO のログの数で頻度を見る
+   → まだ。2026-12-16 の時点で訂正は見ていない。動かしている Bot で `BRIDGE_EDIT_CORRECTIONS=true` にして、
+   訂正が自然に起きるのを待っている。見るのは `a reply already final was corrected` と、続く
+   `edited the reply on discord` のログ (#79)
 10. `agent.status` / `task.status` がサイドチャットの購読に届くか、その `activity_code` / `status` の実際の値と順序
     (入力中が返答の確定や `task.status` の終わりで止まるか。9.2 の 8)
 11. Muse アプリで人が打ったメッセージが `message.user` として購読に届くか。受理の確認の `message_id` が、
@@ -983,7 +1014,40 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
     エコーの本文は送った本文そのままか。人の入力の `role` と本文のキー (`display_text` / `content`)
     → Bot の送信の `message.user` 行は、送信の確認と同じ ID を持ち、本文は `[Discord] スレッド「` で
     始まった (9.2 の 9 のエコーの判定がどちらでも効く)。ただし、新しいサイドチャットへの最初の送信の行は
-    届かない (2)。人の入力は、まだ確かめていない
+    届かない (2)。
+    → 人の入力も届いた (2026-12-16、`BRIDGE_RELAY_MUSE_USER_MESSAGES=true`)。スレッドにつながった
+    サイドチャットへ Muse アプリから打つと、人の入力が見出し付きで投稿され、約 2 秒後に Muse の返答が
+    投稿された。どちらの投稿も Discord 側で `own_message` として捨てられ、Muse へ送り返していない。
+    同じ設定で Discord から投稿すると、自分の送信の `message.user` 行は送信の確認 (`relayed to muse`) の
+    52 ms 後に届き、`not relaying a user message: the echo of our own send` で捨てられた。Discord には
+    Muse の返答だけが出た。人の入力の `role` と本文のキーは、まだ記録していない
+12. 返答を書いている最中に止めたとき、停止の待ち (10 章の「停止」、#64) で返答を受け取れるか
+    → 受け取れた (2026-12-16。`docker restart`、Compose の `stop_grace_period: 90s`)。送信の確認から
+    0.6 秒で停止が始まり、返答を待つサイドチャットは 1 つ。6.6 秒で返答が届いてスレッドに投稿され
+    (分割 1)、その時点で待ちが終わって止まった。上限 (60 秒) までは待たず、`docker restart` は 6.3 秒で
+    戻った。起動し直した後、⚠️ は付かなかった。Bot が落ちたときと、停止が 60 秒を超えたときの
+    取りこぼしは残る (15 章)
+13. 画像を付けた送信 (#14、9.1) が、Muse に画像として届くか
+    → 届いた (2026-12-16)。JPEG 1 枚 (31059 バイト) を付けた投稿が、本文だけへの落とし (WARNING) 無しに
+    送られ、約 3 秒後に返答が投稿された。Muse 側の `message.user` 行の `metadata.attachments[0]` は
+    `mime_type: image/jpeg`、`bytes_len: 31059` (送ったバイト数と一致)、`width`・`height` を持ち、
+    `metadata.parts` は `text` と `file_ref` だった。Muse の返答は画像の中身に触れていた
+14. スレッドのアーカイブと再開 (#18、9.4) が `guilds` の intent だけで届くか。届く順序
+    → 届いた (2026-12-16)。「投稿を閉じる」で THREAD_UPDATE (閉じた) が届き、対応を `archived` にして
+    購読を閉じた。約 16 秒後に閉じたスレッドへ投稿すると、THREAD_UPDATE (開いた) が MESSAGE_CREATE より
+    先に届き、対応を `active` に戻して購読を張り直してから送った。返答は約 2.6 秒後に投稿され、同じ
+    サイドチャットの文脈を保っていた。スレッドの削除は、まだ確かめていない
+15. Webhook での投稿 (#19、9.2 の 5) と、その投稿がループしないか
+    → 確かめた (2026-12-16)。Bot のロールに「ウェブフックの管理」を付けて起動すると、Webhook を作り、
+    権限の不足 (終了コード 2) は起きなかった。返答は Webhook から Muse の名前で、人の入力 (9.2 の 9) は
+    「Muse アプリ」の名前で投稿され、3 件とも 1 回ずつで二重にならなかった。Webhook の投稿も
+    `author.bot` が真なので、`webhook_id` の判定より先に `bot_author` で捨てられ、Muse へ送り返していない。
+    自分の送信のエコーも捨てられた (11)
+16. 購読しているサイドチャットに、返答と状態のほかにどんなイベントが届くか
+    → `sessions.updated` が届き、`session.session_id`・`session.title` (Muse が付けた名前)・
+    `session.snippet`・`session.archived`・`session.updated_at`・`is_thread` などを持つ (3.3)。
+    スレッドのタイトルとの対応は #76、アプリで作ったサイドチャットの同期は #78 で扱う。
+    メインのチャットの購読に、ほかのサイドチャットの `sessions.updated` が届くかは、まだ見ていない
 
 調べるために、受けた生イベントを JSONL に書き出すデバッグ用の設定 (`BRIDGE_RECORD_EVENTS_PATH`) を
 用意する。1 行は `{"ts": 受けた時刻, "session_id": 購読したサイドチャット, "event": 生のイベント}`。
@@ -1015,8 +1079,8 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
   見ていない (13 章の 1)
 - 新しいサイドチャットの最初の返答の取りこぼし。購読は送信の確認の後にしか張れず (13 章の 2)、
   その前に書き出された返答は失う。サービスが購読の前の分を渡せるようになるまで防げない
-- 画像の添付を `image` で送る → #14 で足した (9.1、9.3)
+- 画像の添付を `image` で送る → #14 で足した (9.1、9.3)。実機で確かめた (13 章の 13)
 - ~~Muse が考えている間、Discord に「入力中」を出す (`agent.status`)~~ → #15 で実装した (9.2 の 8)
 - ~~Muse アプリから人が打ったメッセージの Discord への転送 (確認の ID でエコーを除く)~~ → #17 で実装した (9.2 の 9)
 - Webhook を使い、Muse の名前 (`muse_name`) で投稿する
-  (#19 で、`BRIDGE_POST_VIA_WEBHOOK=true` のときだけ行うようにした。9.2 の 5 と 11 章)
+  (#19 で、`BRIDGE_POST_VIA_WEBHOOK=true` のときだけ行うようにした。9.2 の 5 と 11 章。実機で確かめた。13 章の 15)
