@@ -247,10 +247,13 @@ sudo docker compose logs -f musegadget
    instance_compose build
    ```
 
-3. 手順 2〜5 の `sudo docker compose` をすべて `instance_compose` に置き換えます。
+3. [複数台の設定検査](MULTI.md) を行います。名前付きの 2 組なら `sudo bash check-instances.sh a b`、
+   既存の単体構成に追加する場合は `sudo bash check-instances.sh --include-default b` を使います。
+   フォーラム・Bot トークンの重複や設定の取り違えがあれば、修正してから進めます。
+4. 手順 2〜5 の `sudo docker compose` をすべて `instance_compose` に置き換えます。
    別のマシンから呼ぶ場合も、対象のマシンで同じ名前と関数を指定します。既存の単体構成の
    DB は自動でコピーされません。別アカウントのペアリングや DB を複製しないでください。
-4. 運用時も `instance_compose ps`、`instance_compose logs -f bridge` のように対象を指定します。
+5. 運用時も `instance_compose ps`、`instance_compose logs -f bridge` のように対象を指定します。
    状態、ホーム、ソケット、DB のボリューム名にはすべて `muse-contained-b_` が付きます。
    イメージは共通です。
 
