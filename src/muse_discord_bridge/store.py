@@ -110,12 +110,14 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         """,
     ),
     # 7: where a mapping came from (#78): 'discord' for a thread started in the forum, 'muse'
-    # for a side chat made in the Muse app that the bridge made a thread for; and when the
-    # thread was deleted on Discord, so that such a mapping is never taken up again.
+    # for a side chat made in the Muse app that the bridge made a thread for; when the thread
+    # was deleted on Discord, so that such a mapping is never taken up again; and when a synced
+    # side chat stopped being synced (its name lost the marker, or it was archived in the app).
     (
         "ALTER TABLE thread_map ADD COLUMN origin TEXT NOT NULL DEFAULT 'discord' "
         "CHECK (origin IN ('discord', 'muse'))",
         "ALTER TABLE thread_map ADD COLUMN deleted_at TEXT",
+        "ALTER TABLE thread_map ADD COLUMN unsynced_at TEXT",
     ),
 )
 
@@ -141,7 +143,7 @@ MAX_ERROR_LENGTH = 500
 
 _THREAD_COLUMNS = (
     "discord_thread_id, forum_channel_id, guild_id, thread_title, muse_session_id, status, "
-    "created_at, updated_at, origin, deleted_at"
+    "created_at, updated_at, origin, deleted_at, unsynced_at"
 )
 _INBOUND_COLUMNS = (
     "discord_message_id, discord_thread_id, state, attempts, muse_message_id, last_error"
@@ -197,6 +199,9 @@ class ThreadMapping:
     """:data:`ORIGIN_DISCORD` or :data:`ORIGIN_MUSE` (#78)."""
     deleted_at: str | None = None
     """When the thread was deleted on Discord, if it was."""
+    unsynced_at: str | None = None
+    """For a synced side chat: since when it is not synced (its name lost the marker, or it
+    was archived in the app); None while it is (#78)."""
 
     @property
     def synced(self) -> bool:
@@ -299,7 +304,7 @@ class Store:
             if existing is None:
                 self._conn.execute(
                     f"INSERT INTO thread_map ({_THREAD_COLUMNS}) "
-                    f"VALUES (?, ?, ?, ?, ?, 'active', ?, ?, '{ORIGIN_DISCORD}', NULL)",
+                    f"VALUES (?, ?, ?, ?, ?, 'active', ?, ?, '{ORIGIN_DISCORD}', NULL, NULL)",
                     (thread_id, forum_channel_id, guild_id, title, str(uuid.uuid4()), now, now),
                 )
             elif existing.title != title:
@@ -325,7 +330,7 @@ class Store:
         now = self._timestamp()
         self._conn.execute(
             f"INSERT INTO thread_map ({_THREAD_COLUMNS}) "
-            "VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, NULL)",
+            "VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, NULL, NULL)",
             (thread_id, forum_channel_id, guild_id, title, session_id, now, now, ORIGIN_MUSE),
         )
         mapping = self.get_thread(thread_id)
@@ -336,11 +341,28 @@ class Store:
         """The thread was deleted on Discord: archive its mapping and record when.
 
         Raises :class:`InvalidTransitionError` if the thread is not mapped."""
+        self._update_thread(
+            thread_id, "status = 'archived', deleted_at = COALESCE(deleted_at, ?)", True
+        )
+
+    def unsync_thread(self, thread_id: int) -> None:
+        """Stop syncing a synced side chat: archive its mapping and record since when (the
+        first time is kept). Raises :class:`InvalidTransitionError` if it is not mapped."""
+        self._update_thread(
+            thread_id, "status = 'archived', unsynced_at = COALESCE(unsynced_at, ?)", True
+        )
+
+    def resync_thread(self, thread_id: int) -> None:
+        """Sync a side chat again: its mapping becomes ``active`` and no longer unsynced.
+        Raises :class:`InvalidTransitionError` if it is not mapped."""
+        self._update_thread(thread_id, "status = 'active', unsynced_at = NULL", False)
+
+    def _update_thread(self, thread_id: int, assignments: str, with_now: bool) -> None:
         now = self._timestamp()
+        params: tuple[object, ...] = (now,) if with_now else ()
         cursor = self._conn.execute(
-            "UPDATE thread_map SET status = 'archived', deleted_at = COALESCE(deleted_at, ?), "
-            "updated_at = ? WHERE discord_thread_id = ?",
-            (now, now, thread_id),
+            f"UPDATE thread_map SET {assignments}, updated_at = ? WHERE discord_thread_id = ?",
+            (*params, now, thread_id),
         )
         if cursor.rowcount == 0:
             raise InvalidTransitionError(f"thread {thread_id} is not mapped")

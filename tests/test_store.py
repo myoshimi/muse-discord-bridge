@@ -95,6 +95,7 @@ def test_schema_has_the_tables_and_columns_of_the_design(store, db_path):
             "updated_at",
             "origin",
             "deleted_at",
+            "unsynced_at",
         ]
         assert columns("inbound_messages") == [
             "discord_message_id",
@@ -130,14 +131,16 @@ def test_schema_checks_reject_unknown_states(store, db_path):
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 "INSERT INTO thread_map "
-                "VALUES (1, 2, 3, 't', 's', 'closed', 'x', 'x', 'discord', NULL)"
+                "VALUES (1, 2, 3, 't', 's', 'closed', 'x', 'x', 'discord', NULL, NULL)"
             )
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
-                "INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x', 'app', NULL)"
+                "INSERT INTO thread_map "
+                "VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x', 'app', NULL, NULL)"
             )
         conn.execute(
-            "INSERT INTO thread_map VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x', 'discord', NULL)"
+            "INSERT INTO thread_map "
+            "VALUES (1, 2, 3, 't', 's', 'active', 'x', 'x', 'discord', NULL, NULL)"
         )
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
@@ -1384,3 +1387,26 @@ def test_mark_thread_deleted_archives_the_mapping_and_records_when(store, clock)
     assert mapping.deleted_at == "2026-12-15T01:02:03.000+00:00"
     with pytest.raises(InvalidTransitionError):
         store.mark_thread_deleted(999)
+
+
+def test_unsync_and_resync_a_synced_side_chat(store, clock):
+    # The marker left the side chat's name, or it was archived in the app; then it came back.
+    adopt(store, 1)
+    clock.advance()
+
+    store.unsync_thread(1)
+    mapping = store.get_thread(1)
+    assert (mapping.status, mapping.unsynced_at) == ("archived", "2026-12-15T01:02:04.000+00:00")
+    clock.advance()
+    store.unsync_thread(1)  # again: the first time is kept
+    assert store.get_thread(1).unsynced_at == "2026-12-15T01:02:04.000+00:00"
+    assert store.subscribable_threads() == []
+
+    store.resync_thread(1)
+    mapping = store.get_thread(1)
+    assert (mapping.status, mapping.unsynced_at) == ("active", None)
+    assert [m.thread_id for m in store.subscribable_threads()] == [1]
+    with pytest.raises(InvalidTransitionError):
+        store.unsync_thread(999)
+    with pytest.raises(InvalidTransitionError):
+        store.resync_thread(999)
