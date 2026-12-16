@@ -116,7 +116,9 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         ),
         on_thread_delete=lambda thread_id: bridge.handle_thread_delete(thread_id),
     )
-    discord_port: DiscordClientPort | WebhookPort = DiscordClientPort(bot)
+    discord_port: DiscordClientPort | WebhookPort = DiscordClientPort(
+        bot, forum_channel_id=settings.discord_forum_channel_id
+    )
     if settings.post_via_webhook:
         discord_port = webhook_port = WebhookPort(
             bot,
@@ -138,6 +140,8 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         edit_corrections=settings.edit_corrections,
         relay_muse_user_messages=settings.relay_muse_user_messages,
         sync_thread_title=settings.sync_thread_title,
+        sync_muse_side_chats=settings.sync_muse_side_chats,
+        side_chat_marker=settings.side_chat_marker,
         timing=Timing(reply_wait_on_stop_s=settings.stop_reply_wait_s),
     )
     backfill = Backfill(

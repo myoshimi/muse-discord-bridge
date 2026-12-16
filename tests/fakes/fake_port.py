@@ -14,6 +14,9 @@ to fail or to hold posts back::
     port.shown[message_id]                             # what a posted message shows now
     port.script_rename(DiscordError("403", permanent=True))  # next thread rename raises
     await port.wait_renames(1)                         # (thread_id, name) of each rename
+    port.script_create_thread(DiscordError("403", permanent=True))  # next thread raises
+    port.hold_create_thread()                          # threads wait until released
+    await port.wait_created_threads(1)                 # (name, content) of each new thread
 
 IDs are small fake numbers.
 """
@@ -26,7 +29,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
-from muse_discord_bridge.bridge import DiscordError
+from muse_discord_bridge.bridge import DiscordError, NewThread
 from muse_discord_bridge.discord_io.models import ForumMessage
 
 
@@ -68,6 +71,13 @@ class FakeDiscordPort:
         self.renames: list[tuple[int, str]] = []  # (thread_id, name) of each rename that went
         self.rename_attempts = 0  # failed ones included
         self._rename_script: deque[BaseException] = deque()
+        self.created_threads: list[tuple[str, str]] = []  # (name, content) of each new thread
+        self.created_thread_ids: list[int] = []
+        self.create_thread_attempts = 0  # failed ones included
+        self._create_thread_script: deque[BaseException] = deque()
+        self._create_released = asyncio.Event()
+        self._create_released.set()
+        self._thread_ids = itertools.count(3000)
 
     # -- scripting
 
@@ -89,6 +99,15 @@ class FakeDiscordPort:
 
     def script_rename(self, *errors: BaseException) -> None:
         self._rename_script.extend(errors)
+
+    def script_create_thread(self, *errors: BaseException) -> None:
+        self._create_thread_script.extend(errors)
+
+    def hold_create_thread(self) -> None:
+        self._create_released.clear()
+
+    def release_create_thread(self) -> None:
+        self._create_released.set()
 
     def hold_posts(self) -> None:
         self._released.clear()
@@ -166,6 +185,18 @@ class FakeDiscordPort:
         self.renames.append((thread_id, name))
         await self._notify()
 
+    async def create_thread(self, name: str, content: str) -> NewThread:
+        self.create_thread_attempts += 1
+        await self._notify()
+        await self._create_released.wait()
+        if self._create_thread_script:
+            raise self._create_thread_script.popleft()
+        thread_id = next(self._thread_ids)
+        self.created_threads.append((name, content))
+        self.created_thread_ids.append(thread_id)
+        await self._notify()
+        return NewThread(thread_id=thread_id, forum_channel_id=100, guild_id=10)
+
     # -- waiting
 
     async def wait_posts(self, count: int = 1, *, within_s: float = 2.0) -> list[Post]:
@@ -193,6 +224,13 @@ class FakeDiscordPort:
 
     async def wait_rename_attempts(self, count: int = 1, *, within_s: float = 2.0) -> None:
         await self._wait_for(lambda: self.rename_attempts >= count, within_s)
+
+    async def wait_created_threads(self, count: int = 1, *, within_s: float = 2.0) -> list[Any]:
+        await self._wait_for(lambda: len(self.created_threads) >= count, within_s)
+        return self.created_threads
+
+    async def wait_create_thread_attempts(self, count: int = 1, *, within_s: float = 2.0) -> None:
+        await self._wait_for(lambda: self.create_thread_attempts >= count, within_s)
 
     async def _wait_for(self, predicate: Any, within_s: float) -> None:
         async with asyncio.timeout(within_s), self._changed:

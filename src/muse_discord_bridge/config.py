@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from muse_discord_bridge.side_chat_sync import DEFAULT_SIDE_CHAT_MARKER
+
 DEFAULT_MUSEGADGET_SOCKET = Path("/run/musegadget/musegadget.sock")
 DEFAULT_DB_PATH = Path("data/bridge.sqlite3")
 # Never close idle subscriptions: the service does not replay what a side chat got while its
@@ -36,6 +38,13 @@ BAD_INSTANCE_NAME = (
     "starting with a letter or digit"
 )
 BAD_AVATAR = "BRIDGE_BOT_AVATAR must be a file path or an https:// URL"
+
+MAX_SIDE_CHAT_MARKER = 32
+BAD_SIDE_CHAT_MARKER = (
+    f"BRIDGE_SYNC_SIDE_CHAT_MARKER must be 1 to {MAX_SIDE_CHAT_MARKER} characters "
+    "without control characters"
+)
+_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
 NO_ALLOWLIST = (
     "set BRIDGE_ALLOWED_USER_IDS or BRIDGE_ALLOWED_ROLE_IDS, or BRIDGE_ALLOW_EVERYONE=true"
 )
@@ -92,6 +101,10 @@ class Settings:
     # Rename each thread to the name Muse gave its side chat (#76). Off: it overwrites the
     # titles people gave their threads.
     sync_thread_title: bool = False
+    # Make a thread for each side chat made in the Muse app whose name holds the marker, and
+    # relay both ways (#78). Off: it shows conversations of the Muse app in Discord.
+    sync_muse_side_chats: bool = False
+    side_chat_marker: str = DEFAULT_SIDE_CHAT_MARKER
 
     def __repr__(self) -> str:
         # Keep the token out of reprs, tracebacks and debug logs.
@@ -117,7 +130,9 @@ class Settings:
             f"bot_avatar={self.bot_avatar and avatar_source_for_logs(self.bot_avatar)!r}, "
             f"bot_name_from_muse={self.bot_name_from_muse}, "
             f"rebind_forum={self.rebind_forum}, "
-            f"sync_thread_title={self.sync_thread_title})"
+            f"sync_thread_title={self.sync_thread_title}, "
+            f"sync_muse_side_chats={self.sync_muse_side_chats}, "
+            f"side_chat_marker={self.side_chat_marker!r})"
         )
 
 
@@ -216,6 +231,12 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     sync_thread_title = _flag(
         text("BRIDGE_SYNC_THREAD_TITLE"), "BRIDGE_SYNC_THREAD_TITLE", problems
     )
+    sync_muse_side_chats = _flag(
+        text("BRIDGE_SYNC_MUSE_SIDE_CHATS"), "BRIDGE_SYNC_MUSE_SIDE_CHATS", problems
+    )
+    side_chat_marker = text("BRIDGE_SYNC_SIDE_CHAT_MARKER") or DEFAULT_SIDE_CHAT_MARKER
+    if len(side_chat_marker) > MAX_SIDE_CHAT_MARKER or _CONTROL.search(side_chat_marker):
+        problems.append(BAD_SIDE_CHAT_MARKER)
 
     if problems:
         raise ConfigError(problems)
@@ -225,6 +246,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     assert post_via_webhook is not None and edit_corrections is not None
     assert relay_muse_user_messages is not None and bot_name_from_muse is not None
     assert rebind_forum is not None and sync_thread_title is not None
+    assert sync_muse_side_chats is not None
     return Settings(
         discord_bot_token=token,
         discord_forum_channel_id=forum_channel_id,
@@ -250,6 +272,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         bot_name_from_muse=bot_name_from_muse,
         rebind_forum=rebind_forum,
         sync_thread_title=sync_thread_title,
+        sync_muse_side_chats=sync_muse_side_chats,
+        side_chat_marker=side_chat_marker,
     )
 
 

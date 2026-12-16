@@ -17,12 +17,14 @@ from muse_discord_bridge.muse.events import (
     AssistantCorrection,
     AssistantReply,
     ReplyAssembler,
+    SideChatUpdate,
     UserMessage,
     comparable_text,
     event_message_id,
     event_name,
     event_session_id,
     session_title,
+    side_chat_update,
     transcript_text,
 )
 
@@ -1042,3 +1044,106 @@ def test_session_title_does_not_depend_on_the_kind_of_change(change):
     event = sessions_updated()
     event["payload"]["change"] = change
     assert session_title(event, SESSION) == "旅行の計画"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "1\N{VARIATION SELECTOR-16}\N{COMBINING ENCLOSING KEYCAP} 旅行の計画",
+        "#\N{VARIATION SELECTOR-16}\N{COMBINING ENCLOSING KEYCAP} 旅行の計画",
+        "*\N{COMBINING ENCLOSING KEYCAP} 旅行の計画",
+        "\N{INFORMATION SOURCE}\N{VARIATION SELECTOR-16} 旅行の計画",
+        "\N{DOUBLE EXCLAMATION MARK}\N{VARIATION SELECTOR-16} 旅行の計画",
+        "\N{EXCLAMATION QUESTION MARK}\N{VARIATION SELECTOR-16} 旅行の計画",
+        "\N{PART ALTERNATION MARK}\N{VARIATION SELECTOR-16} 旅行の計画",
+        "\N{WAVING BLACK FLAG}\N{ZERO WIDTH JOINER}\N{SKULL AND CROSSBONES}"
+        "\N{VARIATION SELECTOR-16} 旅行の計画",
+    ],
+)
+def test_session_title_drops_keycaps_and_text_symbols_shown_as_emoji(raw):
+    # #82: keycaps and symbols that are emoji only with VS16 were left in the name.
+    assert session_title(sessions_updated(raw), SESSION) == "旅行の計画"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "\N{BLACK STAR} 旅行の計画",
+        "\N{PARENTHESIZED IDEOGRAPH STOCK} 旅行の計画",
+        "\N{INFORMATION SOURCE} 旅行の計画",  # no VS16: shown as a letter-like symbol
+        "\N{EIGHTH NOTE} 旅行の計画",
+        "1 旅行の計画",
+        "#1 旅行の計画",
+    ],
+)
+def test_session_title_keeps_symbols_that_are_not_emoji(raw):
+    # #82: a name may begin with a symbol that is text, such as a star or ㈱.
+    assert session_title(sessions_updated(raw), SESSION) == raw
+
+
+# --- side chats seen from the main chat (#78) -----------------------------------------------
+
+
+def test_side_chat_update_reads_another_side_chat_seen_from_the_main_chat():
+    # On a device the main chat's subscription got this for side chats made in the app.
+    event = sessions_updated(
+        "\N{SLEEPING SYMBOL} 旅行の計画 [discord]", snippet="最新の\nメッセージ\x07"
+    )
+
+    assert side_chat_update(event) == SideChatUpdate(
+        session_id=SESSION,
+        name="旅行の計画 [discord]",
+        snippet="最新の\nメッセージ",
+        archived=False,
+    )
+
+
+def test_side_chat_update_keeps_the_whole_name_and_reads_archived():
+    event = sessions_updated("あ" * 150 + " [discord]", archived=True)
+
+    update = side_chat_update(event)
+
+    assert update is not None
+    assert update.name == "あ" * 150 + " [discord]"  # the marker may be past 100 characters
+    assert update.archived is True
+
+
+@pytest.mark.parametrize(
+    ("session", "expected"),
+    [
+        ({"snippet": None}, ""),
+        ({"snippet": 3}, ""),
+        ({"title": ""}, ""),
+        ({"title": "\N{SLEEPING SYMBOL}"}, ""),
+    ],
+)
+def test_side_chat_update_takes_a_missing_snippet_or_blank_name_as_empty(session, expected):
+    update = side_chat_update(sessions_updated(**session))
+    assert update is not None
+    assert (update.snippet if "snippet" in session else update.name) == expected
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        pytest.param(sessions_updated(None), id="no-title"),
+        pytest.param(sessions_updated(42), id="title-not-a-string"),
+        pytest.param(sessions_updated(is_primary=True), id="main-chat"),
+        pytest.param(sessions_updated(is_thread=False), id="not-a-side-chat"),
+        pytest.param(sessions_updated(session_id=None), id="session-without-id"),
+        pytest.param(sessions_updated(session_id="x" * 600), id="session-id-too-long"),
+        pytest.param({**sessions_updated(), "event": "sessions.created"}, id="other-event"),
+        pytest.param({**sessions_updated(), "type": "chat_event"}, id="not-type-event"),
+        pytest.param(ev("sessions.updated", session_id=SESSION), id="no-session"),
+        pytest.param({"event": "sessions.updated", "payload": []}, id="payload-not-a-dict"),
+        pytest.param("not a dict", id="not-a-dict"),
+    ],
+)
+def test_side_chat_update_is_none_for_anything_else(event):
+    assert side_chat_update(event) is None
+
+
+def test_side_chat_update_ignores_an_event_that_names_another_chat_than_its_session():
+    event = sessions_updated()
+    event["payload"]["session_id"] = OTHER_SESSION
+    assert side_chat_update(event) is None

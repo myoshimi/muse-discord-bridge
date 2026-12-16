@@ -13,7 +13,7 @@ from typing import Any
 import aiohttp
 import discord
 
-from muse_discord_bridge.bridge import DiscordError, Refused
+from muse_discord_bridge.bridge import DiscordError, NewThread, Refused
 from muse_discord_bridge.discord_io.access import AUTHOR_NOT_ALLOWED, AccessPolicy
 from muse_discord_bridge.discord_io.filters import skip_reason
 from muse_discord_bridge.discord_io.models import ForumMessage, to_forum_message
@@ -27,6 +27,8 @@ NETWORK_ERRORS = (aiohttp.ClientError, OSError)
 AUTHOR_LEFT = "author_left"
 # The audit log's reason for renaming a thread to the side chat's name (#76).
 RENAME_REASON = "muse-discord-bridge: BRIDGE_SYNC_THREAD_TITLE"
+# ... and for making a thread for a side chat made in the Muse app (#78).
+SYNC_REASON = "muse-discord-bridge: BRIDGE_SYNC_MUSE_SIDE_CHATS"
 _RATE_LIMITED = 429
 
 
@@ -199,10 +201,13 @@ class BridgeBot(discord.Client):
 
 
 class DiscordClientPort:
-    """The bridge's :class:`~muse_discord_bridge.bridge.DiscordPort` over a BridgeBot."""
+    """The bridge's :class:`~muse_discord_bridge.bridge.DiscordPort` over a BridgeBot.
 
-    def __init__(self, client: BridgeBot) -> None:
+    ``forum_channel_id`` is the forum :meth:`create_thread` makes threads in."""
+
+    def __init__(self, client: BridgeBot, *, forum_channel_id: int | None = None) -> None:
         self._client = client
+        self._forum_channel_id = forum_channel_id
 
     async def fetch_message(self, thread_id: int, message_id: int) -> ForumMessage | Refused | None:
         try:
@@ -297,6 +302,29 @@ class DiscordClientPort:
             raise _discord_error(exc) from exc
         except NETWORK_ERRORS as exc:
             raise _discord_error(exc) from exc
+
+    async def create_thread(self, name: str, content: str) -> NewThread:
+        # Needs Create Posts (Send Messages) in the forum. A forum that requires a tag refuses
+        # a post without one (400).
+        forum_id = self._forum_channel_id
+        if forum_id is None:
+            raise DiscordError("no forum channel to make threads in", permanent=True)
+        try:
+            forum = self._client.get_channel(forum_id)
+            if forum is None:
+                forum = await self._client.fetch_channel(forum_id)
+            if not isinstance(forum, discord.ForumChannel):
+                raise DiscordError(f"channel {forum_id} is not a forum", permanent=True)
+            created = await forum.create_thread(
+                name=name,
+                content=content,
+                allowed_mentions=discord.AllowedMentions.none(),
+                reason=SYNC_REASON,
+            )
+        except (discord.HTTPException, *NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+        thread = created.thread
+        return NewThread(thread_id=thread.id, forum_channel_id=forum_id, guild_id=thread.guild.id)
 
     async def _thread(self, thread_id: int) -> discord.Thread:
         channel = self._client.get_channel(thread_id)
