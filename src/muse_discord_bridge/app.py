@@ -20,6 +20,7 @@ from typing import Any
 
 import discord
 
+from muse_discord_bridge import health
 from muse_discord_bridge.bridge import Bridge, Timing
 from muse_discord_bridge.config import Settings
 from muse_discord_bridge.discord_io.access import AccessPolicy
@@ -75,12 +76,13 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
 
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
+    started = False
     startup_failed = False
     bad_settings = False
     profile_task: asyncio.Task[None] | None = None
 
     async def on_first_ready() -> None:
-        nonlocal startup_failed, bad_settings, profile_task
+        nonlocal started, startup_failed, bad_settings, profile_task
         assert bridge is not None
         # Not once stopping: a READY that comes after a SIGTERM would leave a task behind
         # that the shutdown has already passed by (#70).
@@ -97,6 +99,7 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
             await thread_state.run()
             await backfill.run()
             await bridge.start()
+            started = True
         except WebhookSetupError as exc:
             log.error("replies cannot go through a webhook", extra={"hint": exc.hint})
             bad_settings = True
@@ -180,13 +183,28 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         webhook=webhook_port,
     )
 
+    def status() -> str:
+        if not started:
+            return "starting"
+        return "ready" if bot.gateway_connected else "discord-disconnected"
+
     signals = (signal.SIGTERM, signal.SIGINT)
     for signum in signals:
         loop.add_signal_handler(signum, stop.set)
     discord_task = asyncio.create_task(bot.start(settings.discord_bot_token))
     stop_task = asyncio.create_task(stop.wait())
     try:
-        await asyncio.wait({discord_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        try:
+            async with health.serve(settings.health_socket, status):
+                await asyncio.wait({discord_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        except OSError:
+            # bind() failed before yielding to the login task. Do not contact Discord
+            # with a conflicting or unusable health socket.
+            discord_task.cancel()
+            log.error(
+                "could not open the health socket", extra={"hint": "check BRIDGE_HEALTH_SOCKET"}
+            )
+            bad_settings = True
         if bad_settings:
             code = EXIT_BAD_SETTINGS
         elif startup_failed:

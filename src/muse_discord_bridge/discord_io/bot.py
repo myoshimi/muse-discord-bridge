@@ -66,8 +66,18 @@ class BridgeBot(discord.Client):
         self._on_thread_update = on_thread_update
         self._on_thread_delete = on_thread_delete
         self._was_ready = False
+        # is_ready() can remain true during a reconnect. The gateway may return with
+        # RESUMED instead of READY, in which case the bridge must not start again.
+        self.gateway_connected = False
+
+    async def on_disconnect(self) -> None:
+        self.gateway_connected = False
+
+    async def on_resumed(self) -> None:
+        self.gateway_connected = True
 
     async def on_ready(self) -> None:
+        self.gateway_connected = True
         if self._was_ready:
             log.info("discord ready again")
             return
