@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
@@ -137,32 +136,150 @@ _TITLE_SCAN_CHARS = 1000
 """Only this much of a side chat name is looked at, whatever the service sends."""
 
 _TITLE_SPACE_RUNS = re.compile(r"\s+")
-# What joins or shapes an emoji: ZWJ, variation selectors, the keycap mark.
-_EMOJI_JOINERS = frozenset("\u200d\ufe0e\ufe0f\u20e3")
+
+_VS15 = "\ufe0e"
+_VS16 = "\ufe0f"
+_ZWJ = "\u200d"
+_KEYCAP = "\u20e3"
+_KEYCAP_BASES = frozenset("0123456789#*")
+
+# Extended_Pictographic of Unicode's emoji-data.txt (emoji 15.1), as code point ranges. A
+# symbol in the BMP among these is an emoji only when it is shown as one by default (below)
+# or is followed by VS16; elsewhere (``★``, ``ℹ`` without VS16) it is text.
+_PICTOGRAPHIC_BMP = (
+    (0x00A9, 0x00A9), (0x00AE, 0x00AE), (0x203C, 0x203C), (0x2049, 0x2049),
+    (0x2122, 0x2122), (0x2139, 0x2139), (0x2194, 0x2199), (0x21A9, 0x21AA),
+    (0x231A, 0x231B), (0x2328, 0x2328), (0x2388, 0x2388), (0x23CF, 0x23CF),
+    (0x23E9, 0x23F3), (0x23F8, 0x23FA), (0x24C2, 0x24C2), (0x25AA, 0x25AB),
+    (0x25B6, 0x25B6), (0x25C0, 0x25C0), (0x25FB, 0x25FE), (0x2600, 0x2605),
+    (0x2607, 0x2612), (0x2614, 0x2685), (0x2690, 0x2705), (0x2708, 0x2712),
+    (0x2714, 0x2714), (0x2716, 0x2716), (0x271D, 0x271D), (0x2721, 0x2721),
+    (0x2728, 0x2728), (0x2733, 0x2734), (0x2744, 0x2744), (0x2747, 0x2747),
+    (0x274C, 0x274C), (0x274E, 0x274E), (0x2753, 0x2755), (0x2757, 0x2757),
+    (0x2763, 0x2767), (0x2795, 0x2797), (0x27A1, 0x27A1), (0x27B0, 0x27B0),
+    (0x27BF, 0x27BF), (0x2934, 0x2935), (0x2B05, 0x2B07), (0x2B1B, 0x2B1C),
+    (0x2B50, 0x2B50), (0x2B55, 0x2B55), (0x3030, 0x3030), (0x303D, 0x303D),
+    (0x3297, 0x3297), (0x3299, 0x3299),
+)  # fmt: skip
+# Emoji_Presentation in the BMP: shown as emoji without VS16.
+_EMOJI_PRESENTATION_BMP = (
+    (0x231A, 0x231B), (0x23E9, 0x23EC), (0x23F0, 0x23F0), (0x23F3, 0x23F3),
+    (0x25FD, 0x25FE), (0x2614, 0x2615), (0x2648, 0x2653), (0x267F, 0x267F),
+    (0x2693, 0x2693), (0x26A1, 0x26A1), (0x26AA, 0x26AB), (0x26BD, 0x26BE),
+    (0x26C4, 0x26C5), (0x26CE, 0x26CE), (0x26D4, 0x26D4), (0x26EA, 0x26EA),
+    (0x26F2, 0x26F3), (0x26F5, 0x26F5), (0x26FA, 0x26FA), (0x26FD, 0x26FD),
+    (0x2705, 0x2705), (0x270A, 0x270B), (0x2728, 0x2728), (0x274C, 0x274C),
+    (0x274E, 0x274E), (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797),
+    (0x27B0, 0x27B0), (0x27BF, 0x27BF), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50),
+    (0x2B55, 0x2B55),
+)  # fmt: skip
+# Beyond the BMP every one of these counts, whatever its default presentation.
+_PICTOGRAPHIC_SMP = (
+    (0x1F000, 0x1F0FF), (0x1F10D, 0x1F10F), (0x1F12F, 0x1F12F), (0x1F16C, 0x1F171),
+    (0x1F17E, 0x1F17F), (0x1F18E, 0x1F18E), (0x1F191, 0x1F19A), (0x1F1AD, 0x1F1E5),
+    (0x1F201, 0x1F20F), (0x1F21A, 0x1F21A), (0x1F22F, 0x1F22F), (0x1F232, 0x1F23A),
+    (0x1F23C, 0x1F23F), (0x1F249, 0x1F3FA), (0x1F400, 0x1F53D), (0x1F546, 0x1F64F),
+    (0x1F680, 0x1F6FF), (0x1F774, 0x1F77F), (0x1F7D5, 0x1F7FF), (0x1F80C, 0x1F80F),
+    (0x1F848, 0x1F84F), (0x1F85A, 0x1F85F), (0x1F888, 0x1F88F), (0x1F8AE, 0x1F8FF),
+    (0x1F90C, 0x1F93A), (0x1F93C, 0x1F945), (0x1F947, 0x1FAFF), (0x1FC00, 0x1FFFD),
+)  # fmt: skip
 
 
-def _is_emoji_part(char: str) -> bool:
-    """Part of an emoji: a pictograph or other symbol (category So, regional indicators
-    included), a skin tone, a tag character or a joiner."""
+def _in(code: int, ranges: tuple[tuple[int, int], ...]) -> bool:
+    return any(low <= code <= high for low, high in ranges)
+
+
+def _is_pictographic(char: str) -> bool:
+    code = ord(char)
+    return _in(code, _PICTOGRAPHIC_SMP if code > 0xFFFF else _PICTOGRAPHIC_BMP)
+
+
+def _is_regional_indicator(code: int) -> bool:
+    """Half of a flag."""
+    return 0x1F1E6 <= code <= 0x1F1FF
+
+
+def _is_modifier(char: str) -> bool:
+    """What may follow an emoji inside it: a variation selector, the keycap mark, a skin
+    tone or a tag character (subdivision flags)."""
     code = ord(char)
     return (
-        unicodedata.category(char) == "So"
-        or char in _EMOJI_JOINERS
+        char in (_VS15, _VS16, _KEYCAP)
         or 0x1F3FB <= code <= 0x1F3FF  # skin tones
-        or 0xE0020 <= code <= 0xE007F  # tags (subdivision flags)
+        or 0xE0020 <= code <= 0xE007F  # tags
     )
+
+
+def _emoji_end(text: str, start: int) -> int:
+    """Where the emoji at ``text[start]`` ends; ``start`` when no emoji begins there.
+
+    An emoji is a keycap (``1️⃣``, ``#️⃣``), a regional indicator (half a flag), or a
+    pictograph (Extended_Pictographic) that is shown as an emoji: beyond the BMP always, in
+    the BMP when it is by default or VS16 follows (``ℹ️``, ``‼️``, but not ``★``). Then come
+    its modifiers and the pictographs joined to it with ZWJ.
+    """
+    char = text[start]
+    after = text[start + 1 : start + 3]
+    code = ord(char)
+    if char in _KEYCAP_BASES:
+        if after[:1] == _KEYCAP:
+            end = start + 2
+        elif after == _VS16 + _KEYCAP:
+            end = start + 3
+        else:
+            return start
+    elif _is_regional_indicator(code) or (
+        _is_pictographic(char)
+        and (code > 0xFFFF or _in(code, _EMOJI_PRESENTATION_BMP) or after[:1] == _VS16)
+    ):
+        end = start + 1
+    else:
+        return start
+    while end < len(text):
+        if _is_modifier(text[end]):
+            end += 1
+        elif text[end] == _ZWJ and end + 1 < len(text) and _is_pictographic(text[end + 1]):
+            end += 2
+        else:
+            break
+    return end
 
 
 def _without_leading_emoji(title: str) -> str:
     """``title`` without the run of emoji at its start and the whitespace after it.
 
     On a device the title came as ``"<emoji> <name>"``: the emoji marks what Muse is doing
-    and may change while the name stays (#76).
+    and may change while the name stays (#76). A symbol that is text (``★``, ``㈱``) stays.
     """
     start = 0
-    while start < len(title) and _is_emoji_part(title[start]):
-        start += 1
+    while start < len(title) and (end := _emoji_end(title, start)) > start:
+        start = end
     return title[start:].lstrip()
+
+
+def _side_chat_name(title: str) -> str:
+    """A side chat's ``title`` as its name: control characters dropped, whitespace runs made
+    one space, trimmed, and the leading emoji removed. Only the start is read."""
+    title = _TITLE_SPACE_RUNS.sub(" ", _strip_controls(title[:_TITLE_SCAN_CHARS])).strip()
+    return _without_leading_emoji(title)
+
+
+def _updated_session(event: Any) -> dict | None:
+    """``payload.session`` of a ``sessions.updated`` event, when it names a valid side chat
+    and the event does not name another chat; else None."""
+    if not isinstance(event, dict) or event.get("type", "event") != "event":
+        return None
+    if event_name(event) != "sessions.updated":
+        return None
+    session = _payload(event).get("session")
+    if not isinstance(session, dict):
+        return None
+    session_id = _valid_id(session.get("session_id"))
+    if session_id is None:
+        return None
+    if _raw_session_id(event) and event_session_id(event) != session_id:
+        return None
+    return session
 
 
 def session_title(event: Any, session_id: str) -> str | None:
@@ -176,20 +293,57 @@ def session_title(event: Any, session_id: str) -> str | None:
     event, and for a title that is missing, not a string, blank or only emoji. The kind of
     change (``payload.change``) is not looked at.
     """
-    if not isinstance(event, dict) or event.get("type", "event") != "event":
-        return None
-    if event_name(event) != "sessions.updated":
-        return None
-    session = _payload(event).get("session")
-    if not isinstance(session, dict) or _valid_id(session.get("session_id")) != session_id:
-        return None
-    if _raw_session_id(event) and event_session_id(event) != session_id:
+    session = _updated_session(event)
+    if session is None or session.get("session_id") != session_id:
         return None
     title = session.get("title")
     if not isinstance(title, str):
         return None
-    title = _TITLE_SPACE_RUNS.sub(" ", _strip_controls(title[:_TITLE_SCAN_CHARS])).strip()
-    return _without_leading_emoji(title)[:MAX_TITLE_CHARS].strip() or None
+    return _side_chat_name(title)[:MAX_TITLE_CHARS].strip() or None
+
+
+MAX_SNIPPET_CHARS = 1000
+"""Most characters of a side chat's ``snippet`` kept."""
+
+
+@dataclass(frozen=True)
+class SideChatUpdate:
+    """A ``sessions.updated`` event about some side chat, as the main chat's subscription
+    gets it for every side chat that gets a message (#78).
+
+    ``name`` is the ``title`` without its leading emoji, cleaned as by :func:`session_title`
+    but not cut to a thread name's length ("" when blank or only emoji). ``snippet`` is the
+    latest message's start, without control characters other than newlines and tabs, at most
+    :data:`MAX_SNIPPET_CHARS` ("" when absent). ``archived``: the side chat is archived.
+    """
+
+    session_id: str
+    name: str
+    snippet: str
+    archived: bool
+
+
+def side_chat_update(event: Any) -> SideChatUpdate | None:
+    """The side chat a ``sessions.updated`` event is about, or None (#78).
+
+    None for any other event, for the main chat (``is_primary``) or a session that is not a
+    side chat (``is_thread: false``), and when the title is missing or not a string (such an
+    event says nothing about the name). The event must not name another chat than its
+    ``payload.session.session_id``.
+    """
+    session = _updated_session(event)
+    if session is None or session.get("is_primary") is True or session.get("is_thread") is False:
+        return None
+    title = session.get("title")
+    if not isinstance(title, str):
+        return None
+    snippet = session.get("snippet")
+    return SideChatUpdate(
+        session_id=session["session_id"],
+        name=_side_chat_name(title),
+        snippet=_clean(snippet[:MAX_SNIPPET_CHARS]) if isinstance(snippet, str) else "",
+        archived=session.get("archived") is True,
+    )
 
 
 def transcript_text(value: Any, message_id: str | None = None) -> str:
