@@ -2,7 +2,8 @@
 
 > 既存のペアリングを移す方法 C で、実機への登録、送信、購読、Discord への返信を確認しました。
 > Muse アプリから依頼したコマンドもコンテナ内の UID 10002 で動きました。
-> 新規ペアリング (方法 A・B) とトークンの自動更新は未確認です。
+> 機器のトークンが自動更新された後、ボットを再起動せずに 3 件のチャットの購読が再開しました。
+> 新規 BLE ペアリング (方法 A・B) の実機確認は [#100](https://github.com/myoshimi/muse-discord-bridge/issues/100) で追跡しています。
 > [検証記録](../../../docs/research/2026-12-16-musegadget-in-docker.md) に試験範囲をまとめています。
 
 musegadget (Muse Gadget SDK の Linux 版) とボットを、どちらもコンテナで動かします。Muse がコマンド
