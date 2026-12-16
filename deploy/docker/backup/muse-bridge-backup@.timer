@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily SQLite backup for bridge container %i
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=15min
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

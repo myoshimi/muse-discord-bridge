@@ -1,0 +1,15 @@
+[Unit]
+Description=Back up SQLite for bridge container %i
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -I /opt/muse-bridge-backup/bridge_backup.py --root /var/backups/muse-bridge --container %i --key-file /etc/muse-bridge-backup/%i.key create --keep 14
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/backups/muse-bridge
