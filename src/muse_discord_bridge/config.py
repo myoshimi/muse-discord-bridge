@@ -36,7 +36,8 @@ BAD_INSTANCE_NAME = (
     "starting with a letter or digit"
 )
 BAD_AVATAR = "BRIDGE_BOT_AVATAR must be a file path or an https:// URL"
-DEFAULT_SIDE_CHAT_MARKER = "[discord]"
+from muse_discord_bridge.side_chat_sync import DEFAULT_SIDE_CHAT_MARKER
+
 MAX_SIDE_CHAT_MARKER = 32
 BAD_SIDE_CHAT_MARKER = (
     f"BRIDGE_SYNC_SIDE_CHAT_MARKER must be 1 to {MAX_SIDE_CHAT_MARKER} characters "
