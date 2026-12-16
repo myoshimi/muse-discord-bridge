@@ -1,10 +1,10 @@
 # 調査: Cloudflare Workers などのサーバレス環境で動かせるか
 
-- 日付: 2026-12-15
+- 初回調査 2026-12-15、ローカルでの検証を追記 2026-12-16 (#88)
 - 対象 Issue: #24
 - 前提: 設計書 `docs/superpowers/specs/2026-12-15-muse-discord-bridge-design.md` の 3・4・6・8 章
 - 表記: **[確認]** は一次資料 (コード・公式ドキュメント) で確かめたこと。**[推測]** はそこからの推論。
-  出典は末尾の番号 ([S1] など) で示す
+  **[ローカル検証]** は実験用の workerd での観測。出典は末尾の番号 ([S1] など) で示す
 
 ## 結論
 
@@ -17,8 +17,10 @@
 3. **推奨: 当面は常駐版 (MVP) を正とする。** サーバレス化は「全部を 1 つの DO に載せる」案を
    将来の選択肢として残し、着手は (a) Meta が公式の HTTP/Webhook API を出す、または
    (b) 実機で Worker から Link がつながり、規約上の扱いを Meta に確かめられた、のどちらかを
-   満たしてからにする。今のコードでは、Muse クライアントとストアを Protocol にして差し替えられる形に
-   しておく (「推奨」の節)
+   満たしてからにする。常駐版では Muse とストアの Protocol を実装済み (#36)。
+4. **[ローカル検証]** workerd で SQLite の版管理と重複排除を試し、プロセスをまたいで確認した。
+   Discord ID を JS の数値で受けると精度が落ち、現行の `PRAGMA` とトランザクションにも変更が要る。
+   4 節に再現手順と移植方針を示す。X25519 とローカルの WebSocket は動いたが、Muse への接続は未検証
 
 ## 調べたこと
 
@@ -99,11 +101,14 @@ Noise とこの多重化の形式は `protocols/` の文書には書かれてお
   このプロトコルでは使わない
 - [確認] 外向きの WebSocket は `fetch()` に `Upgrade: websocket` を付けて開ける [S6]。
   バイナリのフレームも送れる
-- [未確認] **`Authorization` ヘッダを付けた外向きの upgrade が通るかは、公式ドキュメントに
-  書かれていない。** `fetch()` の headers に `Upgrade` と `Authorization` を並べる第三者の例はある
-  [S12]。`wss://` の URL を `fetch()` に渡して失敗したという報告もある (https:// で書く必要が
-  あるかもしれない) [S12]
-- [未確認] X25519 の公開鍵を `raw` 形式で読み書きできるか ([S8] は形式を書いていない)
+- [ローカル検証] 4 節の DO から、同じ workerd 内のテスト相手に `https://` の `fetch()` で
+  `Upgrade: websocket` とダミーの `Authorization` を送ると相手が両方のヘッダを確認し、101 を返した。
+  `accept()` の前に `binaryType = "arraybuffer"` を指定してバイナリを往復させた。互換日が
+  2026-03-17 以降の既定ではバイナリを `Blob` として受け取る [S12]。
+  これは Worker 間の通信であり、外部への TLS 接続や実際の Muse の認証は試していない
+- [ローカル検証] Web Crypto で X25519 鍵ペアを 2 組作り、公開鍵を `raw` 形式の 32 バイトとして
+  出力し、上の WebSocket で往復した値を読み込んだ。両方の `deriveBits` で同じ 256 ビットを得た。
+  Noise XX 全体の相互運用性は未確認
 - [推測] CPU は問題にならない。暗号は Web Crypto のネイティブ実装で、1 メッセージあたりの処理は
   ミリ秒単位。30 秒の上限 [S7] には遠い
 - [推測] 作業量は「Noise XX の initiator + フレーム分割 + `ServiceFrame` の protobuf + HTTP 風の
@@ -167,22 +172,42 @@ Noise とこの多重化の形式は `protocols/` の文書には書かれてお
 **[確認]** DO の SQL API は SQLite を使う DO でだけ使え、`DurableObjectStorage` の `sql` に出る
 [S14]。DO の SQLite の料金は 2026-01 から (行の読み書きと保存量) [S5]。
 
-**[推測] DO の SQLite を推奨する。D1 は使わない。**
+**[確認]** DO の `ctx.storage.sql.exec()` は同期呼び出しで、明示的なトランザクションは
+`ctx.storage.transactionSync()` を使う [S14]。書き手は 2 本の接続を持つ 1 つの DO なので、
+その DO に状態も持たせれば、今の `StorePort` と同様に同期 API を使える。これを D1 より優先する。
 
-- この Bot の書き手は 1 か所 (2 本の接続を持つ DO) だけなので、状態を接続の隣に置けば、
-  ネットワークを挟まずに「受けた → 記録 → 送る」を 1 つの流れで書ける。今の `Store` は同期 API で、
-  DO の `sql.exec()` も同期で呼べると Cloudflare のブログが説明している
-  (本調査ではその本文を読んでいない。要確認) [S15]。D1 は非同期で、Worker から別のサービスを呼ぶ形になる
-- 3 つの表 (`thread_map` / `inbound_messages` / `outbound_messages`) と状態の遷移は、ほぼそのまま移せる。
-  変えるところ:
-  - **Discord の snowflake を `TEXT` にする。** 64 ビットの整数で、JavaScript の Number の安全な
-    範囲 (2^53 − 1) を超える。Cloudflare の文書では整数の受け渡しの扱いを確かめられなかったが、
-    同じ SQLite 系の別製品は 2^53 を超える値の読み出しで例外を投げると書いている [S16]
-  - `PRAGMA journal_mode = WAL` と `PRAGMA user_version` によるマイグレーションは、DO で同じに
-    使えるか未確認。版の管理は自前の表で持つほうが確実
-  - 外部キー (`foreign_keys=ON`) が DO の SQLite で有効になるかは未確認
-- 今は記録ファイル (`record_events_path`) をローカルに書いている。DO では書き出し先が無いので、
-  ログ (Workers Logs) か R2 に替える
+#### ローカルでの再現手順 (#24、#88)
+
+リポジトリ直下で次を実行する。プロジェクトの Python 環境と `npx` を使う。初回は npm から
+`workerd@1.20261214.1` を取得する。Cloudflare や Discord のアカウント、SDK トークンは不要。
+
+```sh
+uv run --locked python experiments/workerd/run.py
+```
+
+[実験コード](../../experiments/workerd/) は Python 版の `_MIGRATIONS` を読み、Discord ID と
+読み直し位置の列だけを `TEXT NOT NULL` に置き換えた SQL を一時ディレクトリに作る。
+互換日を 2026-12-01 に固定し、SQLite 用に `enableSql` と一時ディスクを使う [S15]。
+同じディスクで `workerd test` を 2 回実行し、初回に作ったデータを別プロセスで読み直す。
+`globalOutbound` はテスト相手に固定してあり、Worker は外部へ接続しない。終了時に一時データを消す。
+成功時は作成と再起動のそれぞれで `[ PASS ] bridge` が出る。チェックの失敗は終了コードに反映される。
+
+**[ローカル検証] 2026-12-16 に 2 回とも成功した。**
+
+| 対象 | 観測結果 | 移植方針 |
+|---|---|---|
+| Discord の ID | `SELECT 9007199254740993` を JS で読むと `9007199254740992` になった。SQL で先に `CAST(... AS TEXT)` すれば元の値を保持 | HTTP API の 64 ビット ID は文字列で扱う [S16]。DB は符号なし 64 ビットの最大値まで収まる 20 桁の十進文字列に左ゼロ詰めする |
+| 新旧の順序 | `2^53 + 3` と `2^53 + 4` は JS の Number で同じ値になる。20 桁の文字列なら順序と一意性を保てた。桁数の異なる 9 と 10 の小さい方、最大の `2^64 − 1` も正しく取得 | 同じ桁数にそろえると `ORDER BY`、`MAX`、`MIN` が数値順で働く。API に戻すときは `BigInt(value).toString()` で先頭のゼロを外す |
+| 版管理 | `PRAGMA user_version` の読み書きと `PRAGMA journal_mode = WAL` は `SQLITE_AUTH` で拒否された | WAL 指定は省き、専用の版管理表に適用済みの版を記録する。現行の全 7 段階を適用し、再起動時に再適用しないことを確認した |
+| 原子性 | `BEGIN IMMEDIATE` は拒否された。`transactionSync()` 内で例外を投げると、表作成と版の追加が両方戻った。投稿の挿入も取り消せた | 各版の DDL と版の追加を 1 つの同期コールバックにまとめる。ネットワーク送信は外で行う |
+| 外部キーと重複 | `PRAGMA foreign_keys` は既定で 1。未登録のスレッドへの挿入は失敗。再起動後に同じ投稿・返答の再登録を防ぎ、分割投稿済み ID の JSON も保持 | 対応表と各記録の間に外部キーを残す。分割投稿の ID は JSON 配列内でも文字列とする |
+
+**[移植時の注意]** この試作は新規 DB でスキーマと一部の SQL を確かめた。既存 DB の移行や
+`StorePort` 全体の実装は含まない。移行時は Python 側で `discord_message_ids` の JSON 数値や
+`binding` のフォーラム ID を文字列に変換してから JS に渡す。名前のハッシュを掃除する
+`prune_thread_titles` でも ID を整数に戻さず、キーと表で表記をそろえる。送信中の異常終了、
+本番での永続性と Alarm からの復旧も別途試す必要がある。記録ファイル (`record_events_path`) の
+代替にはログや R2 が考えられるが、本文を含み得るため保存先と保持期間を決める必要がある。
 
 ### 5. 推奨する構成と、今しておくこと
 
@@ -201,16 +226,12 @@ Noise・サイドチャットの購読)、(3) SQLite の状態、(4) 1 分ごと
 
 **今のコードでしておくこと (どちらの案にも効くもの)**
 
-1. **Muse クライアントを Protocol にする。** `Bridge` は具体的な `MuseClient` を受け取っている
-   (`bridge.py` の `Bridge.__init__`)。`DiscordPort` と同じように `MusePort` を定め、
-   `send()` が返す結果 (`SendAck` / `MuseNotSent` / `MuseRejected` / `MuseSendUnknown`) と、
-   `subscribe()` の「`ready` のあとイベントが続き、Link の再接続で終わるので購読し直す」という約束を
-   その型の契約として書く。設計書 4 章の案 C (SDK を直接使う) も、案 C の DO も、この層の差し替えになる。
-   `tests/fakes/fake_musegadget.py` を使うテストは、契約のテストとしてほかの実装にも当てられる形にしておく
-2. **ストアも Protocol にする。** `Bridge` が使うメソッド (`ensure_thread`・`accept_inbound`・
-   `mark_inbound_*`・`accept_outbound`・`record_outbound_chunk`・`pending_*`・`recover_interrupted`
-   など) を `StorePort` として切り出す。同期のままでよい (DO の SQLite も同期で呼べる見込み)。
-   状態遷移の規則は 1 か所 (今の `Store`) に置いたままにする
+1. **[確認] Muse クライアントの境界。** `Bridge` は `MusePort` を受け取る (#36)。
+   `send()` の結果 (`SendAck` / `MuseNotSent` / `MuseRejected` / `MuseSendUnknown`) と
+   `subscribe()` が切れた後の再購読を、別実装でも同じ意味に保つ
+2. **[確認] ストアの境界。** 同期 API の `StorePort` も実装済み (#36)。両 Protocol は
+   `tests/test_bridge.py` で具象クラスのメソッドと引数、同期・非同期の一致、呼び出しの網羅を
+   確かめている。DO へ移す際には 4 節の変更を加え、状態遷移の検証を `tests/test_store.py` から移す
 3. **Discord の型を中に入れない。** 今も `discord_io/bot.py` で `ForumMessage` に変換してから
    `Bridge.handle_message()` に渡しているので、この境界を守る。許可リスト・フィルタ・整形は
    純粋な関数のままにしておけば、TS に移すときの仕様とテストの写しにそのまま使える
@@ -226,14 +247,14 @@ Unix ソケットのクライアントはそのまま動かない見込みが高
 
 - Worker から `/v1/noise` へ、`Authorization` 付きの upgrade が受け付けられるか
   (Cloudflare の送信元の IP や User-Agent を Muse 側が拒まないか)。実機で試すしかない
-- workerd で X25519 の公開鍵を `raw` 形式で読み書きできるか
+- workerd で Noise XX のハンドシェイクから多重化まで SDK と相互運用できるか
 - Workers の WebSocket が ping を送るか。Link の VM 側が無通信の接続を何秒で切るか
 - 登録しない (`register_device=False`) セッションで `/chat/stream` と `/chat/subscribe` が使えるか
   (使えれば、Bot は `link.register` を省ける)
 - 規約: SDK 以外の実装で Link につなぐこと、トークンと資格情報をクラウドの secret に置くことの扱い。
   Meta への問い合わせが要る
 - DO の外向き WebSocket が 15 分を過ぎても実際に保たれるか。追い出しの頻度
-- DO の SQLite での 64 ビット整数の扱い、`PRAGMA` (WAL・`user_version`・`foreign_keys`) の可否
+- 既存 DB の変換と、デプロイ後の DO の Alarm による再開 (4 節)
 - 外向き WebSocket で受けたメッセージが DO の「リクエスト」として課金されるか
 - Python Workers で discord.py や `websockets` が動くか (調べていない)
 - Muse の Connector (Muse から外部を呼ぶ仕組み) で、Muse の返答を Discord へ送らせる案が
@@ -241,7 +262,7 @@ Unix ソケットのクライアントはそのまま動かない見込みが高
 
 ## 出典
 
-アクセス日はすべて 2026-12-15。
+初回調査は 2026-12-15。[S8]・[S12]・[S14]〜[S16] は 2026-12-16 に確認した。
 
 - [S1] facebookincubator/muse-gadget-sdk、コミット `5e01115` —
   <https://github.com/facebookincubator/muse-gadget-sdk/tree/5e011153dca517d7f75ac530ab868f083f38880d>
@@ -264,16 +285,16 @@ Unix ソケットのクライアントはそのまま動かない見込みが高
 - [S10] `@discordkit/gateway` (JSR) — <https://jsr.io/@discordkit/gateway>
 - [S11] marceloeatworld/discord-bridge (常駐の Gateway から Worker へ署名付き HTTP で渡す例) —
   <https://awesome.ecosyste.ms/projects/github.com%2Fmarceloeatworld%2Fdiscord-bridge>
-- [S12] 第三者の例: Worker から `Authorization` 付きで外向き WebSocket を開く gist —
-  <https://gist.github.com/mkornatz/d7daca0203260340ffff7e85399a48db>、
-  `wss://` を `fetch()` に渡して失敗した報告 — <https://www.answeroverflow.com/m/1227710560800608398>
+- [S12] Cloudflare: WebSockets — Binary messages —
+  <https://developers.cloudflare.com/workers/runtime-apis/websockets/#binary-messages>
 - [S13] Muse の Connector とモデル API についての報道・解説 (いずれも二次資料) —
   <https://cryptobriefing.com/meta-muse-developer-connector-api-access/>、
   <https://parallel.ai/articles/meta-muse-custom-integrations>、
   Meta のヘルプ「How Muse works with Connectors」 —
   <https://www.meta.com/mr-in/help/superintelligence/1687253048996149/>
-- [S14] Cloudflare: Durable Objects — SQL Storage —
-  <https://developers.cloudflare.com/durable-objects/api/sql-storage/>
-- [S15] Cloudflare Blog: SQLite in Durable Objects — <https://blog.cloudflare.com/sqlite-in-durable-objects/>
-- [S16] Telnyx: SQL Database reference (SQLite 系の別製品での 2^53 を超える整数の扱い) —
-  <https://developers.telnyx.com/docs/edge-compute/sqldb/reference/sql-database>
+- [S14] Cloudflare: SQLite-backed Durable Object Storage —
+  <https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/>
+- [S15] Cloudflare: workerd の設定スキーマ —
+  <https://github.com/cloudflare/workerd/blob/main/src/workerd/server/workerd.capnp>
+- [S16] Discord: API Reference — Snowflakes —
+  <https://docs.discord.com/developers/reference#snowflakes>
