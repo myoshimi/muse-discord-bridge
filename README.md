@@ -759,7 +759,8 @@ Muse ごとに、musegadget・Bot・フォーラム・データベースを 1 �
 送られます)。systemd ではテンプレートユニット `deploy/systemd/muse-discord-bridge@.service` を、
 Docker でホストのソケットを使う場合はプロジェクト名と設定ファイルを分けます。
 musegadget も Docker で動かす場合は [複数台の手順](deploy/docker/musegadget/README.md#複数の-muse-を動かす) で
-`compose.multi.yaml` を重ねます。`BRIDGE_INSTANCE_NAME` を設定すると、
+`compose.multi.yaml` を重ねます。起動前に[設定の重複と分離を検査](deploy/docker/musegadget/MULTI.md)
+してください。`BRIDGE_INSTANCE_NAME` を設定すると、
 ログの全行に `instance` が付きます。データベースを取り違えると、起動せずに止まります
 (「データベースを別のフォーラムで開いたとき」)。2 つ目の Muse では確かめていません。手順と未確認の点は
 `docs/research/2026-12-16-multi-muse.md` にあります。
