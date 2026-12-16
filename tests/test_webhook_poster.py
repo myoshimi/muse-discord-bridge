@@ -524,6 +524,16 @@ def test_every_part_of_the_port_is_decided_for_webhooks():
     assert "post" not in BOT_SAFE_METHODS
 
 
+async def test_renaming_a_thread_goes_through_the_bot(bot, inner, clock):
+    # A webhook cannot rename a thread; the bot can (#76).
+    port = make_port(bot, inner, Names("Mira"), clock)
+
+    await port.rename_thread(THREAD_ID, "旅行の計画")
+
+    assert inner.renames == [(THREAD_ID, "旅行の計画")]
+    assert "rename_thread" in BOT_SAFE_METHODS
+
+
 async def test_typing_and_reading_attachments_go_through_the_bot(bot, inner, clock):
     calls: list[tuple[str, object]] = []
 

@@ -121,6 +121,8 @@ row is not a reply of the Muse."""
 
 # The ``bridge_state`` key of the database's :class:`Binding` (#68).
 _BINDING_KEY = "binding"
+# ``bridge_state`` key prefix of what a thread was last renamed to (#76), by thread ID.
+_THREAD_TITLE_KEY_PREFIX = "thread_title_sha256:"
 
 # Errors are kept for diagnosis only; cap them so one huge traceback cannot bloat the database.
 MAX_ERROR_LENGTH = 500
@@ -722,6 +724,16 @@ class Store:
             "updated_at = excluded.updated_at",
             (key, value, self._timestamp()),
         )
+
+    # --- thread titles (#76) ----------------------------------------------
+
+    def applied_thread_title_sha256(self, thread_id: int) -> str | None:
+        """:func:`text_sha256` of the name the bridge last gave the thread, or None."""
+        return self.get_state(f"{_THREAD_TITLE_KEY_PREFIX}{thread_id}")
+
+    def record_applied_thread_title(self, thread_id: int, title: str) -> None:
+        """The bridge renamed the thread to ``title``: keep its hash (never the title)."""
+        self.set_state(f"{_THREAD_TITLE_KEY_PREFIX}{thread_id}", text_sha256(title))
 
     # --- binding (#68) -----------------------------------------------------
 

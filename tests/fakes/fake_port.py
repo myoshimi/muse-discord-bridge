@@ -12,6 +12,8 @@ to fail or to hold posts back::
     await port.wait_posts(2)                           # at least 2 chunks posted
     port.gone.add(message_id)                          # deleted by a moderator: edits miss it
     port.shown[message_id]                             # what a posted message shows now
+    port.script_rename(DiscordError("403", permanent=True))  # next thread rename raises
+    await port.wait_renames(1)                         # (thread_id, name) of each rename
 
 IDs are small fake numbers.
 """
@@ -63,6 +65,9 @@ class FakeDiscordPort:
         self.posting = 0  # posts waiting in hold_posts()
         self.typings: list[int] = []  # thread of every typing trigger, failed ones included
         self._typing_script: deque[BaseException] = deque()
+        self.renames: list[tuple[int, str]] = []  # (thread_id, name) of each rename that went
+        self.rename_attempts = 0  # failed ones included
+        self._rename_script: deque[BaseException] = deque()
 
     # -- scripting
 
@@ -81,6 +86,9 @@ class FakeDiscordPort:
 
     def script_delete(self, *errors: BaseException) -> None:
         self._delete_script.extend(errors)
+
+    def script_rename(self, *errors: BaseException) -> None:
+        self._rename_script.extend(errors)
 
     def hold_posts(self) -> None:
         self._released.clear()
@@ -150,6 +158,14 @@ class FakeDiscordPort:
             raise found
         return found
 
+    async def rename_thread(self, thread_id: int, name: str) -> None:
+        self.rename_attempts += 1
+        await self._notify()
+        if self._rename_script:
+            raise self._rename_script.popleft()
+        self.renames.append((thread_id, name))
+        await self._notify()
+
     # -- waiting
 
     async def wait_posts(self, count: int = 1, *, within_s: float = 2.0) -> list[Post]:
@@ -170,6 +186,13 @@ class FakeDiscordPort:
     async def wait_typings(self, count: int = 1, *, within_s: float = 2.0) -> list[int]:
         await self._wait_for(lambda: len(self.typings) >= count, within_s)
         return self.typings
+
+    async def wait_renames(self, count: int = 1, *, within_s: float = 2.0) -> list[Any]:
+        await self._wait_for(lambda: len(self.renames) >= count, within_s)
+        return self.renames
+
+    async def wait_rename_attempts(self, count: int = 1, *, within_s: float = 2.0) -> None:
+        await self._wait_for(lambda: self.rename_attempts >= count, within_s)
 
     async def _wait_for(self, predicate: Any, within_s: float) -> None:
         async with asyncio.timeout(within_s), self._changed:

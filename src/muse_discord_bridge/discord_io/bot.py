@@ -25,6 +25,9 @@ log = logging.getLogger(__name__)
 NETWORK_ERRORS = (aiohttp.ClientError, OSError)
 
 AUTHOR_LEFT = "author_left"
+# The audit log's reason for renaming a thread to the side chat's name (#76).
+RENAME_REASON = "muse-discord-bridge: BRIDGE_SYNC_THREAD_TITLE"
+_RATE_LIMITED = 429
 
 
 def _intents() -> discord.Intents:
@@ -275,6 +278,24 @@ class DiscordClientPort:
         except discord.NotFound:
             return  # already gone
         except (discord.HTTPException, *NETWORK_ERRORS) as exc:
+            raise _discord_error(exc) from exc
+
+    async def rename_thread(self, thread_id: int, name: str) -> None:
+        # Needs Manage Threads: forum threads are started by people, not the bot. Discord
+        # allows about 2 renames per thread in 10 minutes; discord.py waits out a 429 itself
+        # unless the wait is too long, and the caller puts a time limit on it (#76).
+        try:
+            thread = await self._thread(thread_id)
+            await thread.edit(name=name, reason=RENAME_REASON)
+        except discord.RateLimited as exc:
+            raise DiscordError(
+                f"discord rate limited the rename for {exc.retry_after:.0f} s", permanent=False
+            ) from exc
+        except discord.HTTPException as exc:
+            if exc.status == _RATE_LIMITED:
+                raise DiscordError("discord rate limited the rename", permanent=False) from exc
+            raise _discord_error(exc) from exc
+        except NETWORK_ERRORS as exc:
             raise _discord_error(exc) from exc
 
     async def _thread(self, thread_id: int) -> discord.Thread:

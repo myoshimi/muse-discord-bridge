@@ -2289,3 +2289,179 @@ def test_the_bridge_calls_only_what_its_ports_declare():
         assert called <= typing.get_protocol_members(port), sorted(
             called - typing.get_protocol_members(port)
         )
+
+
+# --- the thread's title follows the side chat's name (#76) --------------------------------
+
+
+def sessions_updated(session_id: str, title: Any) -> dict[str, Any]:
+    """A ``sessions.updated`` event as a subscribed side chat gets it (seen on a device)."""
+    return {
+        "type": "event",
+        "event": "sessions.updated",
+        "payload": {
+            "change": "activity",
+            "session_id": session_id,
+            "updated_at_ms": 1765843200000,
+            "session": {
+                "session_id": session_id,
+                "title": title,
+                "snippet": "…",
+                "archived": False,
+                "is_thread": True,
+                "is_primary": False,
+                "pinned": False,
+                "status": "idle",
+                "unread_count": 1,
+            },
+        },
+    }
+
+
+TITLE_TIMING = replace(FAST, title_rename_interval_s=0.2, title_rename_timeout_s=0.5)
+
+
+async def subscribed_thread(fake: FakeMusegadget, store: Store, bridge: Bridge) -> tuple[str, Any]:
+    bridge.handle_message(forum_message(is_starter=True))
+    await fake.wait_sent(1)
+    session = session_of(store)
+    return session, await fake.wait_subscribed(session)
+
+
+async def read_so_far(sub: Any, port: FakeDiscordPort, session: str, key: str) -> None:
+    """Push a reply and wait for its post: every event pushed before it has been read."""
+    await sub.push(reply_event(session, key, f"返答 {key}"))
+    await wait_until(lambda: any(p.content == f"返答 {key}" for p in port.posts))
+
+
+@pytest.fixture
+async def title_bridge(fake, store, port) -> AsyncIterator[Bridge]:
+    """A bridge with BRIDGE_SYNC_THREAD_TITLE on."""
+    b = make_bridge(fake, store, port, sync_thread_title=True, timing=TITLE_TIMING)
+    await b.start()
+    yield b
+    await b.stop()
+
+
+async def test_the_thread_is_not_renamed_unless_the_setting_is_on(fake, store, port, bridge):
+    session, sub = await subscribed_thread(fake, store, bridge)
+
+    await sub.push(sessions_updated(session, "\N{SLEEPING SYMBOL} 旅行の計画"))
+    await read_so_far(sub, port, session, "a-1")
+
+    assert port.rename_attempts == 0
+    assert store.applied_thread_title_sha256(THREAD_ID) is None
+
+
+async def test_the_thread_is_renamed_once_to_the_side_chats_name(
+    fake, store, port, title_bridge, caplog
+):
+    session, sub = await subscribed_thread(fake, store, title_bridge)
+
+    with caplog.at_level(logging.DEBUG):
+        await sub.push(sessions_updated(session, "\N{SLEEPING SYMBOL} 旅行の計画"))
+        assert await port.wait_renames(1) == [(THREAD_ID, "旅行の計画")]
+        # Every message updates the side chat; only the activity emoji changes.
+        await sub.push(sessions_updated(session, "\N{SLEEPING SYMBOL} 旅行の計画"))
+        await sub.push(sessions_updated(session, "\N{HIGH VOLTAGE SIGN} 旅行の計画"))
+        await read_so_far(sub, port, session, "a-1")
+        await asyncio.sleep(0.3)  # past the interval
+
+    assert port.rename_attempts == 1
+    assert store.applied_thread_title_sha256(THREAD_ID) == text_sha256("旅行の計画")
+    assert all("旅行" not in str(r.__dict__) for r in caplog.records)
+
+
+async def test_names_that_change_quickly_are_applied_newest_only(fake, store, port, title_bridge):
+    session, sub = await subscribed_thread(fake, store, title_bridge)
+
+    await sub.push(sessions_updated(session, "一つ目"))
+    await port.wait_renames(1)
+    await sub.push(sessions_updated(session, "二つ目"))
+    await sub.push(sessions_updated(session, "三つ目"))
+    renames = await port.wait_renames(2)
+    await asyncio.sleep(0.3)
+
+    assert renames == [(THREAD_ID, "一つ目"), (THREAD_ID, "三つ目")]
+
+
+async def test_another_side_chats_name_and_emoji_only_names_are_ignored(
+    fake, store, port, title_bridge
+):
+    session, sub = await subscribed_thread(fake, store, title_bridge)
+
+    await sub.push(sessions_updated("another-session", "別のチャット"))
+    await sub.push(sessions_updated(session, "\N{SLEEPING SYMBOL}"))
+    await read_so_far(sub, port, session, "a-1")
+    await asyncio.sleep(0.05)
+
+    assert port.rename_attempts == 0
+
+
+async def test_a_thread_archived_before_its_rename_is_due_is_not_renamed(
+    fake, store, port, title_bridge
+):
+    session, sub = await subscribed_thread(fake, store, title_bridge)
+    await sub.push(sessions_updated(session, "一つ目"))
+    await port.wait_renames(1)
+    await sub.push(sessions_updated(session, "二つ目"))  # waits for the interval
+    await read_so_far(sub, port, session, "a-1")
+
+    title_bridge.handle_thread_update(THREAD_ID, closed=True)
+    await asyncio.sleep(0.3)
+
+    assert port.renames == [(THREAD_ID, "一つ目")]
+
+
+async def test_a_deleted_thread_is_not_renamed(fake, store, port, title_bridge):
+    session, sub = await subscribed_thread(fake, store, title_bridge)
+    await sub.push(sessions_updated(session, "一つ目"))
+    await port.wait_renames(1)
+    await sub.push(sessions_updated(session, "二つ目"))
+    await read_so_far(sub, port, session, "a-1")
+
+    title_bridge.handle_thread_delete(THREAD_ID)
+    await asyncio.sleep(0.3)
+
+    assert port.renames == [(THREAD_ID, "一つ目")]
+
+
+async def test_a_failed_rename_is_only_a_warning(fake, store, port, title_bridge, caplog):
+    port.script_rename(DiscordError("discord answered HTTP 403 (Forbidden)", permanent=True))
+    session, sub = await subscribed_thread(fake, store, title_bridge)
+
+    with caplog.at_level(logging.WARNING):
+        await sub.push(sessions_updated(session, "旅行の計画"))
+        await port.wait_rename_attempts(1)
+        await read_so_far(sub, port, session, "a-1")  # replies still go
+
+    [warning] = [r for r in caplog.records if "rename" in r.getMessage()]
+    assert warning.thread_id == THREAD_ID
+    assert store.applied_thread_title_sha256(THREAD_ID) is None
+
+    await asyncio.sleep(0.25)  # the next update of the side chat tries again
+    await sub.push(sessions_updated(session, "旅行の計画"))
+    assert await port.wait_renames(1) == [(THREAD_ID, "旅行の計画")]
+
+
+async def test_a_restart_does_not_rename_the_thread_again(fake, store, port):
+    first = make_bridge(fake, store, port, sync_thread_title=True, timing=TITLE_TIMING)
+    await first.start()
+    session, sub = await subscribed_thread(fake, store, first)
+    await sub.push(sessions_updated(session, "旅行の計画"))
+    await port.wait_renames(1)
+    await first.stop()
+
+    fake.known_sessions.add(session)
+    second = make_bridge(fake, store, port, sync_thread_title=True, timing=TITLE_TIMING)
+    await second.start()
+    try:
+        await wait_until(lambda: [r.get("op") for r in fake.requests].count("subscribe_chat") == 2)
+        sub = await fake.wait_subscribed(session)
+        await sub.push(sessions_updated(session, "旅行の計画"))
+        await read_so_far(sub, port, session, "a-2")
+        await asyncio.sleep(0.05)
+    finally:
+        await second.stop()
+
+    assert port.rename_attempts == 1

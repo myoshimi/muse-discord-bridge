@@ -108,6 +108,7 @@ class FakeThread(discord.Thread):
         self.sent: list[tuple[str | None, dict[str, Any]]] = []
         self.messages: dict[int, FakeMessage] = {}  # what fetch_message finds
         self.typed = 0  # times "typing…" was triggered
+        self.edits: list[dict[str, Any]] = []  # keyword arguments of each Thread.edit
 
     def __repr__(self) -> str:
         return f"<FakeThread id={self.id} name={self.name!r} parent_id={self.parent_id}>"
@@ -121,6 +122,12 @@ class FakeThread(discord.Thread):
 
     def get_partial_message(self, message_id: int, /) -> FakeMessage:  # type: ignore[override]
         return self.messages[message_id]
+
+    async def edit(self, **kwargs: Any) -> FakeThread:  # type: ignore[override]
+        self.edits.append(kwargs)
+        if "name" in kwargs:
+            self.name = kwargs["name"]
+        return self
 
     def typing(self) -> Any:  # type: ignore[override]
         """Like discord.py: awaiting the result triggers "typing…" once."""

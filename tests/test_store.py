@@ -1024,6 +1024,23 @@ def test_a_state_value_outlives_the_process(db_path, clock):
         assert s.get_state("bot_avatar") == "900:aaaa"
 
 
+def test_the_thread_title_applied_is_kept_as_a_hash_per_thread(db_path, clock):
+    # #76: what a thread was last renamed to, so a restart does not rename it again. Only a
+    # hash: titles are what people and Muse wrote.
+    with Store(db_path, now=clock) as s:
+        assert s.applied_thread_title_sha256(1000) is None
+        s.record_applied_thread_title(1000, "旅行の計画")
+        s.record_applied_thread_title(2000, "献立")
+        s.record_applied_thread_title(1000, "旅行の計画 (改)")
+    with Store(db_path, now=clock) as s:
+        assert s.applied_thread_title_sha256(1000) == text_sha256("旅行の計画 (改)")
+        assert s.applied_thread_title_sha256(2000) == text_sha256("献立")
+        assert s.applied_thread_title_sha256(3000) is None
+    with raw(db_path) as conn:
+        values = [row[0] for row in conn.execute("SELECT value FROM bridge_state")]
+    assert not any("旅行" in value or "献立" in value for value in values)
+
+
 def test_a_version_4_database_gets_the_state_table_keeping_its_rows(db_path, clock):
     with raw(db_path) as conn:
         for version in range(4):

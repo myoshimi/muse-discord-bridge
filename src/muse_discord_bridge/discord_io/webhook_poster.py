@@ -3,9 +3,10 @@
 Opt-in (``BRIDGE_POST_VIA_WEBHOOK=true``). :class:`WebhookPort` is the bridge's
 :class:`~muse_discord_bridge.bridge.DiscordPort`: it posts through one webhook the bot owns
 on the forum channel. Only the methods in :data:`BOT_SAFE_METHODS` (reading, reacting,
-typing) go to the bot (``inner``); every other part of the port must be written here,
-because the bot cannot edit or delete a webhook's messages. Edits and deletes of replies the
-bot posted before webhooks were turned on (the webhook answers 10008) go to the bot.
+typing, renaming a thread) go to the bot (``inner``); every other part of the port must be
+written here, because the bot cannot edit or delete a webhook's messages. Edits and deletes
+of replies the bot posted before webhooks were turned on (the webhook answers 10008) go to
+the bot.
 
 The bot needs **Manage Webhooks** on the forum channel to find or make the webhook.
 
@@ -70,7 +71,9 @@ RECENT_IDS = 64
 
 # The parts of DiscordPort that are the same through the bot whether or not replies go
 # through a webhook. Anything else is written here (a test checks every Protocol member).
-BOT_SAFE_METHODS = frozenset({"fetch_message", "add_reaction", "typing", "read_attachment"})
+BOT_SAFE_METHODS = frozenset(
+    {"fetch_message", "add_reaction", "typing", "read_attachment", "rename_thread"}
+)
 
 
 class WebhookSetupError(DiscordError):
@@ -217,6 +220,10 @@ class WebhookPort:
 
     async def read_attachment(self, url: str) -> bytes:
         return await self._inner.read_attachment(url)
+
+    async def rename_thread(self, thread_id: int, name: str) -> None:
+        # A webhook cannot rename a thread (#76).
+        await self._inner.rename_thread(thread_id, name)
 
     async def post(
         self, thread_id: int, content: str, *, nonce: str, username: str | None = None

@@ -22,6 +22,7 @@ from muse_discord_bridge.muse.events import (
     event_message_id,
     event_name,
     event_session_id,
+    session_title,
     transcript_text,
 )
 
@@ -923,3 +924,121 @@ def test_a_user_row_does_not_silently_evict_an_unfinished_reply(caplog):
     with caplog.at_level(logging.WARNING):
         assembler.feed(ev("message.user", 1, session_id=SESSION, message_id="u1", content="hi"))
     assert any("unfinished reply" in r.getMessage() for r in caplog.records)
+
+
+# --- the side chat's name (#76) -----------------------------------------------
+
+
+def sessions_updated(title: Any = "旅行の計画", **session: Any) -> dict:
+    """A ``sessions.updated`` event as a subscribed side chat gets it (seen on a device)."""
+    return ev(
+        "sessions.updated",
+        change="updated",
+        session_id=SESSION,
+        updated_at_ms=1765843200000,
+        session={
+            "session_id": SESSION,
+            "title": title,
+            "snippet": "…",
+            "archived": False,
+            "is_thread": True,
+            "is_primary": False,
+            "pinned": False,
+            "status": "idle",
+            "unread_count": 1,
+            "created_at": "2026-12-16T00:00:00Z",
+            "updated_at": "2026-12-16T00:00:01Z",
+            **session,
+        },
+    )
+
+
+def test_session_title_reads_the_name_muse_gave_the_side_chat():
+    assert session_title(sessions_updated(), SESSION) == "旅行の計画"
+
+
+def test_session_title_cleans_the_name_for_a_discord_thread():
+    # Discord thread names are one line of at most 100 characters.
+    raw = "  旅行の\n計画\t\x07(案)  "
+    assert session_title(sessions_updated(raw), SESSION) == "旅行の 計画 (案)"
+    long = session_title(sessions_updated("あ" * 150), SESSION)
+    assert long == "あ" * 100
+    assert session_title(sessions_updated("a" * 99 + "  b"), SESSION) == "a" * 99
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        pytest.param(sessions_updated(""), id="empty-title"),
+        pytest.param(sessions_updated(" \n\x00 "), id="blank-title"),
+        pytest.param(sessions_updated(None), id="no-title"),
+        pytest.param(sessions_updated(42), id="title-not-a-string"),
+        pytest.param(sessions_updated(session_id=OTHER_SESSION), id="another-side-chat"),
+        pytest.param(sessions_updated(session_id=None), id="session-without-id"),
+        pytest.param(sessions_updated(session_id="x" * 600), id="session-id-too-long"),
+        pytest.param({**sessions_updated(), "event": "sessions.created"}, id="other-event"),
+        pytest.param({**sessions_updated(), "type": "chat_event"}, id="not-type-event"),
+        pytest.param(ev("sessions.updated", session_id=SESSION), id="no-session"),
+        pytest.param(ev("sessions.updated", session="旅行"), id="session-not-a-dict"),
+        pytest.param({"event": "sessions.updated", "payload": []}, id="payload-not-a-dict"),
+        pytest.param("not a dict", id="not-a-dict"),
+    ],
+)
+def test_session_title_is_none_for_anything_else(event):
+    assert session_title(event, SESSION) is None
+
+
+def test_session_title_ignores_an_event_that_names_another_side_chat():
+    event = sessions_updated()
+    event["payload"]["session_id"] = OTHER_SESSION
+    assert session_title(event, SESSION) is None
+
+
+def test_session_title_takes_an_event_without_a_type_or_outer_session():
+    event = sessions_updated()
+    del event["type"]
+    del event["payload"]["session_id"]
+    assert session_title(event, SESSION) == "旅行の計画"
+
+
+def test_session_title_reads_only_the_start_of_a_huge_title():
+    # Bounded work on whatever the service sends: only the start is looked at.
+    assert session_title(sessions_updated(" " * 5000 + "名前"), SESSION) is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "\N{SLEEPING SYMBOL} 旅行の計画",
+        "\N{HIGH VOLTAGE SIGN} 旅行の計画",
+        "\N{BRAIN}  旅行の計画",
+        "\N{WOMAN}\N{EMOJI MODIFIER FITZPATRICK TYPE-4}\N{ZERO WIDTH JOINER}"
+        "\N{PERSONAL COMPUTER} 旅行の計画",
+        "\N{WARNING SIGN}\N{VARIATION SELECTOR-16} 旅行の計画",
+        "\N{REGIONAL INDICATOR SYMBOL LETTER J}\N{REGIONAL INDICATOR SYMBOL LETTER P}旅行の計画",
+    ],
+)
+def test_session_title_drops_the_leading_activity_emoji(raw):
+    # On a device the title came as "<emoji> <name>" (change: "activity"): the emoji marks
+    # what Muse is doing and may change while the name stays, so only the name counts.
+    assert session_title(sessions_updated(raw), SESSION) == "旅行の計画"
+
+
+def test_session_title_keeps_emoji_after_the_start_of_the_name():
+    assert session_title(sessions_updated("\N{SLEEPING SYMBOL} 旅行 \N{AIRPLANE}"), SESSION) == (
+        "旅行 \N{AIRPLANE}"
+    )
+
+
+@pytest.mark.parametrize(
+    "raw", ["\N{SLEEPING SYMBOL}", "\N{SLEEPING SYMBOL} ", "\N{BRAIN}\N{VARIATION SELECTOR-16}  "]
+)
+def test_session_title_is_none_when_only_the_emoji_is_there(raw):
+    assert session_title(sessions_updated(raw), SESSION) is None
+
+
+@pytest.mark.parametrize("change", ["activity", "updated", None, 3])
+def test_session_title_does_not_depend_on_the_kind_of_change(change):
+    event = sessions_updated()
+    event["payload"]["change"] = change
+    assert session_title(event, SESSION) == "旅行の計画"
