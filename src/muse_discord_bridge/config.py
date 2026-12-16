@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from muse_discord_bridge.side_chat_sync import DEFAULT_SIDE_CHAT_MARKER
+
 DEFAULT_MUSEGADGET_SOCKET = Path("/run/musegadget/musegadget.sock")
 DEFAULT_DB_PATH = Path("data/bridge.sqlite3")
 # Never close idle subscriptions: the service does not replay what a side chat got while its
@@ -36,7 +38,6 @@ BAD_INSTANCE_NAME = (
     "starting with a letter or digit"
 )
 BAD_AVATAR = "BRIDGE_BOT_AVATAR must be a file path or an https:// URL"
-from muse_discord_bridge.side_chat_sync import DEFAULT_SIDE_CHAT_MARKER
 
 MAX_SIDE_CHAT_MARKER = 32
 BAD_SIDE_CHAT_MARKER = (
