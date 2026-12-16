@@ -1,0 +1,3 @@
+# No local instance settings or pairing files in the SDK build context.
+*
+!Dockerfile

@@ -5,6 +5,7 @@
 # Settings and secrets
 **/.env
 **/.env.*
+**/*.env
 
 # Local state: the database, debug event records
 **/data

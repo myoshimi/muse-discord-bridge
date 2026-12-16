@@ -592,7 +592,8 @@ systemd のユニットの代わりに、コンテナで動かすこともでき
 
 musegadget もコンテナに入れ、Muse がコマンドを実行できる範囲をそのコンテナに閉じ込める例が
 `deploy/docker/musegadget/` にあります。Bluetooth LE はペアリングのときしか使わないので、ペアリングだけを
-別のマシンで行えます。実機の Muse では試していません。手順はそこの `README.md`、調べたことは
+別のマシンで行えます。既存のペアリングを移して実機で接続と送受信を確認しました。新規の BLE ペアリングは
+未検証です。手順は[コンテナの README](deploy/docker/musegadget/README.md)、調べたことは
 `docs/research/2026-12-16-musegadget-in-docker.md` にあります。
 
 ### どちらを選ぶか
@@ -729,7 +730,9 @@ sudo docker image prune -f   # 古いイメージ (タグの外れたもの) を
 Muse ごとに、musegadget・Bot・フォーラム・データベースを 1 組ずつ用意し、ブリッジのプロセスを
 1 つずつ動かします。**同じフォーラムを 2 つのブリッジに見せてはいけません** (人の投稿が両方の Muse に
 送られます)。systemd ではテンプレートユニット `deploy/systemd/muse-discord-bridge@.service` を、
-Docker では `compose.yaml` をプロジェクト名を変えて使います。`BRIDGE_INSTANCE_NAME` を設定すると、
+Docker でホストのソケットを使う場合はプロジェクト名と設定ファイルを分けます。
+musegadget も Docker で動かす場合は [複数台の手順](deploy/docker/musegadget/README.md#複数の-muse-を動かす) で
+`compose.multi.yaml` を重ねます。`BRIDGE_INSTANCE_NAME` を設定すると、
 ログの全行に `instance` が付きます。データベースを取り違えると、起動せずに止まります
 (「データベースを別のフォーラムで開いたとき」)。2 つ目の Muse では確かめていません。手順と未確認の点は
 `docs/research/2026-12-16-multi-muse.md` にあります。

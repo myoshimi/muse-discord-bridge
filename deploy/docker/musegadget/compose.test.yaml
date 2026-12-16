@@ -1,0 +1,24 @@
+# Used only by test-containers.sh with a unique project name. No real credentials,
+# pairing, persistent application data or external network access.
+services:
+  musegadget:
+    entrypoint: [python3, /check/check_socket.py, serve]
+    command: []
+    network_mode: none
+    restart: "no"
+    environment:
+      TEST_NAME: ${BRIDGE_INSTANCE_NAME:?}
+    volumes:
+      - ./check_socket.py:/check/check_socket.py:ro
+      - ../../../tests/fakes/fake_musegadget.py:/check/fake_musegadget.py:ro
+  bridge:
+    env_file: !reset []
+    entrypoint: [python, -c, "import time; time.sleep(180)"]
+    command: []
+    network_mode: none
+    restart: "no"
+    volumes:
+      - ./check_socket.py:/check/check_socket.py:ro
+volumes:
+  bridge-data:
+    external: false
