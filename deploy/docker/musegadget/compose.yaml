@@ -87,6 +87,14 @@ services:
     environment:
       BRIDGE_DB_PATH: /data/bridge.sqlite3
       MUSEGADGET_SOCKET: /run/musegadget/musegadget.sock
+      BRIDGE_HEALTH_SOCKET: /tmp/muse-discord-bridge-health.sock
+    # Report failures without interrupting a reconnect or a reply in flight (#93).
+    healthcheck:
+      test: ["CMD", "python", "-m", "muse_discord_bridge.health"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 3m
     # The socket is root:muse, mode 0660; muse is GID 10002 in the musegadget
     # image. Both containers use the same user namespace, so this is right
     # with rootless Docker too (unlike the host socket's GID in ../compose.yaml).
@@ -107,7 +115,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    restart: on-failure
+    # Start after a daemon reboot, but respect an explicit stop (#96).
+    restart: unless-stopped
     # Room for the wait for Muse replies on stop (BRIDGE_STOP_REPLY_WAIT_S, 60 s
     # by default) plus the 10 s grace; see ../compose.yaml. depends_on stops this
     # service before musegadget, so the replies can still arrive meanwhile.

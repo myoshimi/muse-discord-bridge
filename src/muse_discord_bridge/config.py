@@ -105,6 +105,8 @@ class Settings:
     # relay both ways (#78). Off: it shows conversations of the Muse app in Discord.
     sync_muse_side_chats: bool = False
     side_chat_marker: str = DEFAULT_SIDE_CHAT_MARKER
+    # Local socket for the Docker health probe (#93). Other deployments opt in.
+    health_socket: Path | None = None
 
     def __repr__(self) -> str:
         # Keep the token out of reprs, tracebacks and debug logs.
@@ -187,6 +189,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         problems.append("LOG_LEVEL must be one of " + ", ".join(LOG_LEVELS))
 
     socket_path = text("MUSEGADGET_SOCKET")
+    health_socket = text("BRIDGE_HEALTH_SOCKET")
     db_path = text("BRIDGE_DB_PATH")
     record_events_path = text("BRIDGE_RECORD_EVENTS_PATH")
 
@@ -274,6 +277,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         sync_thread_title=sync_thread_title,
         sync_muse_side_chats=sync_muse_side_chats,
         side_chat_marker=side_chat_marker,
+        health_socket=Path(health_socket) if health_socket else None,
     )
 
 

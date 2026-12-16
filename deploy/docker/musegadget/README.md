@@ -265,12 +265,17 @@ docker build -t muse-discord-bridge:local -f deploy/docker/Dockerfile .
 bash deploy/docker/musegadget/test-containers.sh
 ```
 
-Compose の `config --no-env-resolution` が必要です (v5.8.1 で確認)。
+構成だけなら `bash deploy/docker/musegadget/test-containers.sh --config-only` で検査できます。
+Compose v2.40.0 と v5.8.1 で確認しました。実行用イメージを分けるには
+`BRIDGE_TEST_IMAGE` にこのソースからビルドした Bot のタグを指定します。
 設定の分離を検証し、外部通信を無効にしたテスト専用の 2 組を起動します。偽の musegadget と実際の
 `MuseClient` で名前・送信・購読を照合し、片方の musegadget だけを再起動して接続し直します。
+さらに、Discord の切断と復帰を模擬し、Bot の異常終了時の自動復帰と明示的な停止を確認します。
 終了時にテスト専用のコンテナとボリュームを削除します。
 
 ## 運用
+
+[ヘルスチェックと復旧](../HEALTH.md) に、接続状況の確認方法と手動停止時の動作をまとめています。
 
 - **ボリュームを消さない。** `musegadget-state` を消すと、ペアリングし直しになります。`docker compose down`
   に `-v` を付けません

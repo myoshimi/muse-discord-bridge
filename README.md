@@ -694,6 +694,14 @@ SELinux が有効なホスト (Fedora・RHEL など) では、コンテナから
 付けると、musegadget が使うディレクトリのラベルが書き換わるので付けません。止められるときは systemd で
 動かします。AppArmor (Ubuntu の `docker-default`) は、このソケットへの接続を止めません。
 
+### 接続状態と自動復帰
+
+`sudo docker compose ps` で Bot の状態を確認できます。両方の Compose で、Bot が起動を終え、
+イベントループ・Discord Gateway・ローカルの musegadget が応答するかを調べます。
+一時的な切断では再接続を待ちます。プロセス終了時とホスト再起動時には Docker が Bot を起動します。
+保守で停止したままにするには `sudo docker compose stop bridge` を使います。
+詳しくは [ヘルスチェックと復旧](deploy/docker/HEALTH.md) を参照してください。
+
 ### 終了コード 2 で止まったとき
 
 systemd のユニットと違い、Compose には「この終了コードなら再起動しない」(`RestartPreventExitStatus=`) を

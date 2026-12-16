@@ -22,3 +22,5 @@ jobs:
         run: uv run ruff format --check
       - name: Test
         run: uv run pytest
+      - name: Check isolated Docker Compose configuration
+        run: bash deploy/docker/musegadget/test-containers.sh --config-only

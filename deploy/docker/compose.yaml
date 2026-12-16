@@ -37,6 +37,14 @@ services:
     environment:
       BRIDGE_DB_PATH: /data/bridge.sqlite3
       MUSEGADGET_SOCKET: /run/musegadget/musegadget.sock
+      BRIDGE_HEALTH_SOCKET: /tmp/muse-discord-bridge-health.sock
+    # Report failures without interrupting a reconnect or a reply in flight (#93).
+    healthcheck:
+      test: ["CMD", "python", "-m", "muse_discord_bridge.health"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 3m
 
     # The socket is mode 0660, root:<group of musegadget's --run-as account>.
     # Add that group by its numeric GID; the name does not exist in the image.
@@ -85,7 +93,8 @@ services:
     # retrying, backing off to once a minute. When the container keeps
     # restarting, check the exit status and the log (README.md), fix the env
     # file, then `docker compose up -d` (or `docker compose stop` meanwhile).
-    restart: on-failure
+    # Start after a daemon reboot, but respect an explicit stop (#96).
+    restart: unless-stopped
     # On SIGTERM the bot first waits up to BRIDGE_STOP_REPLY_WAIT_S (60 s by
     # default) for the Muse replies still expected: musegadget never replays a
     # reply written while the bot is down, so one cut off here is lost. Then it

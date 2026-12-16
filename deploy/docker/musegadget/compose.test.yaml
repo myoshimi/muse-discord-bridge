@@ -13,11 +13,16 @@ services:
       - ../../../tests/fakes/fake_musegadget.py:/check/fake_musegadget.py:ro
   bridge:
     env_file: !reset []
-    entrypoint: [python, -c, "import time; time.sleep(180)"]
+    image: ${BRIDGE_TEST_IMAGE:-muse-discord-bridge:local}
+    entrypoint: [python, /check/offline_bridge.py]
     command: []
     network_mode: none
-    restart: "no"
+    healthcheck:
+      interval: 2s
+      start_period: 1s
+      retries: 1
     volumes:
+      - ./offline_bridge.py:/check/offline_bridge.py:ro
       - ./check_socket.py:/check/check_socket.py:ro
 volumes:
   bridge-data:
