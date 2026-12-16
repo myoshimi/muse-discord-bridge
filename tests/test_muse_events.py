@@ -1147,3 +1147,8 @@ def test_side_chat_update_ignores_an_event_that_names_another_chat_than_its_sess
     event = sessions_updated()
     event["payload"]["session_id"] = OTHER_SESSION
     assert side_chat_update(event) is None
+
+
+def test_thread_name_counts_astral_emoji_as_one_code_point():
+    name = "題" + "🧪" * 99
+    assert session_title(sessions_updated(name + "余"), SESSION) == name

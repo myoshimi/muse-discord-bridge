@@ -116,13 +116,16 @@ class BridgeBot(discord.Client):
         if payload.parent_id != self._forum_channel_id:
             return
         metadata = payload.data.get("thread_metadata") or {}
-        # A locked thread takes posts only from moderators, so the bridge stops with it too.
-        closed = bool(metadata.get("archived")) or bool(metadata.get("locked"))
+        # A partial update with no thread state is not evidence of an unlock.
+        if "archived" not in metadata and "locked" not in metadata:
+            return
+        locked = bool(metadata.get("locked"))
+        closed = bool(metadata.get("archived")) or locked
         log.info(
             "forum thread updated",
             extra={"thread_id": payload.thread_id, "closed": closed},
         )
-        self._on_thread_update(payload.thread_id, closed=closed)
+        self._on_thread_update(payload.thread_id, closed=closed, locked=locked)
 
     async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent) -> None:
         if payload.parent_id != self._forum_channel_id:
@@ -291,6 +294,10 @@ class DiscordClientPort:
         # unless the wait is too long, and the caller puts a time limit on it (#76).
         try:
             thread = await self._thread(thread_id)
+            if thread.archived or thread.locked:
+                raise DiscordError("the thread is archived or locked", permanent=True)
+            if thread.name == name:
+                return  # a previous edit may have succeeded just as the bridge stopped
             await thread.edit(name=name, reason=RENAME_REASON)
         except discord.RateLimited as exc:
             raise DiscordError(

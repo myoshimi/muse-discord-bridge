@@ -606,3 +606,20 @@ async def test_failures_are_forgotten_once_their_wait_is_over(fake, store, port,
     await port.wait_created_threads(1)
 
     assert APP_CHAT not in bridge._adopt_failed_at
+
+
+async def test_app_activity_cannot_reopen_a_locked_thread(fake, store, port, bridge):
+    thread_id, sub = await synced_thread(fake, port, store)
+    main = await fake.wait_subscribed(None)
+    bridge.handle_thread_update(thread_id, closed=True, locked=True)
+    await sub.wait_closed()
+    await main.push(app_update())
+    # A later update for another chat proves the first one was processed.
+    await main.push(app_update(OTHER_APP_CHAT))
+    await fake.wait_subscribed(OTHER_APP_CHAT)
+    assert store.get_thread(thread_id).status == "archived"
+    assert subscribe_requests(fake, APP_CHAT) == 1
+
+    bridge.handle_thread_update(thread_id, closed=False)
+    await fake.wait_subscribed(APP_CHAT)
+    assert store.get_thread(thread_id).status == "active"

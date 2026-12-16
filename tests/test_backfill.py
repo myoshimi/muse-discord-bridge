@@ -194,7 +194,7 @@ async def bot(forum, received, monkeypatch) -> AsyncIterator[BridgeBot]:
         policy=AccessPolicy(user_ids=frozenset({USER_ID}), role_ids=frozenset({ROLE_ID})),
         on_forum_message=received,
         on_first_ready=nothing,
-        on_thread_update=lambda thread_id, *, closed: None,
+        on_thread_update=lambda thread_id, *, closed, locked: None,
         on_thread_delete=lambda thread_id: None,
     )
     client._connection.user = FakeMember(id=BOT_USER_ID, bot=True)
@@ -214,7 +214,7 @@ def make_backfill(
     kwargs.setdefault("retry", Backoff(0.001, 0.002))
     kwargs.setdefault("max_attempts", 3)
     kwargs.setdefault("timeout_s", 60.0)
-    kwargs.setdefault("on_thread_update", lambda thread_id, *, closed: None)
+    kwargs.setdefault("on_thread_update", lambda thread_id, *, closed, locked: None)
     kwargs.setdefault("now", lambda: NOW)
     return Backfill(bot, forum_channel_id=FORUM_CHANNEL_ID, on_forum_message=received, **kwargs)
 
@@ -883,7 +883,7 @@ async def test_posts_of_a_closed_thread_are_handed_over_then_the_thread_reported
     open_thread.starter()
     events: list[tuple[str, int, bool]] = []
 
-    def on_thread_update(thread_id: int, *, closed: bool) -> None:
+    def on_thread_update(thread_id: int, *, closed: bool, locked: bool) -> None:
         events.append(("update", thread_id, closed))
 
     def on_forum_message(msg: ForumMessage) -> bool:
@@ -907,7 +907,7 @@ async def test_a_closed_thread_with_nothing_new_is_not_reported(bot, forum, rece
         bot,
         received,
         cursors={thread.id: seen.id},
-        on_thread_update=lambda thread_id, *, closed: events.append(thread_id),
+        on_thread_update=lambda thread_id, *, closed, locked: events.append(thread_id),
     ).run()
 
     assert events == []
@@ -969,7 +969,7 @@ async def test_a_thread_a_live_post_reopened_meanwhile_is_not_reported_closed(
     await make_backfill(
         bot,
         received,
-        on_thread_update=lambda thread_id, *, closed: events.append(thread_id),
+        on_thread_update=lambda thread_id, *, closed, locked: events.append(thread_id),
     ).run()
 
     assert len(received.messages) == 1
@@ -982,7 +982,7 @@ GONE_ID = 9_000_000_000_000_001
 
 
 def make_sync(bot: BridgeBot, thread_ids: list[int], **kwargs: Any) -> ThreadStateSync:
-    kwargs.setdefault("on_thread_update", lambda thread_id, *, closed: None)
+    kwargs.setdefault("on_thread_update", lambda thread_id, *, closed, locked: None)
     kwargs.setdefault("on_thread_delete", lambda thread_id: None)
     kwargs.setdefault("retry", Backoff(0.001, 0.002))
     kwargs.setdefault("max_attempts", 3)
@@ -1031,7 +1031,7 @@ async def test_an_open_cached_thread_needs_no_request_and_no_event(bot, forum, c
     await make_sync(
         bot,
         [thread.id],
-        on_thread_update=lambda thread_id, *, closed: events.append((thread_id, closed)),
+        on_thread_update=lambda thread_id, *, closed, locked: events.append((thread_id, closed)),
         on_thread_delete=lambda thread_id: events.append(thread_id),
     ).run()
 
@@ -1048,7 +1048,7 @@ async def test_a_thread_closed_while_down_is_reported_closed(bot, forum, channel
     await make_sync(
         bot,
         [thread.id],
-        on_thread_update=lambda thread_id, *, closed: events.append((thread_id, closed)),
+        on_thread_update=lambda thread_id, *, closed, locked: events.append((thread_id, closed)),
     ).run()
 
     assert events == [(thread.id, True)]
@@ -1064,7 +1064,7 @@ async def test_a_mapped_thread_missing_from_the_cache_is_fetched(bot, forum, cha
     await make_sync(
         bot,
         [archived.id, open_thread.id],
-        on_thread_update=lambda thread_id, *, closed: events.append((thread_id, closed)),
+        on_thread_update=lambda thread_id, *, closed, locked: events.append((thread_id, closed)),
     ).run()
 
     assert channels.fetched == [archived.id, open_thread.id]
@@ -1139,7 +1139,7 @@ async def test_threads_of_other_forums_and_non_threads_are_left_alone(bot, forum
     await make_sync(
         bot,
         [elsewhere.id, GONE_ID],
-        on_thread_update=lambda thread_id, *, closed: events.append(thread_id),
+        on_thread_update=lambda thread_id, *, closed, locked: events.append(thread_id),
         on_thread_delete=lambda thread_id: events.append(thread_id),
     ).run()
 
@@ -1222,7 +1222,7 @@ async def test_a_thread_a_live_post_reopened_during_the_fetch_is_not_reported_cl
     await make_sync(
         bot,
         [stale.id],
-        on_thread_update=lambda thread_id, *, closed: events.append((thread_id, closed)),
+        on_thread_update=lambda thread_id, *, closed, locked: events.append((thread_id, closed)),
     ).run()
 
     assert events == []

@@ -1439,3 +1439,37 @@ def test_synced_side_chats_are_left_out_unless_asked_for(store):
     assert store.is_subscribable(1) is False
     assert [m.thread_id for m in store.subscribable_threads(with_synced=True)] == [1, 2]
     assert store.is_subscribable(1, with_synced=True) is True
+
+
+def test_prune_thread_titles_keeps_reopenable_threads_and_unrelated_state(store):
+    add_thread(store, 1)
+    add_thread(store, 2)
+    add_thread(store, 3)
+    store.set_thread_status(2, "archived")
+    for thread_id in (1, 2, 3, 4):
+        store.record_applied_thread_title(thread_id, "名前")
+    store.mark_thread_deleted(3)
+    assert store.applied_thread_title_sha256(3) is None
+    store.record_applied_thread_title(3, "削除後に完了した変更")
+    assert store.applied_thread_title_sha256(3) is None
+    store.set_state("thread_title_sha256:3", "legacy")
+    store.set_state("binding", "keep")
+    store.set_state("threadXtitleXsha256:4", "keep")
+    store.prune_thread_titles()
+    assert store.applied_thread_title_sha256(1) == text_sha256("名前")
+    assert store.applied_thread_title_sha256(2) == text_sha256("名前")
+    assert store.applied_thread_title_sha256(3) is None
+    assert store.applied_thread_title_sha256(4) is None
+    assert store.get_state("binding") == store.get_state("threadXtitleXsha256:4") == "keep"
+
+
+def test_startup_checks_archived_app_threads_for_locks_only_when_syncing(store):
+    add_thread(store, 1)
+    for i in (2, 3):
+        store.adopt_session(
+            thread_id=i, forum_channel_id=10, guild_id=20, title="名", session_id=str(i)
+        )
+    store.set_thread_status(2, "archived")
+    store.mark_thread_deleted(3)
+    assert store.thread_ids_to_check(with_synced=False) == [1]
+    assert store.thread_ids_to_check(with_synced=True) == [1, 2]

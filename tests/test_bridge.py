@@ -2465,3 +2465,53 @@ async def test_a_restart_does_not_rename_the_thread_again(fake, store, port):
         await second.stop()
 
     assert port.rename_attempts == 1
+
+
+@pytest.mark.parametrize("update_first", [True, False])
+async def test_a_moderator_post_does_not_reopen_a_locked_thread(
+    fake, store, port, title_bridge, update_first
+):
+    session, sub = await subscribed_thread(fake, store, title_bridge)
+    await sub.push(sessions_updated(session, "前の名前"))
+    await port.wait_renames(1)
+    await sub.push(sessions_updated(session, "ロック後には付けない"))
+    await read_so_far(sub, port, session, "before-lock")
+    if update_first:
+        title_bridge.handle_thread_update(THREAD_ID, closed=True, locked=True)
+    msg = replace(forum_message(), thread_locked=True)
+    assert title_bridge.handle_message(msg)
+    await sub.wait_closed()
+    await fake.wait_sent(2)
+    await asyncio.sleep(TITLE_TIMING.title_rename_interval_s + 0.05)
+    assert store.get_thread(THREAD_ID).status == "archived"
+    assert subscribe_count(fake, session) == 1
+    assert port.renames == [(THREAD_ID, "前の名前")]
+
+    title_bridge.handle_thread_update(THREAD_ID, closed=False)
+    await fake.wait_subscribed(session)
+    assert store.get_thread(THREAD_ID).status == "active"
+
+
+async def test_renames_stop_when_draining_starts_without_logging_a_closed_thread(
+    fake, store, port, caplog
+):
+    timing = replace(TITLE_TIMING, reply_wait_on_stop_s=3)
+    b = make_bridge(fake, store, port, sync_thread_title=True, timing=timing)
+    await b.start()
+    session, sub = await subscribed_thread(fake, store, b)
+    await sub.push(sessions_updated(session, "一つ目"))
+    await port.wait_renames(1)
+    await sub.push(sessions_updated(session, "二つ目"))
+    await wait_until(lambda: THREAD_ID in b._titles._pending)
+    with caplog.at_level(logging.INFO):
+        stopping = asyncio.create_task(b.stop())
+        try:
+            await wait_until(lambda: b._draining)
+            await sub.push(sessions_updated(session, "三つ目"))
+            await asyncio.sleep(timing.title_rename_interval_s + 0.05)
+            assert not stopping.done()
+            assert port.renames == [(THREAD_ID, "一つ目")]
+            assert "not renaming a closed thread" not in caplog.text
+        finally:
+            b.cut_reply_wait_short()
+            await stopping

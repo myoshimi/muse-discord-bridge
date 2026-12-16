@@ -40,7 +40,8 @@ class Recorder:
         self.messages.append(msg)
         return True
 
-    def thread_update(self, thread_id: int, *, closed: bool) -> None:
+    def thread_update(self, thread_id: int, *, closed: bool, locked: bool) -> None:
+        self.locked = locked
         self.thread_events.append(("update", thread_id, closed))
 
     def thread_delete(self, thread_id: int) -> None:
@@ -442,6 +443,7 @@ async def test_thread_updates_in_the_forum_are_handed_on(bot, recorder, metadata
     await bot.on_raw_thread_update(discord.RawThreadUpdateEvent(thread_payload(**metadata)))
 
     assert recorder.thread_events == [("update", THREAD_ID, closed)]
+    assert recorder.locked is metadata.get("locked", False)
 
 
 async def test_thread_updates_elsewhere_are_ignored(bot, recorder):
@@ -714,3 +716,35 @@ async def test_create_thread_refuses_any_channel_that_is_not_a_forum(bot, monkey
     with pytest.raises(DiscordError) as caught:
         await DiscordClientPort(bot, forum_channel_id=FORUM_CHANNEL_ID).create_thread("n", "c")
     assert caught.value.permanent is True
+
+
+async def test_a_moderator_post_carries_the_lock_even_after_unarchiving(bot, recorder):
+    thread = FakeThread()
+    thread.locked = True
+    await bot.on_message(FakeMessage(channel=thread))
+    assert recorder.messages[0].thread_locked
+
+
+async def test_a_rename_already_applied_on_discord_needs_no_second_edit(bot, monkeypatch):
+    thread = FakeThread()
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+    await DiscordClientPort(bot).rename_thread(THREAD_ID, thread.name)
+    assert thread.edits == []
+
+
+@pytest.mark.parametrize("flag", ["archived", "locked"])
+async def test_a_thread_closed_just_before_edit_is_not_renamed(bot, monkeypatch, flag):
+    thread = FakeThread()
+    setattr(thread, flag, True)
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+    with pytest.raises(DiscordError) as exc:
+        await DiscordClientPort(bot).rename_thread(THREAD_ID, "変更")
+    assert exc.value.permanent
+    assert thread.edits == []
+
+
+async def test_a_partial_thread_update_does_not_signal_an_unlock(bot, recorder):
+    payload = thread_payload()
+    del payload["thread_metadata"]
+    await bot.on_raw_thread_update(discord.RawThreadUpdateEvent(payload))
+    assert recorder.thread_events == []

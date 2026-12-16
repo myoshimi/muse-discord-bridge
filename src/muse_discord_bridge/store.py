@@ -341,9 +341,14 @@ class Store:
         """The thread was deleted on Discord: archive its mapping and record when.
 
         Raises :class:`InvalidTransitionError` if the thread is not mapped."""
-        self._update_thread(
-            thread_id, "status = 'archived', deleted_at = COALESCE(deleted_at, ?)", True
-        )
+        with self._transaction():
+            self._update_thread(
+                thread_id, "status = 'archived', deleted_at = COALESCE(deleted_at, ?)", True
+            )
+            self._conn.execute(
+                "DELETE FROM bridge_state WHERE key = ?",
+                (f"{_THREAD_TITLE_KEY_PREFIX}{thread_id}",),
+            )
 
     def unsync_thread(self, thread_id: int) -> None:
         """Stop syncing a synced side chat: archive its mapping and record since when (the
@@ -372,6 +377,16 @@ class Store:
 
     def get_thread_by_session(self, session_id: str) -> ThreadMapping | None:
         return self._one_thread("muse_session_id = ?", session_id)
+
+    def thread_ids_to_check(self, *, with_synced: bool) -> list[int]:
+        """Check active threads first. App activity can also reopen archived synced
+        threads, so check those for locks before following the main chat (#82)."""
+        rows = self._conn.execute(
+            "SELECT discord_thread_id FROM thread_map WHERE status = 'active' "
+            "OR (? AND origin = ? AND deleted_at IS NULL) ORDER BY status, discord_thread_id",
+            (with_synced, ORIGIN_MUSE),
+        )
+        return [row[0] for row in rows]
 
     def active_threads(self) -> list[ThreadMapping]:
         rows = self._conn.execute(
@@ -825,13 +840,34 @@ class Store:
 
     # --- thread titles (#76) ----------------------------------------------
 
+    def prune_thread_titles(self) -> None:
+        """Discard orphaned hashes and those of previously deleted threads (#82).
+        Even an old archived thread can reopen with a name someone chose by hand."""
+        self._conn.execute(
+            "DELETE FROM bridge_state WHERE key GLOB ? AND NOT EXISTS ("
+            "SELECT 1 FROM thread_map WHERE discord_thread_id = CAST(substr(key, ?) AS INTEGER) "
+            "AND deleted_at IS NULL)",
+            (_THREAD_TITLE_KEY_PREFIX + "*", len(_THREAD_TITLE_KEY_PREFIX) + 1),
+        )
+
     def applied_thread_title_sha256(self, thread_id: int) -> str | None:
         """:func:`text_sha256` of the name the bridge last gave the thread, or None."""
         return self.get_state(f"{_THREAD_TITLE_KEY_PREFIX}{thread_id}")
 
     def record_applied_thread_title(self, thread_id: int, title: str) -> None:
         """The bridge renamed the thread to ``title``: keep its hash (never the title)."""
-        self.set_state(f"{_THREAD_TITLE_KEY_PREFIX}{thread_id}", text_sha256(title))
+        # A deletion event may have arrived while the edit was in flight.
+        self._conn.execute(
+            "INSERT OR REPLACE INTO bridge_state (key, value, updated_at) "
+            "SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM thread_map "
+            "WHERE discord_thread_id = ? AND deleted_at IS NOT NULL)",
+            (
+                f"{_THREAD_TITLE_KEY_PREFIX}{thread_id}",
+                text_sha256(title),
+                self._timestamp(),
+                thread_id,
+            ),
+        )
 
     # --- binding (#68) -----------------------------------------------------
 

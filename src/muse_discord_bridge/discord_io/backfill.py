@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -51,13 +51,10 @@ def _began(thread: discord.Thread) -> datetime:
     return discord.utils.snowflake_time(thread.id)
 
 
-def still_closed(client: BridgeBot, thread: discord.Thread) -> bool:
-    """Whether the thread is archived or locked now. ``thread`` may be a stale listing or
-    fetch (#48): a live post can have reopened it since, and the cache then holds it open."""
-    if not (thread.archived or thread.locked):
-        return False
+def _current_thread(client: BridgeBot, thread: discord.Thread) -> discord.Thread:
+    """A listing or fetch can be stale after a live post or lock update (#48, #82)."""
     live = client.get_channel(thread.id)
-    return not (isinstance(live, discord.Thread) and not (live.archived or live.locked))
+    return live if isinstance(live, discord.Thread) else thread
 
 
 class _GaveUp(Exception):
@@ -236,11 +233,16 @@ class Backfill:
             del self._unread[thread.id]
             if self._on_read is not None:
                 self._on_read(thread.id)
-            handed = sum(1 for post in found.posts if self._on_forum_message(post))
-            if handed and still_closed(self._client, thread):
+            current = _current_thread(self._client, thread)
+            handed = sum(
+                1
+                for post in found.posts
+                if self._on_forum_message(replace(post, thread_locked=current.locked))
+            )
+            if handed and (current.archived or current.locked):
                 # Taking a post makes the mapping active again (a live post unarchives its
                 # thread); this one is still closed, so its side chat is not followed (#18).
-                self._on_thread_update(thread.id, closed=True)
+                self._on_thread_update(thread.id, closed=True, locked=current.locked)
             log.info(
                 "read a thread back",
                 extra={
@@ -352,7 +354,7 @@ async def _retry_discord[T](
 class ThreadStateSync:
     """Applies what happened to mapped threads while the bot was down (issue #38).
 
-    ``thread_ids()`` lists the threads the bridge still treats as active. After ``on_ready``
+    ``thread_ids()`` lists active threads and those app activity could reopen. After ``on_ready``
     the forum's active threads are in discord.py's cache, so a listed thread that is not
     there is archived, locked or deleted: fetch it once. An archived or locked thread goes to
     ``on_thread_update(closed=True)``; Discord's 404 means deleted, to ``on_thread_delete``.
@@ -435,9 +437,10 @@ class ThreadStateSync:
                 continue
             if channel.parent_id != self._forum_channel_id:
                 continue
-            if still_closed(self._client, channel):
+            current = _current_thread(self._client, channel)
+            if current.archived or current.locked:
                 closed += 1
-                self._on_thread_update(thread_id, closed=True)
+                self._on_thread_update(thread_id, closed=True, locked=current.locked)
         log.info(
             "thread state checked",
             extra={"closed": closed, "deleted": deleted, "unknown": unknown},

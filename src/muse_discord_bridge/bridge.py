@@ -408,6 +408,7 @@ class Bridge:
         self._subscriptions: dict[str, asyncio.Task[None]] = {}
         self._ever_subscribed: set[str] = set()  # sessions whose subscription opened once
         self._closing: set[asyncio.Task[None]] = set()  # cancelled, not finished yet
+        self._locked: set[int] = set()  # a moderator post does not lift a lock
         self._deleted: set[int] = set()  # threads deleted on Discord while running
         self._record_events_path = record_events_path
         self._record_file: TextIO | None = None
@@ -488,8 +489,8 @@ class Bridge:
         )
         for mapping in subscribable:
             self._ensure_subscription(mapping.thread_id)
-        if self._idle_after is not None:
-            self._idle_watch = asyncio.create_task(self._close_idle_subscriptions())
+        if self._idle_after is not None or self._sync_thread_title:
+            self._idle_watch = asyncio.create_task(self._maintain_threads())
         if self._sync_side_chats:
             self._main_chat = asyncio.create_task(self._follow_main_chat())
         outbound = self._store.pending_outbound()
@@ -524,6 +525,7 @@ class Bridge:
         cancelled mid-flight stays ``sending``; the next start turns it into ``unknown``.
         """
         self._draining = True
+        renames = self._titles.begin_close()
         if wait_for_replies:
             await self._wait_for_replies()
         self._stopping.set()
@@ -536,15 +538,14 @@ class Bridge:
             task.cancel()
         await asyncio.gather(*subscriptions, return_exceptions=True)
         await self._typing.close()
-        await self._titles.close()
         # A thread being made is waited for too: cut off, it could be made with no mapping,
         # and the next run would make a second one.
-        workers = [*self._inbound.tasks, *self._outbound.tasks, *self._adoptions]
+        workers = [*self._inbound.tasks, *self._outbound.tasks, *self._adoptions, *renames]
         if workers:
             _, unfinished = await asyncio.wait(workers, timeout=self._timing.shutdown_grace_s)
             if unfinished:
                 log.warning(
-                    "cancelling sends and posts still running at shutdown",
+                    "cancelling sends, posts and renames still running at shutdown",
                     extra={"tasks": len(unfinished)},
                 )
                 for task in unfinished:
@@ -648,9 +649,12 @@ class Bridge:
             guild_id=msg.guild_id,
             title=msg.thread_title,
         )
+        if msg.thread_locked:
+            # As for posts read back from closed threads, send but do not follow (#82).
+            self.handle_thread_update(msg.thread_id, closed=True, locked=True)
         if self._unsynced_reason(mapping) is not None:
             return self._refuse_unsynced(msg, mapping)
-        if mapping.status != "active":
+        if mapping.status != "active" and msg.thread_id not in self._locked:
             # Discord unarchives a thread when someone posts in it.
             self._store.set_thread_status(msg.thread_id, "active")
         if not self._store.accept_inbound(msg.message_id, msg.thread_id):
@@ -882,7 +886,7 @@ class Bridge:
 
     # --- thread lifecycle -----------------------------------------------------------------
 
-    def handle_thread_update(self, thread_id: int, *, closed: bool) -> None:
+    def handle_thread_update(self, thread_id: int, *, closed: bool, locked: bool = False) -> None:
         """A thread of the bridged forum changed; ``closed``: it is archived or locked.
 
         A closed thread's mapping becomes ``archived`` and its subscription is closed (replies
@@ -893,7 +897,11 @@ class Bridge:
         if mapping is None:
             return
         fields = {"thread_id": thread_id, "session_id": mapping.session_id}
-        if closed:
+        if locked:
+            self._locked.add(thread_id)
+        else:
+            self._locked.discard(thread_id)
+        if closed or locked:
             if mapping.status != "archived":
                 self._store.set_thread_status(thread_id, "archived")
                 log.info("thread archived", extra={**fields, "state": "archived"})
@@ -918,6 +926,7 @@ class Bridge:
         mapping = self._store.get_thread(thread_id)
         if mapping is None:
             return
+        self._locked.discard(thread_id)
         self._deleted.add(thread_id)
         if mapping.deleted_at is None:
             # Recorded, so that a synced side chat's thread is never taken up again (#78).
@@ -972,14 +981,17 @@ class Bridge:
             "closing the muse subscription", extra={"session_id": session_id, "reason": reason}
         )
 
-    async def _close_idle_subscriptions(self) -> None:
-        """Every ``idle_check_s``, close the subscriptions of threads idle for too long.
+    async def _maintain_threads(self) -> None:
+        """Periodically forget elapsed rename intervals and optionally close idle subscriptions.
 
         A reply the Muse sends on its own later into such a side chat is lost: the service
         replays nothing when the next post opens the subscription again (#64). Hence off by
         default.
         """
         while await self._pause(self._timing.idle_check_s):
+            self._titles.prune()
+            if self._idle_after is None:
+                continue
             try:
                 live = self._store.subscribable_threads(
                     idle_after=self._idle_after, with_synced=self._sync_side_chats
@@ -1198,7 +1210,9 @@ class Bridge:
 
     def _resync(self, mapping: ThreadMapping) -> None:
         """A marked side chat with a thread already: follow it (again), unless its thread was
-        deleted. A thread closed on Discord is taken up again, as a post in it would."""
+        deleted or locked. An archive alone can be lifted by a post."""
+        if mapping.thread_id in self._locked:
+            return
         if mapping.deleted_at is not None or mapping.thread_id in self._deleted:
             return
         if mapping.status != "active":
