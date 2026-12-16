@@ -1,0 +1,16 @@
+# Overlay for separate, already paired instances (#54, #86). Use with compose.yaml.
+# Pick a different lowercase BRIDGE_INSTANCE_NAME for every account, e.g. "a" and "b".
+# Compose 2.24.4+: replace the default env_file list, never append to it.
+name: muse-contained-${BRIDGE_INSTANCE_NAME:?set BRIDGE_INSTANCE_NAME}
+
+services:
+  bridge:
+    container_name: muse-contained-${BRIDGE_INSTANCE_NAME}-bridge
+    env_file: !override
+      - /etc/muse-discord-bridge/${BRIDGE_INSTANCE_NAME}.env
+    environment:
+      BRIDGE_INSTANCE_NAME: ${BRIDGE_INSTANCE_NAME}
+
+volumes:
+  bridge-data:
+    name: muse-contained-${BRIDGE_INSTANCE_NAME}_bridge-data

@@ -207,6 +207,14 @@ NAME=b
 コンテナ名は `muse-discord-bridge-<name>`、ボリュームは `muse-discord-bridge-<name>_bridge-data` になる。
 バックアップ (README) はボリュームごとに行う。
 
+### Docker (musegadget もコンテナで動かす場合)
+
+単体用の設定では、プロジェクト名を変えてもボット名、設定ファイル、外部 DB が共通になる (#86)。
+[複数台の手順](../../deploy/docker/musegadget/README.md#複数の-muse-を動かす) の
+`compose.multi.yaml` を重ね、同じ名前からプロジェクト、ボット名、設定パス、DB 名を決める。
+`test-containers.sh` で 2 組の構成を照合し、外部通信を止めて偽の musegadget を各組に置いた。
+各ボットから対応するソケットに接続でき、片方の musegadget 再起動後も接続し直せた [確認]。
+
 ## 未確認のこと (2 つ目のペアリング済みの Muse が要る)
 
 2 つ目の musegadget を動かすかどうかは利用者が決める。動かすなら、次を確かめる。

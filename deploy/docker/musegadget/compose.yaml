@@ -1,8 +1,7 @@
 # Docker Compose example: musegadget and the bot, both in containers.
 #
-# EXAMPLE, NOT TESTED AGAINST A REAL MUSE. README.md in this directory has the
-# steps (SDK token, pairing, start) and what has and hasn't been checked;
-# docs/research/2026-12-16-musegadget-in-docker.md has the reasons.
+# Tested with an existing pairing. Fresh BLE pairing remains unverified.
+# See README.md and docs/research/2026-12-16-musegadget-in-docker.md.
 #
 # Muse runs its commands (system.run, file.read, file.write) as the `muse`
 # account inside the musegadget container, so they see that container's files,

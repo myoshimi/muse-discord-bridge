@@ -2,10 +2,8 @@
 # so that the commands Muse runs (system.run, file.read, file.write) stay inside
 # this container instead of the host.
 #
-# EXAMPLE, NOT TESTED AGAINST A REAL MUSE. Without a pairing it builds, and
-# `musegadget info` / `musegadget doctor` / an unpaired `musegadget run` work
-# (docs/research/2026-12-16-musegadget-in-docker.md). Pairing from the
-# container and the connection to Muse have not been tried.
+# Tested with an existing pairing. Fresh BLE pairing remains unverified.
+# See README.md and docs/research/2026-12-16-musegadget-in-docker.md.
 #
 # Build (compose.yaml next to this file does it):
 #   docker build -t musegadget:local deploy/docker/musegadget

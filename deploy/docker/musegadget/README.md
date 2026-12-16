@@ -1,9 +1,9 @@
 # musegadget もコンテナで動かす (例)
 
-> **実機の Muse では試していません。** ペアリングしていない状態で、イメージの作成、`musegadget run` の
-> 起動、ボットのコンテナからのソケット接続、コマンドの権限 (`muse` アカウントへの切り替え) までを
-> 確かめただけです。ペアリングと Muse との接続は、利用者が試すことになります。理由と、確かめた範囲は
-> `docs/research/2026-12-16-musegadget-in-docker.md` にあります。
+> 既存のペアリングを移す方法 C で、実機への登録、送信、購読、Discord への返信を確認しました。
+> Muse アプリから依頼したコマンドもコンテナ内の UID 10002 で動きました。
+> 新規ペアリング (方法 A・B) とトークンの自動更新は未確認です。
+> [検証記録](../../../docs/research/2026-12-16-musegadget-in-docker.md) に試験範囲をまとめています。
 
 musegadget (Muse Gadget SDK の Linux 版) とボットを、どちらもコンテナで動かします。Muse がコマンド
 (`system.run`・`file.read`・`file.write`) を実行できる範囲が、musegadget のコンテナの中に限られます。
@@ -31,7 +31,7 @@ musegadget (Muse Gadget SDK の Linux 版) とボットを、どちらもコン�
   同時に使えるのは 1 か所だけです
 - 用意するもの: [gadgets.muse.ai](https://gadgets.muse.ai) の SDK トークン、Muse のアプリ、
   ボットの設定 (リポジトリの README の「設定」。`/etc/muse-discord-bridge/env` に置きます)、rootful の Docker
-- ペアリングには Bluetooth LE が要ります。方法 A では、まだ Muse のガジェットになっていない、
+- 新規ペアリングには Bluetooth LE が要ります。既存のペアリングがある場合は手順 2 を飛ばして方法 C へ進めます。方法 A では、まだ Muse のガジェットになっていない、
   Bluetooth のある Linux マシンを 1 台使います
 
 コマンドはすべてこのディレクトリで、管理用のアカウントから実行します。
@@ -71,7 +71,7 @@ sudo docker compose run --rm --no-deps musegadget info
 | 方法 | 機器の識別子 | Muse のアプリで | ボットのサイドチャット |
 |---|---|---|---|
 | A・B | 新しい (2 で作ったもの) | 新しい機器が増える。古い機器 (ホスト) は消す | 新しい機器から、前のサイドチャットに送れるかは確かめていない |
-| C | ホストのものを引き継ぐ | 機器は同じ。**消さない** (消すとコンテナのペアリングも外れる) | 機器が同じなので、引き継がれる見込み (確かめていない) |
+| C | ホストのものを引き継ぐ | 機器は同じ。**消さない** (消すとコンテナのペアリングも外れる) | 既存 DB の対応表と購読の再開を確認。既存チャットへの追送は未確認 |
 
 ### 方法 A: Bluetooth のある別のマシンでペアリングして、状態を移す (勧める方法)
 
@@ -160,16 +160,23 @@ BLE 名の機器) を消します。コンテナの機器 (2 で控えた BLE �
 
 ### 方法 C: ホストに入れた musegadget のペアリングを移す
 
-ホストの musegadget を止めてから、その 3 つのファイルをボリュームに移します。
+先に旧ボットを停止し (手順 4 の冒頭)、既存 DB のバックアップを取ります。旧ボットが Docker の場合は
+`down` に `-v` を付けません。新しい状態ボリュームを使ってください。すでに別の機器の状態があれば上書きしません。
+ホストの musegadget を停止・無効化してから、Bash で次を実行します。失敗した場合は起動に進みません。
 
 ```sh
-sudo systemctl disable --now musegadget
+set -o pipefail
+sudo systemctl disable --now musegadget &&
 sudo tar -C /var/lib/musegadget -cf - identity.json pairing.json sdk_token \
   | sudo docker compose run --rm -T --no-deps --entrypoint tar musegadget -C /var/lib/musegadget -xf -
 ```
 
 2 で作った識別子は、このとき上書きされます (2 は飛ばしてもかまいません)。「4. 起動する」で
-`registered with the Muse` を確かめてから、ホスト側のペアリングを消し、musegadget を外します。
+`registered with the Muse` を確かめます。復旧用に元のファイルを残す間は、root だけが読める状態で
+ホストのサービスを無効にしたままにします。切り戻す場合はコンテナを先に停止し、トークン更新後は
+ボリューム側の最新の状態をホストに戻します。同一のペアリングを同時に起動しないでください。
+
+以下は**切り戻しが不要になった後の任意の後片付け**です。
 
 ```sh
 sudo musegadget unpair                 # ホストの pairing.json だけを消す。Muse には知らせない
@@ -218,6 +225,50 @@ sudo docker compose logs -f musegadget
 
 `musegadget doctor` は、コンテナでは「Service」が必ず FAIL になります (systemd を前提にしているため)。
 ヘルスチェックには使わず、ログで判断します。
+
+## 複数の Muse を動かす
+
+同じホストで複数のアカウントを動かす場合は、Compose 2.24.4 以降の
+[`!override`](https://docs.docker.com/reference/compose-file/merge/#replace-value) を使います。
+単体構成で `-p` だけ変えるとボット名、設定ファイル、外部 DB が共通のままです (#86)。
+
+1. アカウントごとに異なる Bot、フォーラム、許可リスト、ペアリングを用意します。
+   名前は英小文字または数字から始め、英小文字・数字・ハイフンで 32 文字以内にします。
+   例の `b` では設定を `/etc/muse-discord-bridge/b.env` に置きます (root 所有、0600)。
+2. このディレクトリで、対象ごとに次を実行します。関数でプロジェクト名と設定名をそろえます。
+
+   ```bash
+   NAME=b
+   instance_compose() {
+       sudo env BRIDGE_INSTANCE_NAME="${NAME:?}" docker compose -p "muse-contained-$NAME" \
+           -f compose.yaml -f compose.multi.yaml "$@"
+   }
+   sudo docker volume create "muse-contained-${NAME:?}_bridge-data"
+   instance_compose build
+   ```
+
+3. 手順 2〜5 の `sudo docker compose` をすべて `instance_compose` に置き換えます。
+   別のマシンから呼ぶ場合も、対象のマシンで同じ名前と関数を指定します。既存の単体構成の
+   DB は自動でコピーされません。別アカウントのペアリングや DB を複製しないでください。
+4. 運用時も `instance_compose ps`、`instance_compose logs -f bridge` のように対象を指定します。
+   状態、ホーム、ソケット、DB のボリューム名にはすべて `muse-contained-b_` が付きます。
+   イメージは共通です。
+
+## 資格情報を使わずに接続を試す
+
+Docker と Python 3 のある環境で、リポジトリのルートから実行します。
+ローカル用のイメージタグを更新するので、稼働環境ではビルド済みなら最初の 2 行を省きます。
+
+```sh
+docker build -t musegadget:local deploy/docker/musegadget
+docker build -t muse-discord-bridge:local -f deploy/docker/Dockerfile .
+bash deploy/docker/musegadget/test-containers.sh
+```
+
+Compose の `config --no-env-resolution` が必要です (v5.8.1 で確認)。
+設定の分離を検証し、外部通信を無効にしたテスト専用の 2 組を起動します。偽の musegadget と実際の
+`MuseClient` で名前・送信・購読を照合し、片方の musegadget だけを再起動して接続し直します。
+終了時にテスト専用のコンテナとボリュームを削除します。
 
 ## 運用
 
