@@ -43,6 +43,7 @@ from muse_discord_bridge.muse.events import (
     ReplyAssembler,
     UserMessage,
     comparable_text,
+    session_title,
 )
 from muse_discord_bridge.store import (
     USER_MESSAGE_KEY_PREFIX,
@@ -50,6 +51,11 @@ from muse_discord_bridge.store import (
     OutboundRecord,
     ThreadMapping,
     text_sha256,
+)
+from muse_discord_bridge.thread_title import (
+    RENAME_INTERVAL_S,
+    RENAME_TIMEOUT_S,
+    ThreadTitleSync,
 )
 from muse_discord_bridge.typing_indicator import TypingIndicator
 
@@ -125,6 +131,12 @@ class DiscordPort(Protocol):
 
         Raises :class:`DiscordError` when the delete failed."""
 
+    async def rename_thread(self, thread_id: int, name: str) -> None:
+        """Rename the thread (#76). A rate limit (429) is a :class:`DiscordError` that may
+        pass; the caller limits how long the call may take.
+
+        Raises :class:`DiscordError` when the rename failed."""
+
 
 class MusePort(Protocol):
     """What the bridge needs from Muse: the ``MuseClient`` members it calls (``send`` and
@@ -188,6 +200,8 @@ class StorePort(Protocol):
     def mark_outbound_retry(self, muse_message_id: str, error: str) -> int: ...
     def mark_outbound_failed(self, muse_message_id: str, error: str) -> None: ...
     def pending_outbound(self) -> list[OutboundRecord]: ...
+    def applied_thread_title_sha256(self, thread_id: int) -> str | None: ...
+    def record_applied_thread_title(self, thread_id: int, title: str) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -228,6 +242,10 @@ class Timing:
     reply_wait_window_s: float = 600.0
     # How often to look for subscriptions that went idle (see Bridge's subscription_idle).
     idle_check_s: float = 600.0
+    # Renames of one thread to its side chat's name are this far apart at least (#76): Discord
+    # allows about 2 per 10 minutes. Each gets the time limit below (a 429 is waited out).
+    title_rename_interval_s: float = RENAME_INTERVAL_S
+    title_rename_timeout_s: float = RENAME_TIMEOUT_S
 
 
 SENT_TEXTS_KEPT = 64
@@ -299,6 +317,7 @@ class Bridge:
         subscription_idle: timedelta | None = None,
         edit_corrections: bool = False,
         relay_muse_user_messages: bool = False,
+        sync_thread_title: bool = False,
         timing: Timing | None = None,
         typing_indicator: TypingIndicator | None = None,
     ) -> None:
@@ -309,7 +328,11 @@ class Bridge:
         (#16). Off by default until design 13 item 9 is checked on a real device.
 
         ``relay_muse_user_messages``: post what a person typed in the side chat from the
-        Muse app to the thread (#17). Off by default until design 13 item 11 is checked."""
+        Muse app to the thread (#17). Off by default until design 13 item 11 is checked.
+
+        ``sync_thread_title``: rename each thread to the name Muse gave its side chat (#76),
+        sparingly (see :class:`~muse_discord_bridge.thread_title.ThreadTitleSync`). Off by
+        default: it overwrites the title people gave the thread."""
         self._store = store
         self._muse = muse
         self._discord = discord
@@ -349,6 +372,15 @@ class Bridge:
         self._held: dict[int, ForumMessage] = {}
         # "typing…" in a thread while Muse works on its side chat (#15).
         self._typing = typing_indicator or TypingIndicator(discord)
+        # The thread's title follows the side chat's name (#76).
+        self._sync_thread_title = sync_thread_title
+        self._titles = ThreadTitleSync(
+            discord,
+            store,
+            thread_title=self._renamable_title,
+            interval_s=self._timing.title_rename_interval_s,
+            timeout_s=self._timing.title_rename_timeout_s,
+        )
 
     async def start(self) -> None:
         """Pick up what the last run left (design 10). Runs once; later calls do nothing.
@@ -443,6 +475,7 @@ class Bridge:
             task.cancel()
         await asyncio.gather(*subscriptions, return_exceptions=True)
         await self._typing.close()
+        await self._titles.close()
         workers = [*self._inbound.tasks, *self._outbound.tasks]
         if workers:
             _, unfinished = await asyncio.wait(workers, timeout=self._timing.shutdown_grace_s)
@@ -784,6 +817,16 @@ class Bridge:
         )
         self._close_subscription(mapping.session_id, "deleted")
 
+    def _renamable_title(self, thread_id: int) -> str | None:
+        """The thread's title as last seen, or None when it must not be renamed (#76): it is
+        archived, locked, deleted or unknown, or the bridge is stopping."""
+        if self._draining or thread_id in self._deleted:
+            return None
+        mapping = self._store.get_thread(thread_id)
+        if mapping is None or mapping.status != "active":
+            return None
+        return mapping.title
+
     # --- Muse -> Discord ------------------------------------------------------------------
 
     def _ensure_subscription(self, thread_id: int) -> bool:
@@ -855,6 +898,10 @@ class Bridge:
                     async for event in events:
                         self._record(session_id, event)
                         self._typing.observe(thread_id, session_id, event)
+                        if self._sync_thread_title:
+                            title = session_title(event, session_id)
+                            if title is not None:
+                                self._titles.offer(thread_id, title)  # never waits
                         for reply in assembler.feed(event):
                             if isinstance(reply, UserMessage):
                                 self._accept_user_message(thread_id, reply)

@@ -225,6 +225,7 @@ SQLite を失って作り直したときに既存のサイドチャットへつ�
 │   ├── store.py              # SQLite (スキーマとマイグレーション、リポジトリ)
 │   ├── bridge.py             # 送信キュー、購読の管理、返答の組立と投稿。DiscordPort・MusePort・StorePort もここ
 │   ├── typing_indicator.py   # Muse の作業中の判定と、Discord の入力中の出し直し (9.2 の 8)
+│   ├── thread_title.py       # スレッドの名前をサイドチャットの名前に合わせる (9.2 の 10、#76)
 │   ├── discord_io/
 │   │   ├── __init__.py
 │   │   ├── bot.py            # discord.Client。イベントを bridge へ渡す
@@ -256,6 +257,7 @@ SQLite を失って作り直したときに既存のサイドチャットへつ�
     ├── test_images.py
     ├── test_bridge_images.py   # 画像を添えた送信の結合テスト
     ├── test_typing_indicator.py
+    ├── test_thread_title.py
     ├── test_discord_bot.py
     └── test_app.py
 ```
@@ -361,6 +363,9 @@ heartbeat を遅らせる。3 つとも、それぞれの問い合わせを索�
 状態のファイルを別に置かなかったのは、DB がすでに Bot の書ける場所 (`StateDirectory`、Docker のボリューム) に
 あり、書き込みの原子性とバックアップを DB と共にできるから。他の変更が先に版 5 を使ったら、この版を繰り下げる
 (文が 1 つなので、番号を変えるだけで済む)。
+
+キー `thread_title_sha256:<スレッドの ID>` には、そのスレッドに最後に付けた名前 (9.2 の 10、#76) の
+`text_sha256` を持つ。名前そのものは残さない。同じ表のキーなので、版は上げていない。
 
 キー `binding` には、DB を結び付けたフォーラムとインスタンス名を JSON
 (`{"forum_channel_id": <ID>, "instance_name": <名前か null>}`) で持つ (#68、10 章の「DB の取り違え」)。
@@ -585,6 +590,42 @@ discord.py は `on_ready` より前にも投稿を届ける。起動の処理 (1
    - 重複排除と再起動後の再投稿は、`outbound_messages` を `user:<message_id>` の鍵で使う。
      スキーマを変えずに済み、`pending` の拾い直しや分割投稿の再開もそのまま効く。
      返答の訂正 (9.2 の 7) は `user:` の行を対象にしない
+
+10. `BRIDGE_SYNC_THREAD_TITLE=true` のときだけ、スレッドの名前を、Muse が付けたサイドチャットの名前に
+    合わせる (#76。既定は `false`。人が付けた名前を上書きするため)。サイドチャットの名前を Bot から付ける
+    手段はソケットにも SDK にも無いので、逆向きに合わせる (Issue の方向 3)
+    - 名前は、購読に届く `sessions.updated` の `payload.session.title` から読む
+      (`muse/events.py` の `session_title`)。`payload.session.session_id` が購読しているサイドチャットで、
+      イベントが別のチャットを名指ししていないものだけ。`payload.change` の値には依らない。
+      制御文字を除き、改行を含む空白の続きを 1 つの空白にし、前後を詰めて 100 文字 (Discord の
+      スレッド名の上限) で切る。読むのは先頭の 1000 文字だけ
+    - 実機では、名前は `"<絵文字> <名前>"` の形で、`change: "activity"` で届いた。先頭の絵文字は Muse の
+      今の状態を示し、作業につれて変わりうる。そこで先頭に続く絵文字 (Unicode の分類 `So`、肌の色、
+      タグ文字、ZWJ・異体字セレクタ・キーキャップ) と、その後の空白を外し、残りだけを名前として比べ、付ける。
+      絵文字だけの名前と空の名前は無視する
+    - `sessions.updated` はメッセージのたびに (`updated_at`・`unread_count` が変わって) 届くので、
+      前回付けた名前と同じなら何もしない。前回の名前は `bridge_state` にハッシュで持ち (8 章)、
+      起動し直しても付け直さない。まだ一度も付けていず、名前がスレッドの今の名前 (対応表の
+      `thread_title`) と同じなら、変えずに記録だけする
+    - 購読の読み取りは待たない。`ThreadTitleSync.offer` は名前を預かるだけで、変更はスレッドごとの
+      タスクが行う (6 と同じく、サービスは読まない購読者を切るため)
+    - Discord はチャンネル (スレッドも) の名前の変更を 10 分に 2 回ほどに制限する。同じスレッドの変更は
+      `Timing.title_rename_interval_s` (10 分) あけ、その間に届いた名前は最新の 1 つだけを残す
+      (途中の名前は付けない)。待つ間に前回の名前に戻ったら、何もしない
+    - 変更は `DiscordPort.rename_thread` で行い、`Timing.title_rename_timeout_s` (30 秒) で打ち切る。
+      discord.py は 429 を自分で待ち、名前の変更では数分になることがあるため (Bot のアイコンの変更、
+      10 章と同じ考え)。Bot が変えるので `WebhookPort` も Bot に任せる (`BOT_SAFE_METHODS`)。
+      監査ログの理由は `muse-discord-bridge: BRIDGE_SYNC_THREAD_TITLE`
+    - 失敗は 1 回ごとに WARNING を 1 つ出し、転送は止めない。一時的な失敗 (5xx・ネットワーク・429・
+      時間切れ) は間隔をあけて 3 回までやり直す。恒久的な失敗 (403・404・400) はやり直さず、次に
+      `sessions.updated` で同じ名前が届いたときにまた試す (前回の名前として記録していないため)。
+      ログに名前は出さない (`thread_id` と試した回数だけ)
+    - 変える直前に、対応が `active` で、削除されておらず、停止中でないことを確かめる。アーカイブ・ロック・
+      削除されたスレッドは変えない。名前は捨て、アーカイブが解けた後の次の `sessions.updated` で付ける
+    - Bot が名前を変えると `on_raw_thread_update` が届くが、`active` のままなので何もしない (9.4)
+    - 人が手でスレッドの名前を変えても、Muse の名前が次に変わるまでは上書きしない。変わったら上書きする。
+      手で付けた名前を守りたいときは、この設定を使わない
+    - Bot に Manage Threads (スレッドの管理) が要る。フォーラムのスレッドは人が立てるため
 
 ### 9.3 メッセージの書式
 
@@ -901,6 +942,7 @@ Discord がトークンを拒否したとき (`LoginFailure`)、Message Content 
 | `BRIDGE_INSTANCE_NAME` | | (無し) | 複数のブリッジを並べるときの名前 (#54)。すべてのログの行に `instance` として付く。小文字・数字・`-`・`_` の 1〜32 文字。パスは変えない |
 | `BRIDGE_BOT_AVATAR` | | (無し) | Bot のアイコンにする画像。ファイルのパスか `https://` の URL (PNG・JPEG・GIF・WebP、10 MiB まで)。前回反映した画像と違うときだけ反映する (10 章、#65)。Webhook モードでは Webhook のアイコンにもする。無ければアイコンに触れない |
 | `BRIDGE_BOT_NAME_FROM_MUSE` | | `false` | `true` なら、Bot のユーザー名を Muse の名前に合わせる (違うときだけ。10 章、#65) |
+| `BRIDGE_SYNC_THREAD_TITLE` | | `false` | `true` なら、スレッドの名前を Muse が付けたサイドチャットの名前 (先頭の絵文字を除く) に合わせる (9.2 の 10、#76)。同じスレッドは 10 分に 1 回まで。人が付けた名前を上書きするので既定は `false`。Bot に「スレッドの管理」が要る |
 | `BRIDGE_REBIND_FORUM` | | `false` | `true` なら、DB が別のフォーラムかインスタンス名に結び付いていても、今の設定に結び付け直して起動する (10 章の「DB の取り違え」、#68)。1 回の起動のためのもので、起動したら設定から外す |
 
 △ の 3 つは少なくとも 1 つが要る。2 つのリストがどちらも空で、`BRIDGE_ALLOW_EVERYONE` も
@@ -917,6 +959,8 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
 `guilds` で届く。
 フォーラムでの権限は「チャンネルを見る」「スレッドでメッセージを送信」「メッセージ履歴を読む」「リアクションの追加」。
 `BRIDGE_POST_VIA_WEBHOOK=true` のときは「ウェブフックの管理」(Manage Webhooks) も要る。
+`BRIDGE_SYNC_THREAD_TITLE=true` のときは「スレッドの管理」(Manage Threads) も要る。無くても起動はし、
+名前を変えるたびに WARNING を出す。
 無ければ、最初の `on_ready` で Webhook を探せず、ヒントをログに出して終了コード 2 で止まる。
 フォーラムが見えない・無い (`fetch_channel` の 403・404) ときも、`DISCORD_FORUM_CHANNEL_ID` を
 確かめるよう促す別のヒントを出して、終了コード 2 で止まる。
@@ -927,7 +971,8 @@ Gateway の intents は `guilds`、`guild_messages`、`message_content`。スレ
 - `tests/fakes/fake_musegadget.py`: asyncio の Unix ソケットサーバで 3.2 のプロトコルを模す。
   送信への応答、購読のイベント列、エラー、途中切断を台本で指定できるようにする
 - Discord 側は、判定・変換・分割を純粋関数にしてテストする。`bridge` は `DiscordPort` という
-  小さな Protocol (`fetch_message`・`post` (nonce 付き)・`add_reaction`・`read_attachment`・`typing`) 越しに Discord を使うので、偽物を
+  小さな Protocol (`fetch_message`・`post` (nonce 付き)・`add_reaction`・`read_attachment`・`typing`・
+  `edit_message`・`delete_message`・`rename_thread`) 越しに Discord を使うので、偽物を
   差し込める。同じく `MusePort` (`send`・`subscribe`) と `StorePort` (`Bridge` が呼ぶ `Store` のメソッドだけ。
   同期のまま) にも依存し、具体クラスの `MuseClient`・`Store` は `app.py` だけが作る (#36)。
   Protocol を `bridge.py` に置くのは、`DiscordPort` と同じ場所で、型を import するだけで循環しないため。

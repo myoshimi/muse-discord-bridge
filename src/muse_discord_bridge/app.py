@@ -137,6 +137,7 @@ async def _run(settings: Settings, store: Store, bot_factory: Callable[..., Any]
         ),
         edit_corrections=settings.edit_corrections,
         relay_muse_user_messages=settings.relay_muse_user_messages,
+        sync_thread_title=settings.sync_thread_title,
         timing=Timing(reply_wait_on_stop_s=settings.stop_reply_wait_s),
     )
     backfill = Backfill(

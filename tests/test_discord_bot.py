@@ -583,3 +583,42 @@ async def test_the_bots_own_port_ignores_a_username(bot, monkeypatch):
     [(content, kwargs)] = thread.sent
     assert content == "x"
     assert "username" not in kwargs
+
+
+async def test_rename_thread_edits_only_the_threads_name(bot, monkeypatch):
+    # #76: the name Muse gave the side chat. An audit log reason says who renamed it.
+    thread = FakeThread()
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    await DiscordClientPort(bot).rename_thread(THREAD_ID, "旅行の計画")
+
+    assert thread.name == "旅行の計画"
+    [kwargs] = thread.edits
+    assert set(kwargs) == {"name", "reason"}
+    assert "BRIDGE_SYNC_THREAD_TITLE" in kwargs["reason"]
+
+
+@pytest.mark.parametrize(
+    ("error", "permanent"),
+    [
+        (http_error(discord.Forbidden, 403), True),  # no Manage Threads
+        (http_error(discord.NotFound, 404), True),
+        (http_error(discord.HTTPException, 400), True),  # an archived thread
+        (http_error(discord.HTTPException, 429), False),
+        (http_error(discord.DiscordServerError, 503), False),
+        (discord.RateLimited(600.0), False),
+        (OSError("connection reset"), False),
+    ],
+)
+async def test_rename_failures_are_classified(bot, monkeypatch, error, permanent):
+    thread = FakeThread()
+
+    async def edit(**kwargs: Any) -> None:
+        raise error
+
+    thread.edit = edit
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: thread)
+
+    with pytest.raises(DiscordError) as caught:
+        await DiscordClientPort(bot).rename_thread(THREAD_ID, "x")
+    assert caught.value.permanent is permanent

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
@@ -127,6 +128,68 @@ def event_message_id(event: dict) -> str | None:
     """
     payload = _payload(event)
     return _valid_id(payload.get("message_id") or event.get("message_id") or payload.get("id"))
+
+
+MAX_TITLE_CHARS = 100
+"""Longest side chat name returned, in characters: Discord's limit for a thread name."""
+
+_TITLE_SCAN_CHARS = 1000
+"""Only this much of a side chat name is looked at, whatever the service sends."""
+
+_TITLE_SPACE_RUNS = re.compile(r"\s+")
+# What joins or shapes an emoji: ZWJ, variation selectors, the keycap mark.
+_EMOJI_JOINERS = frozenset("\u200d\ufe0e\ufe0f\u20e3")
+
+
+def _is_emoji_part(char: str) -> bool:
+    """Part of an emoji: a pictograph or other symbol (category So, regional indicators
+    included), a skin tone, a tag character or a joiner."""
+    code = ord(char)
+    return (
+        unicodedata.category(char) == "So"
+        or char in _EMOJI_JOINERS
+        or 0x1F3FB <= code <= 0x1F3FF  # skin tones
+        or 0xE0020 <= code <= 0xE007F  # tags (subdivision flags)
+    )
+
+
+def _without_leading_emoji(title: str) -> str:
+    """``title`` without the run of emoji at its start and the whitespace after it.
+
+    On a device the title came as ``"<emoji> <name>"``: the emoji marks what Muse is doing
+    and may change while the name stays (#76).
+    """
+    start = 0
+    while start < len(title) and _is_emoji_part(title[start]):
+        start += 1
+    return title[start:].lstrip()
+
+
+def session_title(event: Any, session_id: str) -> str | None:
+    """The name Muse gave side chat ``session_id``, from a ``sessions.updated`` event (#76).
+
+    The event's ``payload.session`` must be a dict whose ``session_id`` is ``session_id``,
+    and the event must not name another chat. The ``title`` is made a Discord thread name:
+    control characters go, runs of whitespace (newlines included) become one space, and it
+    is trimmed and cut to :data:`MAX_TITLE_CHARS`. A run of emoji at the start (Muse's
+    marker of what it is doing) is dropped first, so only the name counts. None for any other
+    event, and for a title that is missing, not a string, blank or only emoji. The kind of
+    change (``payload.change``) is not looked at.
+    """
+    if not isinstance(event, dict) or event.get("type", "event") != "event":
+        return None
+    if event_name(event) != "sessions.updated":
+        return None
+    session = _payload(event).get("session")
+    if not isinstance(session, dict) or _valid_id(session.get("session_id")) != session_id:
+        return None
+    if _raw_session_id(event) and event_session_id(event) != session_id:
+        return None
+    title = session.get("title")
+    if not isinstance(title, str):
+        return None
+    title = _TITLE_SPACE_RUNS.sub(" ", _strip_controls(title[:_TITLE_SCAN_CHARS])).strip()
+    return _without_leading_emoji(title)[:MAX_TITLE_CHARS].strip() or None
 
 
 def transcript_text(value: Any, message_id: str | None = None) -> str:

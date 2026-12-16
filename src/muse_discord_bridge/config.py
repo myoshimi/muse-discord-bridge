@@ -89,6 +89,9 @@ class Settings:
     # Bind the database to this forum and instance name even if it belongs to others (#68).
     # For one start: remove it again afterwards.
     rebind_forum: bool = False
+    # Rename each thread to the name Muse gave its side chat (#76). Off: it overwrites the
+    # titles people gave their threads.
+    sync_thread_title: bool = False
 
     def __repr__(self) -> str:
         # Keep the token out of reprs, tracebacks and debug logs.
@@ -113,7 +116,8 @@ class Settings:
             f"instance_name={self.instance_name!r}, "
             f"bot_avatar={self.bot_avatar and avatar_source_for_logs(self.bot_avatar)!r}, "
             f"bot_name_from_muse={self.bot_name_from_muse}, "
-            f"rebind_forum={self.rebind_forum})"
+            f"rebind_forum={self.rebind_forum}, "
+            f"sync_thread_title={self.sync_thread_title})"
         )
 
 
@@ -209,6 +213,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         text("BRIDGE_BOT_NAME_FROM_MUSE"), "BRIDGE_BOT_NAME_FROM_MUSE", problems
     )
     rebind_forum = _flag(text("BRIDGE_REBIND_FORUM"), "BRIDGE_REBIND_FORUM", problems)
+    sync_thread_title = _flag(
+        text("BRIDGE_SYNC_THREAD_TITLE"), "BRIDGE_SYNC_THREAD_TITLE", problems
+    )
 
     if problems:
         raise ConfigError(problems)
@@ -217,7 +224,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     assert allow_everyone is not None
     assert post_via_webhook is not None and edit_corrections is not None
     assert relay_muse_user_messages is not None and bot_name_from_muse is not None
-    assert rebind_forum is not None
+    assert rebind_forum is not None and sync_thread_title is not None
     return Settings(
         discord_bot_token=token,
         discord_forum_channel_id=forum_channel_id,
@@ -242,6 +249,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         bot_avatar=bot_avatar,
         bot_name_from_muse=bot_name_from_muse,
         rebind_forum=rebind_forum,
+        sync_thread_title=sync_thread_title,
     )
 
 

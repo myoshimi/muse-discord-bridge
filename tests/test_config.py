@@ -440,3 +440,15 @@ def test_the_rebind_forum_flag_is_off_by_default_and_read():
     with pytest.raises(ConfigError) as caught:
         load_settings({**REQUIRED, "BRIDGE_REBIND_FORUM": "maybe"})
     assert caught.value.problems == ["BRIDGE_REBIND_FORUM must be true or false"]
+
+
+def test_the_sync_thread_title_flag_is_off_by_default_and_read():
+    # Renaming threads overwrites the titles people gave them, so it is opt-in (#76).
+    assert load_settings(REQUIRED).sync_thread_title is False
+    assert "sync_thread_title=False" in repr(load_settings(REQUIRED))
+    settings = load_settings({**REQUIRED, "BRIDGE_SYNC_THREAD_TITLE": "yes"})
+    assert settings.sync_thread_title is True
+    assert "sync_thread_title=True" in repr(settings)
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_SYNC_THREAD_TITLE": "maybe"})
+    assert caught.value.problems == ["BRIDGE_SYNC_THREAD_TITLE must be true or false"]
