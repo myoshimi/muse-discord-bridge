@@ -452,3 +452,42 @@ def test_the_sync_thread_title_flag_is_off_by_default_and_read():
     with pytest.raises(ConfigError) as caught:
         load_settings({**REQUIRED, "BRIDGE_SYNC_THREAD_TITLE": "maybe"})
     assert caught.value.problems == ["BRIDGE_SYNC_THREAD_TITLE must be true or false"]
+
+
+def test_syncing_side_chats_made_in_the_muse_app_is_off_by_default_and_read():
+    # It shows private conversations in Discord, so it is opt-in (#78).
+    settings = load_settings(REQUIRED)
+    assert settings.sync_muse_side_chats is False
+    assert settings.side_chat_marker == "[discord]"
+    assert "sync_muse_side_chats=False" in repr(settings)
+    settings = load_settings(
+        {
+            **REQUIRED,
+            "BRIDGE_SYNC_MUSE_SIDE_CHATS": "true",
+            "BRIDGE_SYNC_SIDE_CHAT_MARKER": "  #bridge  ",
+        }
+    )
+    assert settings.sync_muse_side_chats is True
+    assert settings.side_chat_marker == "#bridge"
+    assert "sync_muse_side_chats=True" in repr(settings)
+    assert "side_chat_marker='#bridge'" in repr(settings)
+
+
+def test_a_blank_marker_takes_the_default():
+    settings = load_settings({**REQUIRED, "BRIDGE_SYNC_SIDE_CHAT_MARKER": "   "})
+    assert settings.side_chat_marker == "[discord]"
+
+
+@pytest.mark.parametrize("marker", ["x" * 33, "a\tb", "a\x07"])
+def test_a_marker_too_long_or_with_control_characters_is_reported(marker):
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_SYNC_SIDE_CHAT_MARKER": marker})
+    assert caught.value.problems == [
+        "BRIDGE_SYNC_SIDE_CHAT_MARKER must be 1 to 32 characters without control characters"
+    ]
+
+
+def test_an_invalid_sync_muse_side_chats_flag_is_reported():
+    with pytest.raises(ConfigError) as caught:
+        load_settings({**REQUIRED, "BRIDGE_SYNC_MUSE_SIDE_CHATS": "maybe"})
+    assert caught.value.problems == ["BRIDGE_SYNC_MUSE_SIDE_CHATS must be true or false"]
