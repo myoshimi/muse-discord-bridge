@@ -1410,3 +1410,14 @@ def test_unsync_and_resync_a_synced_side_chat(store, clock):
         store.unsync_thread(999)
     with pytest.raises(InvalidTransitionError):
         store.resync_thread(999)
+
+
+def test_a_synced_thread_is_read_back_from_its_first_post(store):
+    # Its first post is the bridge's (its ID is the thread's): anything after it is a person's,
+    # whenever the thread began (#78, #13).
+    adopt(store, 1, session_id="app-1")
+    adopt(store, 2, session_id="app-2")
+    store.accept_inbound(2005, 2)
+
+    assert store.last_inbound_ids() == {1: 1, 2: 2005}
+    assert store.backfill_cursors(timedelta(hours=24)) == {1: 1, 2: 2005}

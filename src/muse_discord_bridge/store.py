@@ -610,13 +610,22 @@ class Store:
 
     def last_inbound_ids(self) -> dict[int, int]:
         """The newest recorded message of each thread, whatever its state: thread ID -> message
-        ID. Threads with nothing recorded are left out. Startup reads each thread's history
+        ID. Threads with nothing recorded are left out, but for the thread of a synced side
+        chat, which is read after its first post (#78). Startup reads each thread's history
         after this message (issue #13)."""
         rows = self._conn.execute(
             "SELECT discord_thread_id, MAX(discord_message_id) FROM inbound_messages "
             "GROUP BY discord_thread_id"
         )
-        return dict(rows.fetchall())
+        cursors = dict(rows.fetchall())
+        # A synced side chat's thread with nothing recorded is read after its first post,
+        # the bridge's own, whose ID is the thread's (#78).
+        synced = self._conn.execute(
+            f"SELECT discord_thread_id FROM thread_map WHERE origin = '{ORIGIN_MUSE}'"
+        )
+        for (thread_id,) in synced:
+            cursors.setdefault(thread_id, thread_id)
+        return cursors
 
     def backfill_cursors(self, max_age: timedelta) -> dict[int, int]:
         """Where startup reads each thread's history from: thread ID -> message ID.
