@@ -52,7 +52,6 @@ from muse_discord_bridge.side_chat_sync import (
     has_marker,
     starter_message,
     thread_name,
-    without_marker,
 )
 from muse_discord_bridge.store import (
     USER_MESSAGE_KEY_PREFIX,
@@ -202,9 +201,11 @@ class StorePort(Protocol):
     def get_thread(self, thread_id: int) -> ThreadMapping | None: ...
     def get_thread_by_session(self, session_id: str) -> ThreadMapping | None: ...
     def subscribable_threads(
-        self, *, idle_after: timedelta | None = None
+        self, *, idle_after: timedelta | None = None, with_synced: bool = False
     ) -> list[ThreadMapping]: ...
-    def is_subscribable(self, thread_id: int, *, idle_after: timedelta | None = None) -> bool: ...
+    def is_subscribable(
+        self, thread_id: int, *, idle_after: timedelta | None = None, with_synced: bool = False
+    ) -> bool: ...
     def has_sent_inbound(self, thread_id: int) -> bool: ...
     def is_own_muse_message(self, session_id: str, muse_message_id: str) -> bool: ...
     def has_unidentified_send(self, session_id: str, *, within: timedelta = ...) -> bool: ...
@@ -281,6 +282,9 @@ class Timing:
     # A side chat made in the Muse app whose thread could not be made is tried again on its
     # first update after this long (#78), rather than on each of its messages.
     side_chat_retry_s: float = 60.0
+    # Making such a thread gets this long; one cut off may have been made all the same, so it
+    # counts as a failure that is not tried again before side_chat_retry_s.
+    side_chat_create_timeout_s: float = 30.0
 
 
 SENT_TEXTS_KEPT = 64
@@ -429,6 +433,9 @@ class Bridge:
         self._adopting: set[str] = set()  # side chats whose thread is being made
         self._adoptions: set[asyncio.Task[None]] = set()
         self._adopt_failed_at: dict[str, float] = {}  # loop time of the last failure
+        # Whether each synced (or being synced) side chat's latest known name holds the marker,
+        # from either subscription: nothing of it is posted once it does not (#83 review).
+        self._marked: dict[str, bool] = {}
 
     async def start(self) -> None:
         """Pick up what the last run left (design 10). Runs once; later calls do nothing.
@@ -476,7 +483,9 @@ class Bridge:
             )
             self._inbound.submit(record.thread_id, job)
         self._held.clear()
-        subscribable = self._store.subscribable_threads(idle_after=self._idle_after)
+        subscribable = self._store.subscribable_threads(
+            idle_after=self._idle_after, with_synced=self._sync_side_chats
+        )
         for mapping in subscribable:
             self._ensure_subscription(mapping.thread_id)
         if self._idle_after is not None:
@@ -639,8 +648,8 @@ class Bridge:
             guild_id=msg.guild_id,
             title=msg.thread_title,
         )
-        if mapping.unsynced_at is not None:
-            return self._refuse_unsynced(msg)
+        if self._unsynced_reason(mapping) is not None:
+            return self._refuse_unsynced(msg, mapping)
         if mapping.status != "active":
             # Discord unarchives a thread when someone posts in it.
             self._store.set_thread_status(msg.thread_id, "active")
@@ -652,23 +661,47 @@ class Bridge:
         self._inbound.submit(msg.thread_id, partial(self._deliver, msg))
         return True
 
-    def _refuse_unsynced(self, msg: ForumMessage) -> bool:
-        """A post in the thread of a side chat no longer synced (#78): recorded as failed and
+    def _unsynced_reason(self, mapping: ThreadMapping) -> str | None:
+        """Why nothing of the thread may reach its side chat now, or None: it is a synced side
+        chat made in the Muse app (#78) and syncing is off, or it is no longer synced."""
+        if not mapping.synced:
+            return None
+        if not self._sync_side_chats:
+            return "turned_off"
+        if mapping.unsynced_at is not None:
+            return "unsynced"
+        return None
+
+    def _refuse_unsynced(self, msg: ForumMessage, mapping: ThreadMapping) -> bool:
+        """A post in the thread of a side chat not synced now (#78): recorded as failed and
         marked with ⚠️, never sent. Syncing the side chat again is done in the Muse app."""
         if not self._store.accept_inbound(msg.message_id, msg.thread_id):
             return False
-        self._store.mark_inbound_failed(msg.message_id, "its side chat is not synced")
-        log.info(
-            "not relaying a post: its side chat is not synced any more",
-            extra={"thread_id": msg.thread_id, "message_id": msg.message_id, "state": "failed"},
-        )
+        self._fail_unsynced(msg.thread_id, msg.message_id, self._unsynced_reason(mapping))
         self._inbound.submit(msg.thread_id, partial(self._warn, msg.thread_id, msg.message_id))
         return True
+
+    def _fail_unsynced(self, thread_id: int, message_id: int, reason: str | None) -> None:
+        self._store.mark_inbound_failed(message_id, f"its side chat is not synced ({reason})")
+        log.info(
+            "not relaying a post: its side chat is not synced",
+            extra={
+                "thread_id": thread_id,
+                "message_id": message_id,
+                "reason": reason,
+                "state": "failed",
+            },
+        )
 
     async def _deliver_again(self, thread_id: int, message_id: int) -> None:
         """Send a post left pending by the last run; its text is read from Discord again."""
         if self._draining:
             return  # stopping: still pending, read again after the restart
+        mapping = self._store.get_thread(thread_id)
+        if mapping is not None and (reason := self._unsynced_reason(mapping)) is not None:
+            self._fail_unsynced(thread_id, message_id, reason)
+            await self._warn(thread_id, message_id)
+            return
         fields = {"thread_id": thread_id, "message_id": message_id}
         attempt = 0
         while True:
@@ -717,6 +750,10 @@ class Bridge:
         assert mapping is not None
         if self._draining:
             return  # stopping: still pending; nothing is downloaded for a send that cannot start
+        if (reason := self._unsynced_reason(mapping)) is not None:
+            self._fail_unsynced(msg.thread_id, msg.message_id, reason)
+            await self._warn(msg.thread_id, msg.message_id)
+            return
         text = format_for_muse(msg)
         # Downloaded now, as attachment URLs expire; before "sending", so that a download
         # cut short by a stop leaves the row pending. A failed download sends text only.
@@ -870,7 +907,9 @@ class Bridge:
         log.info("thread unarchived", extra={**fields, "state": "active"})
         # Before start() nothing is followed yet: start() subscribes every subscribable thread,
         # and a subscription opened earlier would take replies start() posts again.
-        if self._started and self._store.is_subscribable(thread_id, idle_after=self._idle_after):
+        if self._started and self._store.is_subscribable(
+            thread_id, idle_after=self._idle_after, with_synced=self._sync_side_chats
+        ):
             self._ensure_subscription(thread_id)
 
     def handle_thread_delete(self, thread_id: int) -> None:
@@ -908,7 +947,7 @@ class Bridge:
         if self._stopping.is_set():
             return False
         mapping = self._store.get_thread(thread_id)
-        if mapping is None or mapping.status != "active":
+        if mapping is None or mapping.status != "active" or self._unsynced_reason(mapping):
             return False
         task = self._subscriptions.get(mapping.session_id)
         if task is not None and not task.done():
@@ -942,7 +981,9 @@ class Bridge:
         """
         while await self._pause(self._timing.idle_check_s):
             try:
-                live = self._store.subscribable_threads(idle_after=self._idle_after)
+                live = self._store.subscribable_threads(
+                    idle_after=self._idle_after, with_synced=self._sync_side_chats
+                )
             except Exception:
                 log.exception("looking for idle subscriptions failed")
                 continue
@@ -986,11 +1027,11 @@ class Bridge:
                     )
                     async for event in events:
                         self._record(session_id, event)
+                        if synced and not self._synced_event(thread_id, session_id, event):
+                            break  # no longer synced: nothing more of it is posted
                         self._typing.observe(thread_id, session_id, event)
-                        if self._sync_thread_title:
+                        if self._sync_thread_title and not synced:
                             title = session_title(event, session_id)
-                            if title is not None and synced:
-                                title = without_marker(title, self._marker) or None
                             if title is not None:
                                 self._titles.offer(thread_id, title)  # never waits
                         for reply in assembler.feed(event):
@@ -1015,6 +1056,8 @@ class Bridge:
                 # unarchived); typing is its business then.
                 if self._subscriptions.get(session_id) in (None, asyncio.current_task()):
                     self._typing.stop(session_id)
+            if synced and self._marked.get(session_id) is False:
+                return  # no longer synced (#78); syncing it again opens a new subscription
             if opened_at is None:
                 if refused:
                     refusals += 1
@@ -1102,32 +1145,56 @@ class Bridge:
     def _side_chat_seen(self, update: SideChatUpdate) -> None:
         """A side chat changed: sync it if it is marked, stop syncing it if it is no longer.
 
-        Only side chats made in the Muse app are concerned; a thread started in Discord keeps
-        its own rules (9.4) whatever its side chat's name says."""
-        if self._draining or not self._started:
+        Called for the updates of the main chat's subscription and of the synced side chat's
+        own (either may be read first). Only side chats made in the Muse app are concerned; a
+        thread started in Discord keeps its own rules (9.4) whatever its side chat's name says.
+        """
+        if not self._started:
             return
+        session_id = update.session_id
         wanted = not update.archived and has_marker(update.name, self._marker)
-        mapping = self._store.get_thread_by_session(update.session_id)
+        mapping = self._store.get_thread_by_session(session_id)
         if mapping is None:
-            if wanted:
+            if session_id in self._adopting:
+                self._marked[session_id] = wanted  # applied once the thread is mapped
+            elif wanted and not self._draining:
                 self._adopt(update)
             return
         if not mapping.synced:
             return
+        self._marked[session_id] = wanted
         if wanted:
-            self._resync(mapping)
+            if not self._draining:
+                self._resync(mapping)
         elif mapping.unsynced_at is None:
-            self._store.unsync_thread(mapping.thread_id)
-            log.info(
-                "stopped syncing a side chat",
-                extra={
-                    "thread_id": mapping.thread_id,
-                    "session_id": mapping.session_id,
-                    "reason": "archived" if update.archived else "unmarked",
-                    "state": "archived",
-                },
-            )
-            self._close_subscription(mapping.session_id, "unsynced")
+            self._unsync(mapping, "archived" if update.archived else "unmarked")
+
+    def _synced_event(self, thread_id: int, session_id: str, event: dict[str, Any]) -> bool:
+        """Take a synced side chat's own update (its name may have lost the marker) before
+        anything of the event is used; whether the side chat is still synced (#83 review).
+
+        With ``BRIDGE_SYNC_THREAD_TITLE``, the thread follows the name only while it holds
+        the marker, and without it."""
+        update = side_chat_update(event)
+        if update is not None and update.session_id == session_id:
+            self._side_chat_seen(update)
+            if self._sync_thread_title and self._marked.get(session_id):
+                self._titles.offer(thread_id, thread_name(update.name, self._marker))
+        return self._marked.get(session_id) is not False
+
+    def _unsync(self, mapping: ThreadMapping, reason: str) -> None:
+        """Stop syncing the side chat: archive its mapping, close its subscription."""
+        self._store.unsync_thread(mapping.thread_id)
+        log.info(
+            "stopped syncing a side chat",
+            extra={
+                "thread_id": mapping.thread_id,
+                "session_id": mapping.session_id,
+                "reason": reason,
+                "state": "archived",
+            },
+        )
+        self._close_subscription(mapping.session_id, "unsynced")
 
     def _resync(self, mapping: ThreadMapping) -> None:
         """A marked side chat with a thread already: follow it (again), unless its thread was
@@ -1153,13 +1220,17 @@ class Bridge:
         if session_id in self._adopting or self._stopping.is_set():
             return  # its thread is being made already
         loop = asyncio.get_running_loop()
-        failed_at = self._adopt_failed_at.get(session_id)
-        if failed_at is not None and loop.time() - failed_at < self._timing.side_chat_retry_s:
+        now = loop.time()
+        for failed, at in list(self._adopt_failed_at.items()):
+            if now - at >= self._timing.side_chat_retry_s:
+                del self._adopt_failed_at[failed]  # its wait is over
+        if session_id in self._adopt_failed_at:
             return
         running = self._subscriptions.get(session_id)
         if running is not None and not running.done():
             return
         self._adopting.add(session_id)
+        self._marked[session_id] = True
         log.info("found a side chat to sync", extra={"session_id": session_id})
         # Subscribed before the thread exists: the reply to the message that showed the side
         # chat may come within a second (13 item 17).
@@ -1182,21 +1253,23 @@ class Bridge:
         session_id = update.session_id
         fields: dict[str, Any] = {"session_id": session_id}
         name = thread_name(update.name, self._marker)
+        loop = asyncio.get_running_loop()
         try:
+            limit = asyncio.timeout(self._timing.side_chat_create_timeout_s)
             try:
-                created = await self._discord.create_thread(
-                    name, starter_message(update.snippet, self._marker)
-                )
-                mapping = self._store.adopt_session(
-                    thread_id=created.thread_id,
-                    forum_channel_id=created.forum_channel_id,
-                    guild_id=created.guild_id,
-                    title=name,
-                    session_id=session_id,
-                )
+                async with limit:
+                    created = await self._discord.create_thread(
+                        name, starter_message(update.snippet, self._marker)
+                    )
             except Exception as exc:
-                self._adopt_failed_at[session_id] = asyncio.get_running_loop().time()
-                if isinstance(exc, DiscordError):
+                self._adopt_failed_at[session_id] = loop.time()
+                if isinstance(exc, TimeoutError) and limit.expired():
+                    # Discord may have made it all the same: a second try could make two.
+                    log.warning(
+                        "making a thread for a side chat timed out; it may have been made",
+                        extra={**fields, "timeout_s": self._timing.side_chat_create_timeout_s},
+                    )
+                elif isinstance(exc, DiscordError):
                     log.warning(
                         "could not make a thread for a side chat",
                         extra={**fields, "error": str(exc), "permanent": exc.permanent},
@@ -1205,7 +1278,28 @@ class Bridge:
                     log.exception("making a thread for a side chat broke", extra=fields)
                 self._close_subscription(session_id, "no thread")
                 return
+            try:
+                mapping = self._store.adopt_session(
+                    thread_id=created.thread_id,
+                    forum_channel_id=created.forum_channel_id,
+                    guild_id=created.guild_id,
+                    title=name,
+                    session_id=session_id,
+                )
+            except Exception as exc:
+                # The thread is on Discord with no mapping: a later try makes another.
+                self._adopt_failed_at[session_id] = loop.time()
+                log.warning(
+                    "made a thread for a side chat but could not record it",
+                    extra={**fields, "thread_id": created.thread_id, "error": repr(exc)},
+                )
+                self._close_subscription(session_id, "not recorded")
+                return
             self._adopt_failed_at.pop(session_id, None)
+            if self._marked.get(session_id) is False:
+                # The marker went (or the side chat was archived) while the thread was made.
+                self._unsync(mapping, "unmarked")
+                return
             log.info(
                 "synced a side chat made in the muse app to a new thread",
                 extra={**fields, "thread_id": mapping.thread_id, "state": "active"},

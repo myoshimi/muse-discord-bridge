@@ -380,7 +380,9 @@ class Store:
         )
         return [ThreadMapping(*row) for row in rows]
 
-    def subscribable_threads(self, *, idle_after: timedelta | None = None) -> list[ThreadMapping]:
+    def subscribable_threads(
+        self, *, idle_after: timedelta | None = None, with_synced: bool = False
+    ) -> list[ThreadMapping]:
         """Active threads whose session the Muse may know: some message to it is ``sent`` or
         ``unknown``.
 
@@ -390,8 +392,11 @@ class Store:
         With ``idle_after``, threads whose last activity is older than that are left out too.
         The last activity is the latest change to a post or reply of the thread (taken, sent,
         recorded, posted, failed): a post taken long ago but sent just now counts as now.
+
+        Synced side chats made in the Muse app (#78) are listed only ``with_synced`` (the
+        setting is on), and then whatever was sent to them: the app made them.
         """
-        condition, params = self._subscribable_condition(idle_after)
+        condition, params = self._subscribable_condition(idle_after, with_synced)
         rows = self._conn.execute(
             f"SELECT {_THREAD_COLUMNS} FROM thread_map AS t WHERE {condition} "
             "ORDER BY discord_thread_id",
@@ -399,9 +404,11 @@ class Store:
         )
         return [ThreadMapping(*row) for row in rows]
 
-    def is_subscribable(self, thread_id: int, *, idle_after: timedelta | None = None) -> bool:
+    def is_subscribable(
+        self, thread_id: int, *, idle_after: timedelta | None = None, with_synced: bool = False
+    ) -> bool:
         """Whether :meth:`subscribable_threads` would list the thread."""
-        condition, params = self._subscribable_condition(idle_after)
+        condition, params = self._subscribable_condition(idle_after, with_synced)
         row = self._conn.execute(
             f"SELECT 1 FROM thread_map AS t WHERE discord_thread_id = ? AND {condition}",
             (thread_id, *params),
@@ -448,14 +455,17 @@ class Store:
         return row is not None
 
     def _subscribable_condition(
-        self, idle_after: timedelta | None
+        self, idle_after: timedelta | None, with_synced: bool
     ) -> tuple[str, tuple[object, ...]]:
-        # A side chat made in the Muse app exists whatever was sent to it (#78).
-        condition = (
-            f"t.status = 'active' AND (t.origin = '{ORIGIN_MUSE}' OR EXISTS (SELECT 1 "
-            "FROM inbound_messages AS i WHERE i.discord_thread_id = t.discord_thread_id "
-            "AND i.state IN ('sent', 'unknown')))"
+        sent = (
+            "EXISTS (SELECT 1 FROM inbound_messages AS i "
+            "WHERE i.discord_thread_id = t.discord_thread_id AND i.state IN ('sent', 'unknown'))"
         )
+        # A side chat made in the Muse app exists whatever was sent to it; with the setting
+        # off it is never followed (#78).
+        synced = f"t.origin = '{ORIGIN_MUSE}'"
+        either = f"({synced} OR {sent})" if with_synced else f"NOT {synced} AND {sent}"
+        condition = f"t.status = 'active' AND {either}"
         if idle_after is None:
             return condition, ()
         # Timestamps share one format (UTC, milliseconds), so they compare as strings.

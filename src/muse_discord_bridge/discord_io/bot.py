@@ -310,12 +310,10 @@ class DiscordClientPort:
         if forum_id is None:
             raise DiscordError("no forum channel to make threads in", permanent=True)
         try:
-            forum: Any = self._client.get_channel(forum_id)
+            forum = self._client.get_channel(forum_id)
             if forum is None:
                 forum = await self._client.fetch_channel(forum_id)
-            if isinstance(forum, discord.Thread) or not callable(
-                getattr(forum, "create_thread", None)
-            ):
+            if not isinstance(forum, discord.ForumChannel):
                 raise DiscordError(f"channel {forum_id} is not a forum", permanent=True)
             created = await forum.create_thread(
                 name=name,

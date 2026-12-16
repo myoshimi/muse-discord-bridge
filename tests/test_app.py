@@ -851,7 +851,7 @@ class ForumBot(FakeBot):
     def get_channel(self, channel_id: int) -> Any:
         if channel_id == 100:
             return ForumBot.forum
-        return next((t for t in ForumBot.forum.threads if t.id == channel_id), None)
+        return next((t for t in ForumBot.forum.made_threads if t.id == channel_id), None)
 
 
 async def test_a_marked_side_chat_made_in_the_app_gets_a_thread_and_its_replies(settings, fake):
@@ -881,8 +881,8 @@ async def test_a_marked_side_chat_made_in_the_app_gets_a_thread_and_its_replies(
     )
     await fake.wait_subscribed("app-chat-1")
     await fake.push_event("app-chat-1", reply_event("app-chat-1"))
-    await asyncio.wait_for(_until(lambda: bool(ForumBot.forum.threads)), 2)
-    [thread] = ForumBot.forum.threads
+    await asyncio.wait_for(_until(lambda: bool(ForumBot.forum.made_threads)), 2)
+    [thread] = ForumBot.forum.made_threads
     await asyncio.wait_for(_until(lambda: bool(thread.sent)), 2)
 
     assert ForumBot.forum.created[0]["name"] == "旅行"

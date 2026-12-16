@@ -195,19 +195,24 @@ class FakeMessage:
             )
 
 
-class FakeForumChannel:
+class FakeForumChannel(discord.ForumChannel):
     """A forum channel: ``create_thread`` makes a :class:`FakeThread` whose first message is
-    the bot's (#78). ``errors`` are raised by the next calls, in order."""
+    the bot's (#78). ``errors`` are raised by the next calls, in order. It subclasses
+    ``discord.ForumChannel`` (like :class:`FakeThread`) for the port's type check."""
 
     def __init__(self, *, id: int = FORUM_CHANNEL_ID, guild: FakeGuild | None = None) -> None:
+        # discord.ForumChannel.__init__ needs a gateway payload; set what the port reads.
         self.id = id
-        self.guild = guild if guild is not None else FakeGuild()
+        self.guild = guild if guild is not None else FakeGuild()  # type: ignore[assignment]
         self.created: list[dict[str, Any]] = []  # keyword arguments of each create_thread
-        self.threads: list[FakeThread] = []
+        self.made_threads: list[FakeThread] = []
         self.errors: list[BaseException] = []
         self._ids = itertools.count(3000)
 
-    async def create_thread(self, **kwargs: Any) -> Any:
+    def __repr__(self) -> str:
+        return f"<FakeForumChannel id={self.id}>"
+
+    async def create_thread(self, **kwargs: Any) -> Any:  # type: ignore[override]
         await asyncio.sleep(0)
         if self.errors:
             raise self.errors.pop(0)
@@ -221,7 +226,7 @@ class FakeForumChannel:
             content=kwargs.get("content") or "",
         )
         thread.messages[message.id] = message
-        self.threads.append(thread)
+        self.made_threads.append(thread)
         return SimpleNamespace(thread=thread, message=message)
 
 

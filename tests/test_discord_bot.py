@@ -635,7 +635,7 @@ async def test_create_thread_starts_a_forum_post_without_mentions(bot, monkeypat
 
     created = await port.create_thread("旅行の計画", "最初の投稿 @everyone")
 
-    [thread] = forum.threads
+    [thread] = forum.made_threads
     assert created == NewThread(
         thread_id=thread.id, forum_channel_id=FORUM_CHANNEL_ID, guild_id=GUILD_ID
     )
@@ -660,7 +660,7 @@ async def test_create_thread_fetches_a_forum_not_in_the_cache(bot, monkeypatch):
     await DiscordClientPort(bot, forum_channel_id=FORUM_CHANNEL_ID).create_thread("n", "c")
 
     assert fetched == [FORUM_CHANNEL_ID]
-    assert len(forum.threads) == 1
+    assert len(forum.made_threads) == 1
 
 
 @pytest.mark.parametrize(
@@ -695,9 +695,22 @@ async def test_the_first_post_of_a_thread_the_bot_made_is_not_relayed(bot, recor
     forum = FakeForumChannel()
     monkeypatch.setattr(bot, "get_channel", lambda channel_id: forum)
     await DiscordClientPort(bot, forum_channel_id=FORUM_CHANNEL_ID).create_thread("n", "同期した")
-    [starter] = forum.threads[0].messages.values()
+    [starter] = forum.made_threads[0].messages.values()
 
     await bot.on_message(starter)
 
     assert recorder.messages == []
     assert await bot.refusal(starter) == "own_message"
+
+
+async def test_create_thread_refuses_any_channel_that_is_not_a_forum(bot, monkeypatch):
+    # A text channel has create_thread too, with other arguments.
+    async def create_thread(**kwargs: Any) -> Any:
+        raise TypeError("unexpected keyword argument 'content'")
+
+    channel = SimpleNamespace(id=FORUM_CHANNEL_ID, create_thread=create_thread)
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: channel)
+
+    with pytest.raises(DiscordError) as caught:
+        await DiscordClientPort(bot, forum_channel_id=FORUM_CHANNEL_ID).create_thread("n", "c")
+    assert caught.value.permanent is True

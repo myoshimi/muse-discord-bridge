@@ -435,3 +435,174 @@ async def test_title_sync_leaves_the_marker_out_of_a_synced_threads_name(fake, s
         assert await port.wait_renames(1) == [(thread_id, "新しい名前")]
     finally:
         await b.stop()
+
+
+# --- review of #83 --------------------------------------------------------------------------
+
+
+async def test_turned_off_a_synced_side_chat_is_neither_followed_nor_sent_to(fake, store, port):
+    # C1: with the setting off, nothing of a side chat synced before is relayed either way.
+    first = syncing_bridge(fake, store, port)
+    await first.start()
+    thread_id, old = await synced_thread(fake, port, store)
+    await first.stop()
+    await old.wait_closed()
+
+    off = make_bridge(fake, store, port, timing=SYNC_TIMING)
+    await off.start()
+    try:
+        await asyncio.sleep(0.02)
+        assert subscribe_requests(fake, APP_CHAT) == 1
+        assert subscribe_requests(fake, None) == 1  # only the first bridge's
+        msg = forum_message(thread_id)
+        assert off.handle_message(msg) is True
+        await port.wait_reactions(1)
+        assert port.reactions[0][:2] == (thread_id, msg.message_id)
+        assert store.get_inbound(msg.message_id).state == "failed"
+        off.handle_thread_update(thread_id, closed=True)
+        off.handle_thread_update(thread_id, closed=False)
+        await asyncio.sleep(0.02)
+    finally:
+        await off.stop()
+
+    assert fake.sent == []
+    assert subscribe_requests(fake, APP_CHAT) == 1
+
+
+@pytest.mark.parametrize("unsynced", [True, False], ids=["unsynced", "turned-off"])
+async def test_a_pending_post_of_a_synced_thread_not_relayed_now_fails_at_start(
+    fake, store, port, unsynced
+):
+    # M4: a post left pending by the last run is not sent once its side chat is not synced.
+    store.adopt_session(
+        thread_id=3000, forum_channel_id=100, guild_id=10, title="t", session_id=APP_CHAT
+    )
+    store.accept_inbound(7001, 3000)
+    if unsynced:
+        store.unsync_thread(3000)
+    b = (syncing_bridge if unsynced else make_bridge)(fake, store, port, timing=SYNC_TIMING)
+    await b.start()
+    try:
+        await port.wait_reactions(1)
+    finally:
+        await b.stop()
+
+    assert port.reactions[0][:2] == (3000, 7001)
+    assert store.get_inbound(7001).state == "failed"
+    assert port.fetches == []
+    assert fake.sent == []
+
+
+async def test_the_side_chats_own_update_without_the_marker_stops_it_at_once(
+    fake, store, port, bridge
+):
+    # I1: the side chat's own socket may read a message before the main chat's socket reads
+    # the update; what comes after the update on the same socket is not posted.
+    thread_id, sub = await synced_thread(fake, port, store)
+
+    await sub.push(app_update(title=SECRET))
+    await sub.push(user_event(APP_CHAT, "u-1", "もう出さない"))
+    await sub.push(reply_event(APP_CHAT, "a-1", "もう出さない"))
+
+    await sub.wait_closed()
+    await asyncio.sleep(0.05)
+    assert port.posts == []
+    assert store.get_thread(thread_id).unsynced_at is not None
+
+
+async def test_a_marker_removed_while_the_thread_is_made_leaves_it_unsynced(
+    fake, store, port, bridge
+):
+    # I2
+    port.hold_create_thread()
+    main = await fake.wait_subscribed(None)
+    await main.push(app_update())
+    sub = await fake.wait_subscribed(APP_CHAT)
+    await port.wait_create_thread_attempts(1)
+
+    await main.push(app_update(title=SECRET))
+    await main.push(app_update(OTHER_APP_CHAT))  # read after the one above
+    await port.wait_create_thread_attempts(2)
+    await sub.push(user_event(APP_CHAT, "u-1", "出さない"))
+    port.release_create_thread()
+
+    await sub.wait_closed()
+    await wait_until(lambda: store.get_thread_by_session(APP_CHAT) is not None)
+    mapping = store.get_thread_by_session(APP_CHAT)
+    assert (mapping.status, mapping.unsynced_at is not None) == ("archived", True)
+    await asyncio.sleep(0.05)
+    assert all(p.thread_id != mapping.thread_id for p in port.posts)
+
+
+async def test_title_sync_never_names_a_thread_after_a_name_without_the_marker(fake, store, port):
+    # I3
+    b = syncing_bridge(fake, store, port, sync_thread_title=True)
+    await b.start()
+    try:
+        thread_id, sub = await synced_thread(fake, port, store)
+        await sub.push(app_update(title="\N{SLEEPING SYMBOL} 別の名前"))
+        await sub.wait_closed()
+        await asyncio.sleep(0.3)
+    finally:
+        await b.stop()
+
+    assert port.rename_attempts == 0
+
+
+async def test_making_a_thread_that_takes_too_long_is_given_up_without_retrying_at_once(
+    fake, store, port, caplog
+):
+    # M1: it may have been made all the same, so it is not made again before the usual wait.
+    b = syncing_bridge(
+        fake, store, port, timing=replace(SYNC_TIMING, side_chat_create_timeout_s=0.05)
+    )
+    await b.start()
+    try:
+        port.hold_create_thread()
+        main = await fake.wait_subscribed(None)
+        with caplog.at_level(logging.WARNING):
+            await main.push(app_update())
+            await port.wait_create_thread_attempts(1)
+            await wait_until(
+                lambda: not fake.subscriptions(APP_CHAT) and "timed out" in caplog.text
+            )
+            await main.push(app_update())
+            await asyncio.sleep(0.02)
+    finally:
+        port.release_create_thread()
+        await b.stop()
+
+    assert port.create_thread_attempts == 1
+    [warning] = [r for r in caplog.records if "timed out" in r.getMessage()]
+    assert warning.session_id == APP_CHAT
+
+
+async def test_a_thread_made_but_not_recorded_is_logged_apart(fake, store, port, bridge, caplog):
+    # M2: the thread exists on Discord; say so, with its ID.
+    store.adopt_session(
+        thread_id=3000, forum_channel_id=100, guild_id=10, title="t", session_id="other"
+    )  # the ID the fake port gives first
+    main = await fake.wait_subscribed(None)
+
+    with caplog.at_level(logging.WARNING):
+        await main.push(app_update())
+        await port.wait_created_threads(1)
+        await wait_until(lambda: "could not record" in caplog.text)
+
+    [warning] = [r for r in caplog.records if "could not record" in r.getMessage()]
+    assert (warning.session_id, warning.thread_id) == (APP_CHAT, 3000)
+
+
+async def test_failures_are_forgotten_once_their_wait_is_over(fake, store, port, bridge):
+    # M3
+    port.script_create_thread(DiscordError("403", permanent=True))
+    main = await fake.wait_subscribed(None)
+    await main.push(app_update())
+    await port.wait_create_thread_attempts(1)
+    await wait_until(lambda: APP_CHAT in bridge._adopt_failed_at)
+
+    await asyncio.sleep(0.06)
+    await main.push(app_update(OTHER_APP_CHAT))
+    await port.wait_created_threads(1)
+
+    assert APP_CHAT not in bridge._adopt_failed_at
