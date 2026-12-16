@@ -718,6 +718,10 @@ sudo docker compose logs --no-log-prefix --tail 20 bridge
 
 ### バックアップと戻し方
 
+[定期バックアップと復元の手順](deploy/docker/backup/README.md) では、稼働中の DB を
+ボリュームの外へ保存し、世代管理・整合性検査・空のディレクトリへの復元を行います。
+両方の Docker 構成に対応します。以下はホストのソケットを使う単体構成で手動コピーする例です。
+
 データベースは名前付きボリューム `muse-discord-bridge_bridge-data` の中にあります。イメージに sqlite3 の
 コマンドは無いので、Python の `sqlite3` で `.backup` と同じことをします。Bot と同じ UID で開くので、
 `-wal`・`-shm` の持ち主も変わりません。
