@@ -432,10 +432,12 @@ class _InProgress:
 class _Final:
     """An assistant message already returned; ``digest`` is that of its last returned text."""
 
-    __slots__ = ("digest",)
+    __slots__ = ("digest", "done_source")
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, *, done_source: str | None = None) -> None:
         self.digest = _digest(text)
+        # Until the first ready row, remember where message_done got its text (#79).
+        self.done_source = done_source
 
 
 def _digest(text: str) -> bytes:
@@ -549,7 +551,10 @@ class ReplyAssembler:
         if not text:
             return []  # Not final yet: a later event (such as the row) may carry the text.
         text = self._capped(text, message_id)
-        self._tracked[message_id] = _Final(text)
+        done_source = None
+        if name == "delta.message_done":
+            done_source = "done" if own_text else "draft" if progress.row_text else "stream"
+        self._tracked[message_id] = _Final(text, done_source=done_source)
         return [
             AssistantReply(
                 session_id=self._session_id,
@@ -594,6 +599,14 @@ class ReplyAssembler:
             return []
         text = self._capped(text, message_id)
         digest = _digest(text)
+        if final.done_source is not None:
+            # Count each pair once, after the very same cleaning and comparison as an edit.
+            # Replayed rows and later corrections must not inflate the sample.
+            log.info(
+                "compared the first ready assistant row after message_done",
+                extra={"text_source": final.done_source, "different": digest != final.digest},
+            )
+            final.done_source = None
         if digest == final.digest:
             return []
         final.digest = digest
