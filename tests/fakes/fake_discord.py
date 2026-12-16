@@ -195,6 +195,36 @@ class FakeMessage:
             )
 
 
+class FakeForumChannel:
+    """A forum channel: ``create_thread`` makes a :class:`FakeThread` whose first message is
+    the bot's (#78). ``errors`` are raised by the next calls, in order."""
+
+    def __init__(self, *, id: int = FORUM_CHANNEL_ID, guild: FakeGuild | None = None) -> None:
+        self.id = id
+        self.guild = guild if guild is not None else FakeGuild()
+        self.created: list[dict[str, Any]] = []  # keyword arguments of each create_thread
+        self.threads: list[FakeThread] = []
+        self.errors: list[BaseException] = []
+        self._ids = itertools.count(3000)
+
+    async def create_thread(self, **kwargs: Any) -> Any:
+        await asyncio.sleep(0)
+        if self.errors:
+            raise self.errors.pop(0)
+        self.created.append(kwargs)
+        thread = FakeThread(
+            id=next(self._ids), name=kwargs["name"], parent_id=self.id, guild=self.guild
+        )
+        message = FakeMessage(
+            channel=thread,
+            author=FakeMember(id=BOT_USER_ID, display_name="bridge", name="bridge", bot=True),
+            content=kwargs.get("content") or "",
+        )
+        thread.messages[message.id] = message
+        self.threads.append(thread)
+        return SimpleNamespace(thread=thread, message=message)
+
+
 class FakeClientUser:
     """Stands in for discord.ClientUser: records ``edit`` calls, can fail or hang."""
 

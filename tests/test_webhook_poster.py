@@ -534,6 +534,17 @@ async def test_renaming_a_thread_goes_through_the_bot(bot, inner, clock):
     assert "rename_thread" in BOT_SAFE_METHODS
 
 
+async def test_making_a_thread_goes_through_the_bot(bot, inner, clock):
+    # #78: the bot makes the thread, so its first post is the bot's and is never relayed.
+    port = make_port(bot, inner, Names("Mira"), clock)
+
+    created = await port.create_thread("旅行の計画", "同期しました")
+
+    assert inner.created_threads == [("旅行の計画", "同期しました")]
+    assert created.thread_id == inner.created_thread_ids[0]
+    assert "create_thread" in BOT_SAFE_METHODS
+
+
 async def test_typing_and_reading_attachments_go_through_the_bot(bot, inner, clock):
     calls: list[tuple[str, object]] = []
 

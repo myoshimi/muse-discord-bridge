@@ -82,6 +82,15 @@ class Refused:
     author_id: int
 
 
+@dataclass(frozen=True)
+class NewThread:
+    """A thread :meth:`DiscordPort.create_thread` made in the bridged forum."""
+
+    thread_id: int
+    forum_channel_id: int
+    guild_id: int
+
+
 class DiscordPort(Protocol):
     """What the bridge needs from Discord."""
 
@@ -136,6 +145,14 @@ class DiscordPort(Protocol):
         pass; the caller limits how long the call may take.
 
         Raises :class:`DiscordError` when the rename failed."""
+
+    async def create_thread(self, name: str, content: str) -> NewThread:
+        """Start a thread named ``name`` in the bridged forum, with ``content`` as its first
+        post and every mention disabled (#78). The bot makes it, so its first post is never
+        relayed back. Discord takes no nonce for it: a retry after a lost answer may make a
+        second thread.
+
+        Raises :class:`DiscordError` when it failed."""
 
 
 class MusePort(Protocol):

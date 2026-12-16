@@ -3,7 +3,7 @@
 Opt-in (``BRIDGE_POST_VIA_WEBHOOK=true``). :class:`WebhookPort` is the bridge's
 :class:`~muse_discord_bridge.bridge.DiscordPort`: it posts through one webhook the bot owns
 on the forum channel. Only the methods in :data:`BOT_SAFE_METHODS` (reading, reacting,
-typing, renaming a thread) go to the bot (``inner``); every other part of the port must be
+typing, renaming or making a thread) go to the bot (``inner``); every other part of the port must be
 written here, because the bot cannot edit or delete a webhook's messages. Edits and deletes
 of replies the bot posted before webhooks were turned on (the webhook answers 10008) go to
 the bot.
@@ -37,7 +37,7 @@ from typing import Any
 
 import discord
 
-from muse_discord_bridge.bridge import DiscordError, DiscordPort, Refused
+from muse_discord_bridge.bridge import DiscordError, DiscordPort, NewThread, Refused
 from muse_discord_bridge.discord_io.bot import NETWORK_ERRORS, BridgeBot, _discord_error
 from muse_discord_bridge.discord_io.models import ForumMessage
 from muse_discord_bridge.muse.client import MuseError
@@ -72,7 +72,7 @@ RECENT_IDS = 64
 # The parts of DiscordPort that are the same through the bot whether or not replies go
 # through a webhook. Anything else is written here (a test checks every Protocol member).
 BOT_SAFE_METHODS = frozenset(
-    {"fetch_message", "add_reaction", "typing", "read_attachment", "rename_thread"}
+    {"fetch_message", "add_reaction", "typing", "read_attachment", "rename_thread", "create_thread"}
 )
 
 
@@ -224,6 +224,11 @@ class WebhookPort:
     async def rename_thread(self, thread_id: int, name: str) -> None:
         # A webhook cannot rename a thread (#76).
         await self._inner.rename_thread(thread_id, name)
+
+    async def create_thread(self, name: str, content: str) -> NewThread:
+        # The bot makes threads for side chats made in the Muse app (#78): its first post is
+        # then the bot's own, which is never relayed back.
+        return await self._inner.create_thread(name, content)
 
     async def post(
         self, thread_id: int, content: str, *, nonce: str, username: str | None = None

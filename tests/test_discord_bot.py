@@ -9,7 +9,7 @@ from typing import Any
 import discord
 import pytest
 
-from muse_discord_bridge.bridge import DiscordError, Refused
+from muse_discord_bridge.bridge import DiscordError, NewThread, Refused
 from muse_discord_bridge.discord_io.access import AccessPolicy
 from muse_discord_bridge.discord_io.bot import BridgeBot, DiscordClientPort
 from muse_discord_bridge.discord_io.models import ForumMessage
@@ -20,6 +20,7 @@ from tests.fakes.fake_discord import (
     ROLE_ID,
     THREAD_ID,
     USER_ID,
+    FakeForumChannel,
     FakeMember,
     FakeMessage,
     FakeRole,
@@ -622,3 +623,81 @@ async def test_rename_failures_are_classified(bot, monkeypatch, error, permanent
     with pytest.raises(DiscordError) as caught:
         await DiscordClientPort(bot).rename_thread(THREAD_ID, "x")
     assert caught.value.permanent is permanent
+
+
+# --- threads for side chats made in the Muse app (#78) -------------------------------------
+
+
+async def test_create_thread_starts_a_forum_post_without_mentions(bot, monkeypatch):
+    forum = FakeForumChannel()
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: forum)
+    port = DiscordClientPort(bot, forum_channel_id=FORUM_CHANNEL_ID)
+
+    created = await port.create_thread("旅行の計画", "最初の投稿 @everyone")
+
+    [thread] = forum.threads
+    assert created == NewThread(
+        thread_id=thread.id, forum_channel_id=FORUM_CHANNEL_ID, guild_id=GUILD_ID
+    )
+    [kwargs] = forum.created
+    assert (kwargs["name"], kwargs["content"]) == ("旅行の計画", "最初の投稿 @everyone")
+    mentions = kwargs["allowed_mentions"]
+    assert (mentions.everyone, mentions.users, mentions.roles) == (False, False, False)
+    assert "BRIDGE_SYNC_MUSE_SIDE_CHATS" in kwargs["reason"]
+
+
+async def test_create_thread_fetches_a_forum_not_in_the_cache(bot, monkeypatch):
+    forum = FakeForumChannel()
+    fetched: list[int] = []
+
+    async def fetch_channel(channel_id: int) -> Any:
+        fetched.append(channel_id)
+        return forum
+
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: None)
+    monkeypatch.setattr(bot, "fetch_channel", fetch_channel)
+
+    await DiscordClientPort(bot, forum_channel_id=FORUM_CHANNEL_ID).create_thread("n", "c")
+
+    assert fetched == [FORUM_CHANNEL_ID]
+    assert len(forum.threads) == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "permanent"),
+    [
+        (http_error(discord.Forbidden, 403), True),  # cannot make posts in the forum
+        (http_error(discord.HTTPException, 400), True),  # the forum requires a tag
+        (http_error(discord.DiscordServerError, 503), False),
+        (OSError("connection reset"), False),
+    ],
+)
+async def test_create_thread_failures_are_classified(bot, monkeypatch, error, permanent):
+    forum = FakeForumChannel()
+    forum.errors.append(error)
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: forum)
+
+    with pytest.raises(DiscordError) as caught:
+        await DiscordClientPort(bot, forum_channel_id=FORUM_CHANNEL_ID).create_thread("n", "c")
+    assert caught.value.permanent is permanent
+
+
+async def test_create_thread_refuses_a_channel_that_is_not_a_forum(bot, monkeypatch):
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: FakeThread())
+
+    with pytest.raises(DiscordError) as caught:
+        await DiscordClientPort(bot, forum_channel_id=FORUM_CHANNEL_ID).create_thread("n", "c")
+    assert caught.value.permanent is True
+
+
+async def test_the_first_post_of_a_thread_the_bot_made_is_not_relayed(bot, recorder, monkeypatch):
+    # The bridge's own starter post comes back through on_message like any other.
+    forum = FakeForumChannel()
+    monkeypatch.setattr(bot, "get_channel", lambda channel_id: forum)
+    await DiscordClientPort(bot, forum_channel_id=FORUM_CHANNEL_ID).create_thread("n", "同期した")
+    [starter] = forum.threads[0].messages.values()
+
+    await bot.on_message(starter)
+
+    assert recorder.messages == []
+    assert await bot.refusal(starter) == "own_message"
